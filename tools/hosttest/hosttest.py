@@ -306,9 +306,12 @@ def test_page(rep, ip, info):
         rep.check(f"GET {p} -> 200 {t}", s == 200 and len(b) > 100 and hp.get("content-type", "").startswith(t),
                   f"{s} {hp.get('content-type')} {len(b)} B")
     csp = h.get("content-security-policy", "")
-    rep.check("page CSP: default-src 'self' (no inline script or style), never framed",
-              "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp)
-    _, _, sb = req(ip, "GET", "/system")
+    rep.check("app page CSP: default-src 'self', connect-src 'self', never framed",
+              "default-src 'self'" in csp and "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp)
+    _, hs, sb = req(ip, "GET", "/system")
+    csp = hs.get("content-security-policy", "")
+    rep.check("/system CSP: default-src 'self', connect-src * (the CSRF self-test's cross-origin request)",
+              "default-src 'self'" in csp and "connect-src *" in csp and "frame-ancestors 'none'" in csp, csp)
     sysp = sb.decode(errors="replace")
     ctl = ('id="bootsel"', 'id="csrf_run"', 'id="log"', 'id="fwupdate"', 'id="counters"')
     rep.check("/system has the system controls (bootloader, CSRF self-test, log, update row, counters)",

@@ -153,10 +153,13 @@ static err_t conn_close(usbnic_req_t *c) {
 #define SEC_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" \
                     "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
 /* Pages also get a script/style policy: everything from the device itself, no
- * inline script or style. connect-src stays open because the CSRF self-test
- * must send a real cross-origin request to the device's other name. */
-#define PAGE_CSP    "Content-Security-Policy: default-src 'self'; connect-src *; img-src 'self' data:; " \
-                    "base-uri 'none'; form-action 'none'\r\n"
+ * inline script or style. App pages may only talk to the device; /system
+ * keeps connect-src open, because its CSRF self-test must send a real
+ * cross-origin request to the device's other name. */
+#define PAGE_CSP(conn) "Content-Security-Policy: default-src 'self'; connect-src " conn "; img-src 'self' data:; " \
+                       "base-uri 'none'; form-action 'none'\r\n"
+#define APP_CSP     PAGE_CSP("'self'")
+#define SYSTEM_CSP  PAGE_CSP("*")
 #define HEAD_500    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n" SEC_HEADERS \
                     "Connection: close\r\n\r\n"
 /* fixed text + longest reason/Allow + 10-digit length leaves >= 120 bytes for
@@ -165,7 +168,7 @@ _Static_assert(sizeof "HTTP/1.1 999 Request Header Fields Too Large\r\nContent-T
                "Content-Length: 4294967295\r\n" SEC_HEADERS "Allow: GET, POST\r\n"
                "Connection: keep-alive\r\n\r\n" + 120 <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small");
 _Static_assert(sizeof "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-               "Content-Length: 4294967295\r\n" SEC_HEADERS PAGE_CSP
+               "Content-Length: 4294967295\r\n" SEC_HEADERS APP_CSP
                "Connection: keep-alive\r\n\r\n" <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small for a page");
 
 /* false: the head did not fit (an app passed an absurd content type). Then
@@ -182,7 +185,9 @@ static bool start_response(usbnic_req_t *c, int status, const char *ctype, uint3
                      "%s%sConnection: %s\r\n\r\n",
                      status, reason(status), ctype, (unsigned long)len,
                      status == 405 ? "Allow: GET, POST\r\n" : "",
-                     strncmp(ctype, "text/html", 9) == 0 ? PAGE_CSP : "",
+                     strncmp(ctype, "text/html", 9) != 0 ? ""
+                     : strcmp(c->h.path, "/system") == 0 || strcmp(c->h.path, "/system.html") == 0 ? SYSTEM_CSP
+                     : APP_CSP,
                      c->keep_alive ? "keep-alive" : "close");
     if (n > 0 && n < (int)sizeof c->hdr) {
         c->hdr_len = (uint16_t)n;

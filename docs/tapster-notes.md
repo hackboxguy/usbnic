@@ -132,6 +132,13 @@ With the fixed script on the bench (image 0.0.0-g5b2d4834, tip powered and armed
 - Default run: the pulse tests are skipped with a message, no touch, 89/89, ends with the tip released.
 - `--live-tip`: prints its plan, then taps on purpose; 98/98 (tap 30.003 ms, 5 x 20.003 ms, endless train stopped by its limit at 1.04 s, busy answers in both directions, HID abort), ends with the tip released.
 
+## Redesigned page (image 9d1d9b8)
+
+With the slider page (tip switch, width, tap, repeat with rate and duration) on the bench dongle:
+hosttest on the Pi 112/112; arm, a 50 ms tap (one touch, 50.003 ms) and disarm through the API pass.
+The owner used the page from a Windows browser, through a reverse proxy on the Pi, against the real
+tip: it works, no change requests.
+
 ## Status
 
 Phase 2b is closed. Link loss with the tip powered, the managed work PC and a clean bench hosttest

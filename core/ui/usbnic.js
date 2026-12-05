@@ -49,10 +49,18 @@ window.usbnic = (() => {
     return fetch(path, o);
   };
 
-  // ---- toasts ----
+  // ---- toasts: at the top, under the header and the job banner (a toast at
+  // the bottom covered the main button on a phone; one over the banner would
+  // cover its Stop) ----
   let toasts = null;
+  function placeToasts() {
+    if (!toasts) return;
+    const b = banner && !banner.hidden ? banner : $('top');
+    toasts.style.top = Math.round(b ? b.getBoundingClientRect().bottom + 8 : 8) + 'px';
+  }
   u.toast = (text, kind) => {
     if (!toasts) { toasts = el('div', null, 'toasts'); toasts.setAttribute('aria-live', 'polite'); document.body.appendChild(toasts); }
+    placeToasts();
     const t = el('div', null, 'toast' + (kind ? ' ' + kind : ''));
     t.setAttribute('role', kind === 'err' ? 'alert' : 'status');
     t.appendChild(el('span', text));
@@ -87,7 +95,7 @@ window.usbnic = (() => {
   };
 
   // ---- header and banner ----
-  let page = 'app', linkDot, linkText, verEl, banner, bannerText, bannerStop;
+  let page = 'app', banner = null, linkDot, linkText, verEl, bannerText, bannerStop;
   function header() {
     const h = $('top');
     h.className = 'top';
@@ -191,7 +199,7 @@ window.usbnic = (() => {
     const prev = u.job;
     u.job = j;
     const running = j.state === 'running';
-    banner.hidden = !running;
+    if (banner.hidden !== !running) { banner.hidden = !running; placeToasts(); }
     if (running) {
       const t = title(j.action) + (j.step ? ': ' + j.step : '') + (j.percent ? ' (' + j.percent + ' %)' : '');
       if (bannerText.textContent !== t) bannerText.textContent = t;

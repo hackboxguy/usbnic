@@ -8,6 +8,7 @@
 #   make APP=probe BOARD=rp2040-zero
 #   make list                    supported combinations ("app board")
 #   make test                    native unit tests (host compiler)
+#   make flash [UF2=file]        flash the attached board (tools/flash.sh)
 #   make clean
 #
 # Options: PICO_SDK_PATH=/path (override the pico-sdk submodule),
@@ -49,8 +50,9 @@ test:
 	@$(CMAKE) --build build/unittest
 	@cd build/unittest && ctest --output-on-failure
 
+# make flash [APP=probe] [BOARD=...] [UF2=file]: software BOOTSEL + copy
 flash:
-	@echo "make flash arrives in phase 1 (tools/flash.sh, plan section 5.3)." >&2; exit 1
+	APP=$(or $(APP),probe) BOARD=$(BOARD) tools/flash.sh $(UF2)
 
 check-submodules:
 	@mkdir -p build
@@ -62,4 +64,4 @@ clean:
 	rm -rf build out
 
 help:
-	@sed -n '3,15p' Makefile
+	@sed -n '3,16p' Makefile

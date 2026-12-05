@@ -11,7 +11,7 @@ jobs:
     outputs:
       combos: ${{ steps.list.outputs.combos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: list
         # separate assignment: a failing make must fail the step
         run: |
@@ -27,7 +27,7 @@ jobs:
         include: ${{ fromJSON(needs.matrix.outputs.combos) }}
     name: build ${{ matrix.app }} / ${{ matrix.board }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true        # not recursive: pico-sdk's nested submodules are not needed
           fetch-depth: 0          # tags for the version stamp
@@ -39,7 +39,7 @@ jobs:
             cmake ninja-build python3 g++ git
       - name: build
         run: make APP=${{ matrix.app }} BOARD=${{ matrix.board }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: usbnic-${{ matrix.app }}-${{ matrix.board }}
           path: |
@@ -50,6 +50,8 @@ jobs:
   unittest:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      # test_ntb needs TinyUSB's class/net/ncm.h
+      - run: git submodule update --init --depth 1 third_party/tinyusb
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build gcc
       - run: make test

@@ -27,10 +27,11 @@ set(CMAKE_C_STANDARD 11)
 
 include(${USBNIC_ROOT}/ports/${USBNIC_BOARD_PORT}/port_post.cmake)
 include(${USBNIC_ROOT}/cmake/version.cmake)
+include(${USBNIC_ROOT}/ports/${USBNIC_BOARD_PORT}/port.cmake)
+include(${USBNIC_ROOT}/core/core.cmake)
 
 add_executable(usbnic)
 target_include_directories(usbnic PRIVATE
-    ${USBNIC_ROOT}/core/include
     ${USBNIC_ROOT}/boards/${USBNIC_BOARD}
     ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(usbnic PRIVATE
@@ -39,6 +40,8 @@ target_compile_definitions(usbnic PRIVATE
     USBNIC_CHIP_NAME="${USBNIC_BOARD_CHIP}")
 target_compile_options(usbnic PRIVATE -Wall -Wextra)
 
+usbnic_port_configure(usbnic)    # from ports/<port>/port.cmake
+usbnic_core_configure(usbnic)    # from core/core.cmake
 usbnic_app_configure(usbnic)     # from apps/<app>/app.cmake
 usbnic_port_finalize(usbnic "usbnic-${USBNIC_APP}-${USBNIC_BOARD}-${USBNIC_VERSION}")
 

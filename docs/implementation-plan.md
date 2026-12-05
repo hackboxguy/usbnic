@@ -290,7 +290,7 @@ Rules:
 | pico-sdk | 2.3.1 | BSD-3 | submodule under `third_party/pico-sdk` (shallow), or `PICO_SDK_PATH` override. Removes the prototype's hard-coded path |
 | TinyUSB | 0.18.0 (from pico-sdk) | MIT | **one** submodule used by all ports. pico-sdk pointed at it via `PICO_TINYUSB_PATH` |
 | lwIP | 2.2.1 (`77dcd25`) | BSD-3 | submodule |
-| patched `ncm_device.c` | from TinyUSB 0.18 | MIT | kept as a separate file with the original MIT header and `PROBE`/`USBNIC` change markers. **Upstream the divisor and mandatory-request fixes to TinyUSB**, then shrink the patch. Check first what newer TinyUSB releases already fix |
+| patched `ncm_device.c` | from TinyUSB 0.18 | MIT | kept as a separate file with the original MIT header and `PROBE`/`USBNIC` change markers. **Upstream the divisor and mandatory-request fixes to TinyUSB**, then shrink the patch. Also upstream the NTB validation bounds fixes found in phase 1 (`core/usb/ntb_validate.c`). Check first what newer TinyUSB releases already fix |
 | `dhserver.c` (TinyUSB lib/networking) | — | MIT | used as is |
 
 ### 7.1 USB IDs and names (decided)
@@ -333,6 +333,7 @@ Each phase ends with explicit acceptance checks. Nothing moves on until the prev
 - **First:** the HTTP server spike and decision (§5.4). The app API is written against the chosen server.
 - Introduce `usbnic_app_t`, the action list and data-source interface (§5.1), the HTTP route registration with streamed POST, the shared UI shell (`core/ui`) and per-app pages. Turn `probe` into a regular app.
 - Apply the Host allow-list to GETs (§6).
+- Finish the port boundary: phase 1 left pico-sdk calls in core (`main.c`, `net_services`, `logring`, `blackbox`, `usbtrace`, `ncm_device`; listed in architecture.md). They move behind `port.h`.
 - RAM diet to the budget in §3, with throughput re-measured after each cut. Link-time budget check enabled.
 - Final USB IDs and strings (§7.1), UID-derived addressing and `<app>.usb` alias (§7.2), per-app product string and hostname prefix.
 - `make flash` reads the board from `/api/info` (§5.3).

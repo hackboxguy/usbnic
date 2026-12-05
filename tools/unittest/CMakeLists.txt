@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Native (host-compiled) unit tests for pure-logic core code.
-# Phase 0: harness + self-test. Phase 1 adds the DNS parser, HTTP header
-# lookup, Host/Origin/token verdict and NTB validation (plan section 8).
+# Each test compiles the same source file as the firmware (no copies).
 cmake_minimum_required(VERSION 3.13)
 project(usbnic_unittest C)
 set(CMAKE_C_STANDARD 11)
@@ -18,3 +17,17 @@ function(usbnic_unittest name)
 endfunction()
 
 usbnic_unittest(test_harness test_harness.c)
+
+set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../../core)
+set(TUSB ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/tinyusb/src)
+
+usbnic_unittest(test_dns test_dns.c ${CORE}/net/dns_parse.c)
+target_include_directories(test_dns PRIVATE ${CORE}/net)
+
+usbnic_unittest(test_http_guard test_http_guard.c ${CORE}/http/http_guard.c)
+target_include_directories(test_http_guard PRIVATE ${CORE}/http)
+
+usbnic_unittest(test_ntb test_ntb.c ${CORE}/usb/ntb_validate.c)
+# stub first: its tusb_config.h must win over the firmware one in core/usb
+target_include_directories(test_ntb BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub)
+target_include_directories(test_ntb PRIVATE ${CORE}/usb ${TUSB})

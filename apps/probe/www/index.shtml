@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USB-NIC Probe <!--#host--></title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>USB-NIC Probe</h1>
+  <span id="badge" class="badge">connecting…</span>
+</header>
+<div id="boot" hidden data-nonce="<!--#nonce-->" data-host="<!--#host-->" data-ip="<!--#ip-->" data-variant="<!--#variant-->" data-token="<!--#token-->"></div>
+
+<main>
+  <section>
+    <h2>How this page was reached</h2>
+    <table class="kv">
+      <tr><th>Loaded from</th><td id="loc"></td></tr>
+      <tr><th>Naming method</th><td id="method"></td></tr>
+      <tr><th>Proxy check</th><td id="proxy">pending</td></tr>
+      <tr><th>Try also</th><td id="alts"></td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>Device</h2>
+    <table class="kv" id="info"></table>
+  </section>
+
+  <section>
+    <h2>Throughput (T9)</h2>
+    <div class="row">
+      <label>Size <select id="tp_kb">
+        <option value="256">256 KB</option><option value="1024" selected>1 MB</option>
+        <option value="2048">2 MB</option><option value="4096">4 MB</option></select></label>
+      <label>Upload work <select id="tp_work">
+        <option value="2000" selected>2 ms/KB (spec, backpressure)</option>
+        <option value="0">none (raw link)</option></select></label>
+      <button id="tp_down">Download test</button>
+      <button id="tp_up">Upload test</button>
+    </div>
+    <table class="kv" id="tp_res"></table>
+  </section>
+
+  <section>
+    <h2>CSRF self-test (T10)</h2>
+    <p class="hint">Sends allowed and forbidden POSTs to <code>/api/csrf-check</code>, including a real cross-origin request
+      from this page to the probe's other name. Every forbidden one must be rejected or blocked.</p>
+    <button id="csrf_run">Run CSRF self-test</button>
+    <table class="kv" id="csrf_res"></table>
+  </section>
+
+  <section>
+    <h2>DNS queries for other names (last 8)</h2>
+    <p class="hint">Names here are lookups the PC sent to the probe's DNS. The probe answers REFUSED (so the PC asks its real DNS) and never forwards.</p>
+    <ul id="dnsother"></ul>
+  </section>
+
+  <section>
+    <h2>Results</h2>
+    <p class="hint">Fill in what you saw on the PC, then copy the JSON into the results table.</p>
+    <div class="form">
+      <label>PC / OS build <input id="r_os" placeholder="e.g. Win11 23H2 22631.4460"></label>
+      <label>Endpoint security <input id="r_edr" placeholder="e.g. antivirus, device management"></label>
+      <label>VPN client <input id="r_vpn" placeholder="e.g. none / corporate VPN client"></label>
+      <label>Browser <input id="r_browser"></label>
+      <label>Driver bound <input id="r_driver" placeholder="UsbNcm.sys?"></label>
+      <label>Notes <input id="r_notes" placeholder="prompts, popups, warnings"></label>
+    </div>
+    <button id="copy">Copy results as JSON</button>
+    <span id="copied"></span>
+    <pre id="results"></pre>
+  </section>
+
+  <section>
+    <h2>Device log <small>(/api/log)</small></h2>
+    <label class="inline"><input type="checkbox" id="logfollow" checked> auto-refresh</label>
+    <pre id="log" class="log"></pre>
+  </section>
+</main>
+<footer>No external URLs are used by this page.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

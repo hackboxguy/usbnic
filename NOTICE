@@ -13,5 +13,15 @@ submodules under third_party/. Each keeps its own license:
   lwIP (third_party/lwip)                         BSD-3-Clause
     Copyright (c) 2001-2004 Swedish Institute of Computer Science
 
-Files derived from TinyUSB sources (added in later phases, e.g. the patched
-NCM device driver) keep their original MIT license header.
+Files derived from third-party sources keep their original license header:
+
+  core/usb/ncm_device.c, core/usb/ntb_validate.c, core/usb/ntb_validate.h
+      patched TinyUSB 0.18.0 NCM device driver                  MIT
+  core/usb/usb_descriptors.c, core/usb/tusb_config.h, core/net/net_glue.c
+      adapted from TinyUSB examples/device/net_lwip_webserver   MIT
+  ports/rp2/ws2812.pio
+      from raspberrypi/pico-examples                            BSD-3-Clause
+      Copyright (c) 2020 Raspberry Pi (Trading) Ltd.
+
+The DHCP server (third_party/tinyusb/lib/networking/dhserver.c, MIT,
+Copyright (c) 2015 by Sergey Fetisov) is compiled from the submodule.

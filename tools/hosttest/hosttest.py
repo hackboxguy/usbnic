@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""usbnic host regression test (Linux, Python 3 standard library only).
+
+Runs against a usbnic device that is plugged in and has handed the host a
+DHCP lease. Checks: DHCP lease, own-name DNS (+ REFUSED / FORMERR / NODATA),
+mDNS, page, /api/info, the CSRF matrix, download (CRC + throughput),
+upload throughput and, with --reflash, a software-BOOTSEL reflash.
+
+  tools/hosttest/hosttest.py                       # all checks except reflash
+  tools/hosttest/hosttest.py --runs 5 --kb 2048    # throughput: median of 5 x 2 MB
+  tools/hosttest/hosttest.py --reflash out/x.uf2   # also reflash via BOOTSEL
+  tools/hosttest/hosttest.py --json result.json
+
+Exit status 0 only if every check passed.
+"""
+import argparse
+import http.client
+import json
+import os
+import random
+import re
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+class Report:
+    def __init__(self):
+        self.results = []
+
+    def check(self, name, ok, detail=""):
+        self.results.append({"check": name, "pass": bool(ok), "detail": detail})
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+        return ok
+
+    def section(self, title):
+        print(f"\n[{title}]")
+
+    @property
+    def failed(self):
+        return [r for r in self.results if not r["pass"]]
+
+
+# ---------------------------------------------------------------- HTTP
+
+def req(ip, method, path, headers=None, body=None, timeout=10):
+    """Returns (status, headers dict lower-case, body bytes)."""
+    c = http.client.HTTPConnection(ip, 80, timeout=timeout)
+    c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    h = {"Host": ip}
+    h.update(headers or {})
+    for k, v in h.items():
+        if v is not None:
+            c.putheader(k, v)
+    if body is not None:
+        c.putheader("Content-Length", str(len(body)))
+    c.endheaders()
+    if body is not None:
+        c.send(body)
+    r = c.getresponse()
+    data = r.read()
+    hdrs = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    return r.status, hdrs, data
+
+
+def get_info(ip):
+    s, _, b = req(ip, "GET", "/api/info")
+    if s != 200:
+        raise RuntimeError(f"/api/info -> {s}")
+    return json.loads(b)
+
+
+# ---------------------------------------------------------------- DNS
+
+def dns_query(name, qtype=1, tid=None):
+    tid = random.randint(0, 0xFFFF) if tid is None else tid
+    hdr = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    qn = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+    return tid, hdr + qn + struct.pack(">HH", qtype, 1)
+
+
+def dns_send(server, pkt, port=53, timeout=2.0, src=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    if src:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(src))
+        s.bind((src, 0))
+    try:
+        s.sendto(pkt, (server, port))
+        d, a = s.recvfrom(1500)
+        return d, a
+    except socket.timeout:
+        return None, None
+    finally:
+        s.close()
+
+
+def dns_parse(d):
+    tid, fl, qd, an, ns, ar = struct.unpack(">HHHHHH", d[:12])
+    ip = ".".join(map(str, d[-4:])) if an else None
+    return {"id": tid, "qr": fl >> 15, "aa": (fl >> 10) & 1, "rd": (fl >> 8) & 1,
+            "ra": (fl >> 7) & 1, "rcode": fl & 0xF, "qd": qd, "an": an, "ip": ip}
+
+
+def test_dns(rep, ip, info):
+    rep.section("DNS (own names, REFUSED for the rest)")
+    host = info["hostname"]
+    for name in (host + ".usb", host + ".local", "probe.usb", host.upper() + ".USB"):
+        tid, pkt = dns_query(name)
+        d, _ = dns_send(ip, pkt)
+        r = dns_parse(d) if d else None
+        rep.check(f"A {name}", r and r["id"] == tid and r["rcode"] == 0 and r["aa"] == 1
+                  and r["an"] == 1 and r["ip"] == ip and r["ra"] == 0, json.dumps(r))
+    tid, pkt = dns_query(host + ".usb", 28)
+    d, _ = dns_send(ip, pkt)
+    r = dns_parse(d) if d else None
+    rep.check(f"AAAA {host}.usb -> NODATA", r and r["rcode"] == 0 and r["an"] == 0, json.dumps(r))
+    for name in ("example.com", "wpad.example.net"):
+        tid, pkt = dns_query(name)
+        d, _ = dns_send(ip, pkt)
+        r = dns_parse(d) if d else None
+        rep.check(f"A {name} -> REFUSED", r and r["id"] == tid and r["rcode"] == 5 and r["an"] == 0,
+                  json.dumps(r))
+    # compression pointer in the question -> FORMERR, question not echoed
+    bad = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + b"\xc0\x0c" + struct.pack(">HH", 1, 1)
+    d, _ = dns_send(ip, bad)
+    r = dns_parse(d) if d else None
+    rep.check("malformed query -> FORMERR", r and r["rcode"] == 1 and r["qd"] == 0 and len(d) == 12,
+              json.dumps(r))
+    # a response packet must be ignored (no reply)
+    resp = bytearray(dns_query("example.com")[1])
+    resp[2] |= 0x80
+    d, _ = dns_send(ip, bytes(resp), timeout=1.0)
+    rep.check("response packet ignored", d is None)
+
+
+def test_mdns(rep, ip, info):
+    rep.section("mDNS")
+    name = info["hostname"] + ".local"
+    _, pkt = dns_query(name, tid=0)
+    d, a = dns_send("224.0.0.251", pkt, port=5353, src=info["host_ip"])
+    rep.check(f"mDNS A {name}", d is not None and a[0] == ip and d[-4:] == socket.inet_aton(ip),
+              f"reply from {a[0] if a else None}")
+
+
+# ---------------------------------------------------------------- link / DHCP
+
+def test_link(rep, ip, info):
+    rep.section("link and DHCP")
+    out = subprocess.run(["ip", "-4", "-o", "route", "get", ip], capture_output=True, text=True).stdout
+    m = re.search(r"dev (\S+) src (\S+)", out)
+    dev, src = (m.group(1), m.group(2)) if m else (None, None)
+    rep.check("route to device", m is not None, out.strip())
+    rep.check("host address = leased address", src == info["host_ip"], f"{dev} {src}, device leased {info['host_ip']}")
+    rep.check("device reports an active lease", info.get("lease_active") is True and info.get("dhcp_leases", 0) >= 1,
+              f"dhcp_leases={info.get('dhcp_leases')}")
+    if dev:
+        mac = open(f"/sys/class/net/{dev}/address").read().strip()
+        drv = os.path.basename(os.path.realpath(f"/sys/class/net/{dev}/device/driver"))
+        rep.check("host driver is cdc_ncm", drv == "cdc_ncm", f"{dev} {mac} driver={drv}")
+    return dev
+
+
+# ---------------------------------------------------------------- page, info
+
+def test_page(rep, ip, info):
+    rep.section("page and /api/info")
+    s, h, b = req(ip, "GET", "/")
+    page = b.decode(errors="replace")
+    tok = re.search(r'data-token="([0-9a-f]{32})"', page)
+    nonce = re.search(r'data-nonce="([0-9a-f]+)"', page)
+    rep.check("GET / -> 200 html", s == 200 and "text/html" in h.get("content-type", ""), f"{s} {len(b)} B")
+    rep.check("page carries token and nonce", tok is not None and nonce is not None and nonce.group(1) == info["nonce"])
+    for p in ("/app.js", "/style.css"):
+        s, _, b = req(ip, "GET", p)
+        rep.check(f"GET {p} -> 200", s == 200 and len(b) > 100, f"{len(b)} B")
+    s, _, _ = req(ip, "GET", "/nonexistent")
+    rep.check("GET /nonexistent -> 404", s == 404, str(s))
+    need = ("fw_variant", "fw_build", "board", "chip", "uid", "hostname", "ip", "host_ip",
+            "ncm_profile", "mounted", "usb_config")
+    missing = [k for k in need if k not in info]
+    rep.check("/api/info has the expected keys", not missing, f"missing {missing}" if missing else
+              f"{info['fw_variant']} {info['fw_build']} {info['board']} {info['chip']} {info['ncm_profile']}")
+    rep.check("hostname matches uid", info["hostname"].endswith(info["uid"][-4:].lower()), info["hostname"])
+    return tok.group(1) if tok else None
+
+
+# ---------------------------------------------------------------- CSRF
+
+def test_csrf(rep, ip, info, token):
+    rep.section("CSRF matrix (POST /api/csrf-check)")
+    host = info["hostname"]
+    hdr = "X-Probe-Token"
+    cases = [
+        ("token, Host=ip", {hdr: token}, 200),
+        ("token, Host=ip:80", {hdr: token, "Host": ip + ":80"}, 200),
+        ("token, Host=<host>.local", {hdr: token, "Host": host + ".local"}, 200),
+        ("token, Host=<HOST>.USB", {hdr: token, "Host": host.upper() + ".USB"}, 200),
+        ("token, Host=probe.usb, Origin=http://probe.usb", {hdr: token, "Host": "probe.usb", "Origin": "http://probe.usb"}, 200),
+        ("token, Origin=http://<ip>", {hdr: token, "Origin": "http://" + ip}, 200),
+        ("no token", {}, 403),
+        ("wrong token", {hdr: "0" * 32}, 403),
+        ("token prefix only", {hdr: token[:16]}, 403),
+        ("token, Host=evil.example", {hdr: token, "Host": "evil.example"}, 403),
+        ("token, Host=<ip>.evil.example", {hdr: token, "Host": ip + ".evil.example"}, 403),
+        ("token, no Host", {hdr: token, "Host": None}, 403),
+        ("token, Origin=http://evil.example", {hdr: token, "Origin": "http://evil.example"}, 403),
+        ("token, Origin=https://<ip>", {hdr: token, "Origin": "https://" + ip}, 403),
+        ("token, Origin=null", {hdr: token, "Origin": "null"}, 403),
+    ]
+    before = get_info(ip)["csrf_reject"]
+    rejects = 0
+    for name, h, want in cases:
+        s, hh, _ = req(ip, "POST", "/api/csrf-check", headers=h, body=b"x")
+        acao = [k for k in hh if k.startswith("access-control-")]
+        rep.check(f"{name} -> {want}", s == want and not acao, f"got {s}" + (f", CORS headers {acao}" if acao else ""))
+        rejects += want == 403
+    after = get_info(ip)["csrf_reject"]
+    rep.check("device counted every reject", after - before == rejects, f"{after - before} of {rejects}")
+    # lwIP httpd answers unknown methods with 501 or just closes: either way
+    # the browser's preflight fails, which is what matters.
+    try:
+        s, hh, _ = req(ip, "OPTIONS", "/api/csrf-check",
+                       headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST",
+                                "Access-Control-Request-Headers": hdr.lower()})
+    except (http.client.HTTPException, ConnectionError) as e:
+        s, hh = f"closed ({type(e).__name__})", {}
+    rep.check("OPTIONS preflight -> refused, no CORS headers",
+              (not isinstance(s, int) or s >= 400) and not [k for k in hh if k.startswith("access-control-")], str(s))
+    s, _, _ = req(ip, "POST", "/api/bootsel", headers={"Origin": "http://evil.example", hdr: token}, body=b"x")
+    rep.check("bootsel with foreign Origin -> 403 (device keeps running)", s == 403, str(s))
+    time.sleep(0.5)
+    rep.check("device still up", get_info(ip)["uptime_s"] >= 0)
+
+
+# ---------------------------------------------------------------- throughput
+
+def mix32(x):
+    x ^= x >> 16
+    x = (x * 0x7feb352d) & 0xFFFFFFFF
+    x ^= x >> 15
+    x = (x * 0x846ca68b) & 0xFFFFFFFF
+    x ^= x >> 16
+    return x
+
+
+def pattern(n):
+    words = (n + 3) // 4
+    return struct.pack(f"<{words}I", *(mix32(w) for w in range(words)))[:n]
+
+
+def download(ip, kb):
+    c = http.client.HTTPConnection(ip, 80, timeout=30)
+    t0 = time.perf_counter()
+    c.request("GET", f"/api/source?kb={kb}", headers={"Host": ip})
+    r = c.getresponse()
+    t_hdr = time.perf_counter()
+    chunks, first = [], None
+    while True:
+        b = r.read(65536)
+        if not b:
+            break
+        if first is None:
+            first = time.perf_counter()
+        chunks.append(b)
+    t1 = time.perf_counter()
+    c.close()
+    data = b"".join(chunks)
+    return r.status, data, len(data) / (t1 - t0), (t_hdr - t0) * 1000
+
+
+def upload(ip, body, work):
+    t0 = time.perf_counter()
+    s, _, b = req(ip, "POST", f"/api/sink?work={work}", body=body, timeout=60)
+    t1 = time.perf_counter()
+    return s, json.loads(b) if s == 200 else None, len(body) / (t1 - t0)
+
+
+def test_throughput(rep, ip, kb, runs, min_down, min_up):
+    rep.section(f"throughput (median of {runs} x {kb} KB)")
+    n = kb * 1024
+    exp_crc = zlib.crc32(pattern(n))
+    speeds, crc_ok = [], True
+    for i in range(runs):
+        s, data, bps, ttfb = download(ip, kb)
+        ok = s == 200 and len(data) == n and zlib.crc32(data) == exp_crc
+        crc_ok &= ok
+        speeds.append(bps)
+        print(f"        download {i + 1}: {bps:9.0f} B/s  ttfb {ttfb:5.1f} ms  crc {'ok' if ok else 'BAD'}")
+    med_down = statistics.median(speeds)
+    rep.check("download: status, length and CRC32", crc_ok, f"crc32 {exp_crc:08x}")
+    rep.check(f"download median >= {min_down} B/s", med_down >= min_down,
+              f"median {med_down:.0f} B/s, min {min(speeds):.0f}, max {max(speeds):.0f}")
+    body = os.urandom(n)
+    up = {}
+    for work in (0, 2000):
+        speeds, all_seen = [], True
+        for i in range(runs):
+            s, res, bps = upload(ip, body, work)
+            seen = s == 200 and res and res["bytes"] == n
+            all_seen &= bool(seen)
+            speeds.append(bps)
+            print(f"        upload work={work} {i + 1}: {bps:9.0f} B/s  device {res['kBps'] if res else '-'} KB/s")
+        up[work] = statistics.median(speeds)
+        rep.check(f"upload work={work}: device saw every byte", all_seen)
+    rep.check(f"upload (work=0) median >= {min_up} B/s", up[0] >= min_up, f"median {up[0]:.0f} B/s")
+    print(f"        upload work=2000 median {up[2000]:.0f} B/s (paced by the device, informational)")
+    return {"download_median_Bps": round(med_down), "upload_median_Bps": round(up[0]),
+            "upload_work2000_median_Bps": round(up[2000])}
+
+
+# ---------------------------------------------------------------- reflash
+
+def wait_info(ip, timeout):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            return get_info(ip)
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+            time.sleep(0.25)
+    return None
+
+
+def test_reflash(rep, ip, uf2):
+    rep.section("reflash via software BOOTSEL")
+    t0 = time.time()
+    r = subprocess.run([os.path.join(ROOT, "tools", "flash.sh"), uf2], capture_output=True, text=True)
+    print("        " + (r.stdout + r.stderr).strip().replace("\n", "\n        "))
+    rep.check("flash.sh succeeded", r.returncode == 0)
+    info = wait_info(ip, 30)
+    rep.check("device back after reflash", info is not None and info["uptime_s"] < 60,
+              f"{time.time() - t0:.1f} s" + (f", reset_reason {info['reset_reason']}" if info else ""))
+    return info
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ip", default="192.168.7.1")
+    ap.add_argument("--kb", type=int, default=2048, help="transfer size in KB (default 2048)")
+    ap.add_argument("--runs", type=int, default=5, help="throughput runs, median reported (default 5)")
+    ap.add_argument("--min-down", type=int, default=400000, help="download floor, B/s")
+    ap.add_argument("--min-up", type=int, default=300000, help="upload floor, B/s")
+    ap.add_argument("--skip-throughput", action="store_true")
+    ap.add_argument("--reflash", metavar="UF2", help="finish with a software-BOOTSEL reflash of UF2")
+    ap.add_argument("--json", metavar="FILE", help="write results as JSON")
+    a = ap.parse_args()
+
+    rep = Report()
+    info = wait_info(a.ip, 10)
+    if info is None:
+        print(f"no usbnic device answering at {a.ip}")
+        return 2
+    print(f"device: {info['hostname']} {info['board']} ({info['chip']}) fw {info['fw_variant']} "
+          f"{info['fw_build']}, NCM profile {info['ncm_profile']}")
+    test_link(rep, a.ip, info)
+    token = test_page(rep, a.ip, info)
+    test_dns(rep, a.ip, info)
+    test_mdns(rep, a.ip, info)
+    if token:
+        test_csrf(rep, a.ip, info, token)
+    tp = None if a.skip_throughput else test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up)
+    end = get_info(a.ip)
+    rep.section("device counters after the run")
+    rep.check("no pbuf allocation failures", end.get("pbuf_fail", 0) == 0, f"pbuf_fail={end.get('pbuf_fail')}")
+    rep.check("no aborted uploads", end.get("sink_aborts", 0) == 0, f"sink_aborts={end.get('sink_aborts')}")
+    print(f"        tx_drops={end.get('tx_drops')} txq_max={end.get('txq_max')} "
+          f"lwip_mem_max={end.get('lwip_mem_max')} usb_stalls={end.get('usb_stalls')}")
+    if a.reflash:
+        test_reflash(rep, a.ip, a.reflash)
+
+    n, f = len(rep.results), len(rep.failed)
+    print(f"\n{n - f}/{n} checks passed" + ("" if not f else ": FAILED " + ", ".join(r["check"] for r in rep.failed)))
+    if a.json:
+        with open(a.json, "w") as fp:
+            json.dump({"device": {k: info[k] for k in ("hostname", "board", "chip", "fw_variant", "fw_build", "ncm_profile")},
+                       "throughput": tp, "results": rep.results, "counters_after": end}, fp, indent=1)
+    return 1 if f else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

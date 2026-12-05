@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The shared USB-network core: CDC-NCM (patched driver), netif glue, DHCP,
+# own-name DNS, mDNS, diagnostics. Phase 1 still calls pico-sdk directly in
+# several files; the port API (plan section 5.2) moves that behind ports/.
+set(USBNIC_CORE_DIR ${CMAKE_CURRENT_LIST_DIR})
+set(USBNIC_TINYUSB_NET ${USBNIC_ROOT}/third_party/tinyusb/lib/networking)
+
+function(usbnic_core_configure target)
+    target_sources(${target} PRIVATE
+        ${USBNIC_CORE_DIR}/main.c
+        ${USBNIC_CORE_DIR}/usb/usb_descriptors.c
+        ${USBNIC_CORE_DIR}/usb/ncm_device.c
+        ${USBNIC_CORE_DIR}/usb/ntb_validate.c
+        ${USBNIC_CORE_DIR}/net/net_glue.c
+        ${USBNIC_CORE_DIR}/net/net_services.c
+        ${USBNIC_CORE_DIR}/net/dns_own.c
+        ${USBNIC_CORE_DIR}/net/dns_parse.c
+        ${USBNIC_CORE_DIR}/http/http_guard.c
+        ${USBNIC_CORE_DIR}/diag/stats.c
+        ${USBNIC_CORE_DIR}/diag/logring.c
+        ${USBNIC_CORE_DIR}/diag/usbtrace.c
+        ${USBNIC_CORE_DIR}/diag/blackbox.c
+        ${USBNIC_TINYUSB_NET}/dhserver.c)
+    target_include_directories(${target} PRIVATE
+        ${USBNIC_CORE_DIR}
+        ${USBNIC_CORE_DIR}/usb
+        ${USBNIC_CORE_DIR}/net
+        ${USBNIC_CORE_DIR}/http
+        ${USBNIC_CORE_DIR}/diag
+        ${USBNIC_TINYUSB_NET})
+    # USB trace: wrap the TinyUSB DCD entry points (no SDK changes)
+    target_link_options(${target} PRIVATE
+        -Wl,--wrap=dcd_event_handler -Wl,--wrap=dcd_edpt_stall)
+endfunction()

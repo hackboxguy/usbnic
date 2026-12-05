@@ -19,6 +19,7 @@
 
 #include "usbnic/http.h"
 #include "usbnic/json.h"
+#include "usbnic/usb.h"
 
 /* Version of the HTTP API in this header (/api/session, /api/info, /api/actions,
  * /api/action/<id>, /api/job). Bumped on incompatible changes; clients (the
@@ -41,7 +42,10 @@ typedef struct {
     void (*on_net)(usbnic_net_state_t s);   /* on every change of state */
     void (*shutdown)(void);                 /* before any reboot: leave pins and buses safe */
     void (*info_json)(json_t *j);           /* app fields inside "app":{...} of /api/info */
-} usbnic_app_t;                             /* any callback may be NULL */
+    /* USB functions after the network function, NULL-terminated, or NULL
+     * for none (usbnic/usb.h). Read once at boot, before USB starts. */
+    const usbnic_usb_function_t *const *usb_functions;
+} usbnic_app_t;                             /* any callback/pointer may be NULL */
 
 extern const usbnic_app_t usbnic_app;      /* defined by the app */
 

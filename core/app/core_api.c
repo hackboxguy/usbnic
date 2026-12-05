@@ -35,6 +35,7 @@
 #include "usbtrace.h"
 
 uint32_t g_bootsel_at_ms;
+const char *usbnic_usb_layout(void);
 extern uint32_t g_ncm_in_busy_us, g_ncm_in_xfers, g_ncm_in_bytes;
 
 #define INFO_MAX 3072
@@ -76,6 +77,7 @@ static void info_core(json_t *j) {
     json_u32(j, "uptime_s", port_time_ms() / 1000);
     json_str(j, "net_state", net_state_name[usbnic_net_state()]);
     json_u32(j, "usb_config", g_stats.usb_config);
+    json_str(j, "usb_layout", usbnic_usb_layout());
     json_bool(j, "mounted", tud_mounted());
     json_u32(j, "usb_mounts", g_stats.usb_mounts);
     json_u32(j, "dhcp_leases", g_stats.dhcp_leases);

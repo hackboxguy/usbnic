@@ -15,6 +15,7 @@ upload throughput and, with --reflash, a software-BOOTSEL reflash.
 Exit status 0 only if every check passed.
 """
 import argparse
+import glob
 import http.client
 import json
 import os
@@ -310,7 +311,34 @@ def test_page(rep, ip, info):
                       derived[:-1] + "2", f"{ip}, host {info['host_ip']}, expected {derived}")
         rep.check("hostname <app>-<4 hex>, alias <app>.usb", info["hostname"] == f"{app}-{info['uid'][-4:].lower()}"
                   and ALIAS == f"{app}.usb", f"{info['hostname']}, {ALIAS}")
+    if "usb_layout" in info:                    # phase 2b: layout -> PID (core/usb/usb_layout.c)
+        check_usb_layout(rep, info)
     return tok.group(0) if tok else None
+
+
+LAYOUT_PIDS = {"ncm": "4001", "ncm+tapster-hid": "4002"}
+APP_LAYOUTS = {"probe": "ncm", "wsled": "ncm"}
+
+
+def check_usb_layout(rep, info):
+    """The layout the app should have, and what this host enumerated (sysfs)."""
+    lay, app = info["usb_layout"], info["app"]["name"]
+    if app in APP_LAYOUTS:
+        rep.check(f"USB layout of {app} is {APP_LAYOUTS[app]}", lay == APP_LAYOUTS[app], lay)
+    dev = None
+    for d in glob.glob("/sys/bus/usb/devices/*/serial"):
+        try:
+            if open(d).read().strip() == info["uid"]:
+                dev = os.path.dirname(d)
+        except OSError:
+            pass
+    if not dev:
+        print("  INFO  USB device not found in sysfs (not Linux, or behind a VM): PID check skipped")
+        return
+    pid = open(os.path.join(dev, "idProduct")).read().strip()
+    vid = open(os.path.join(dev, "idVendor")).read().strip()
+    rep.check(f"enumerated VID:PID matches layout {lay}", vid == "cafe" and pid == LAYOUT_PIDS.get(lay),
+              f"{vid}:{pid}")
 
 
 def app_n(info, key):

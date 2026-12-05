@@ -22,6 +22,7 @@
 #define USBNIC_STR(x) USBNIC_STR2(x)
 
 extern uint8_t g_usb_config_index_last;
+void usbnic_usb_init(void);
 
 /* Identity of the image at a findable place: `strings <file.bin> | grep
  * usbnic-id:` works for every port and file format that is not compressed.
@@ -59,6 +60,7 @@ int main(void) {
     led_init();                         /* 0.9 s R/G/B self-test */
 
     ncm_profile_init();
+    usbnic_usb_init();                  /* configuration: network function + the app's */
     tusb_rhport_init_t dev_init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_AUTO};
     tusb_init(BOARD_TUD_RHPORT, &dev_init);
 

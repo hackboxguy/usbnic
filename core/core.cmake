@@ -17,6 +17,8 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/usb/usb_descriptors.c
         ${USBNIC_CORE_DIR}/usb/ncm_device.c
         ${USBNIC_CORE_DIR}/usb/ntb_validate.c
+        ${USBNIC_CORE_DIR}/usb/ncm_function.c
+        ${USBNIC_CORE_DIR}/usb/usb_layout.c
         ${USBNIC_CORE_DIR}/net/net_glue.c
         ${USBNIC_CORE_DIR}/net/net_services.c
         ${USBNIC_CORE_DIR}/net/dns_own.c

@@ -37,3 +37,7 @@ target_include_directories(test_http_parse PRIVATE ${CORE}/http)
 
 usbnic_unittest(test_json test_json.c ${CORE}/http/json.c)
 target_include_directories(test_json PRIVATE ${CORE}/include)
+
+usbnic_unittest(test_usb_layout test_usb_layout.c ${CORE}/usb/usb_layout.c ${CORE}/usb/ncm_function.c)
+target_include_directories(test_usb_layout BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub)
+target_include_directories(test_usb_layout PRIVATE ${CORE}/usb ${CORE}/include ${TUSB})

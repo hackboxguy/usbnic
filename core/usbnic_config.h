@@ -15,14 +15,12 @@
 /* ---- host-visible identity (plan 7.1, 7.2); an app may override any of
  * these in its app_config.h ---- */
 
-/* Test VID/PID until the pid.codes PID is granted (owner decision 2026-12-05:
- * kept through phase 2 and its Windows retest). One PID for the NCM layout,
- * shared by all apps. */
+/* Test VID until the pid.codes IDs are granted (owner decision 2026-12-05:
+ * kept through phase 2 and its Windows retest). The PID follows from the
+ * USB layout, one per descriptor layout shared by all apps
+ * (core/usb/usb_layout.c: ncm 0x4001, ncm+tapster-hid 0x4002). */
 #ifndef USBNIC_USB_VID
 #define USBNIC_USB_VID        0xCAFE
-#endif
-#ifndef USBNIC_USB_PID
-#define USBNIC_USB_PID        0x4001
 #endif
 #ifndef USBNIC_MANUFACTURER
 #define USBNIC_MANUFACTURER   "usbnic"

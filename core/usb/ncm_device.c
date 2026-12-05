@@ -13,6 +13,8 @@
  *    with bounds fixes listed there).
  *  - USBNIC: ncm_data_alt_active() for the app API's network state.
  *  - USBNIC: IN busy-time measurement uses the port clock (usbnic/port.h).
+ *  - USBNIC: the class driver is exported as usbnic_ncm_class_driver; the
+ *    driver list for TinyUSB is built in usb_descriptors.c.
  */
 /*
  * The MIT License (MIT)
@@ -1010,7 +1012,9 @@ const char *probe_ncm_set_profile(int i) {
 }
 
 // PROBE: register as an application class driver
-static usbd_class_driver_t const probe_ncm_driver = {
+// USBNIC: exported; the driver list (usbd_app_driver_get_cb) lives in
+// usb_descriptors.c, next to the app's own USB functions
+usbd_class_driver_t const usbnic_ncm_class_driver = {
   .name            = "PROBE_NCM",
   .init            = netd_init,
   .deinit          = netd_deinit,
@@ -1020,10 +1024,5 @@ static usbd_class_driver_t const probe_ncm_driver = {
   .xfer_cb         = netd_xfer_cb,
   .sof             = NULL,
 };
-
-usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count) {
-  *driver_count = 1;
-  return &probe_ncm_driver;
-}
 
 #endif // ( CFG_TUD_ENABLED && PROBE_OWN_NCM )

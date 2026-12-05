@@ -9,7 +9,7 @@
  *   POST /api/bootsel       app shutdown(), then reboot into the UF2 bootloader
  *   POST /api/diag/reset-max  restart the high-water marks in /api/info (tests
  *                           measure the peak of one section at a time)
- *   actions and jobs: action.c
+ *   actions and jobs: action.c; firmware update (/api/fw): fwupdate.c
  *
  * The server checks Host on every request and token + Origin on every POST.
  */
@@ -281,6 +281,7 @@ void core_api_init(void) {
     usbnic_http_post("/api/bootsel", &bootsel_ops, 1024);
     usbnic_http_post("/api/diag/reset-max", &reset_max_ops, 1024);
     action_api_init();
+    fwupd_api_init();
 }
 
 void core_api_listen(void) {

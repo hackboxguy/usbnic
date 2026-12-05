@@ -60,6 +60,7 @@ function(usbnic_port_finalize target output_name out_dir)
         math(EXPR _flash_b "${USBNIC_BOARD_FLASH_KB} * 1024")
         math(EXPR _a_off "${_boot_kb} * 1024")
         math(EXPR _b_off "(${_boot_kb} + ${_img_kb}) * 1024")
+        math(EXPR _rec_off "(${USBNIC_BOARD_FLASH_KB} - 128) * 1024")   # port.c: layout.fwrec, 8 KB
         set(_ptjson ${CMAKE_CURRENT_BINARY_DIR}/${target}_pt.json)
         configure_file(${USBNIC_ROOT}/ports/rp2/partition_table.json.in ${_ptjson} @ONLY)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
@@ -69,11 +70,19 @@ function(usbnic_port_finalize target output_name out_dir)
             COMMAND ${Python3_EXECUTABLE} -I ${USBNIC_ROOT}/tools/fwtool.py install
                     --image ${_dir}/${output_name}.uf2 --table ${_dir}/${output_name}_pt.uf2
                     --slot-a ${_a_off} --slot-b ${_b_off} --slot-size ${_img_kb}K --flash-size ${_flash_b}
-                    --out ${_dir}/${output_name}-install.uf2
+                    --records ${_rec_off},8192 --out ${_dir}/${output_name}-install.uf2
+            # the .fw update file for the web UI (System page): the SDK's
+            # slot-targeted image (TBYB) with a header naming chip, board, app,
+            # version and layout (core/app/fw_header.h)
+            COMMAND ${Python3_EXECUTABLE} -I ${USBNIC_ROOT}/tools/fwtool.py fw
+                    --image ${_dir}/${output_name}.uf2 --chip ${USBNIC_BOARD_CHIP} --board ${USBNIC_BOARD}
+                    --app ${USBNIC_APP} --version ${USBNIC_VERSION} --date ${USBNIC_SOURCE_DATE}
+                    --boot-kb ${_boot_kb} --slot-kb ${_img_kb} --out ${_dir}/${output_name}.fw
             COMMAND ${CMAKE_COMMAND} -E make_directory ${USBNIC_ROOT}/${out_dir}
             COMMAND ${CMAKE_COMMAND} -E copy ${_dir}/${output_name}-install.uf2
                     ${USBNIC_ROOT}/${out_dir}/${output_name}.uf2
-            COMMENT "usbnic: ${out_dir}/${output_name}.uf2 (install UF2: partition table + slot A)"
+            COMMAND ${CMAKE_COMMAND} -E copy ${_dir}/${output_name}.fw ${USBNIC_ROOT}/${out_dir}/${output_name}.fw
+            COMMENT "usbnic: ${out_dir}/${output_name}.uf2 (install UF2: partition table + slot A), .fw (update)"
             VERBATIM)
     else ()
         add_custom_command(TARGET ${target} POST_BUILD

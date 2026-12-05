@@ -253,6 +253,10 @@ static int action_begin(usbnic_req_t *r, uint32_t len) {
         usbnic_resp_printf(r, 404, "application/json", "{\"ok\":false,\"why\":\"unknown action\"}");
         return 404;
     }
+    if (fwupd_active()) {
+        usbnic_resp_printf(r, 409, "application/json", "{\"ok\":false,\"why\":\"firmware update running\"}");
+        return 409;
+    }
     if (J.res.state == JOB_RUNNING || S.req) {
         usbnic_resp_printf(r, 409, "application/json",
                            "{\"ok\":false,\"why\":\"busy\",\"job\":%lu,\"action\":\"%s\"}",
@@ -373,3 +377,9 @@ void action_task(void) {
 }
 
 void action_abort_job(const char *why) { job_abort(why); }
+
+const char *action_running(uint32_t *job) {
+    if (J.res.state != JOB_RUNNING) return NULL;
+    if (job) *job = J.res.id;
+    return J.res.act->id;
+}

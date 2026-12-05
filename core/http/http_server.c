@@ -10,6 +10,7 @@
 #include "lwip/stats.h"
 #include "lwip/tcp.h"
 
+#include "core_api.h"
 #include "http_parse.h"
 #include "logring.h"
 #include "stats.h"
@@ -333,6 +334,7 @@ static void handle_head(usbnic_req_t *c) {
         error_resp(c, 403, "bad host");
         return;
     }
+    fwupd_http_request(c->peer);           /* a trial image's "good start" */
     if (c->h.chunked) { error_resp(c, 501, "chunked body"); return; }
 
     if (c->h.method == HTTP_M_GET) {

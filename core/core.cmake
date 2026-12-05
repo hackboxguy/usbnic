@@ -30,6 +30,9 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/app/core_api.c
         ${USBNIC_CORE_DIR}/app/action.c
         ${USBNIC_CORE_DIR}/app/app_glue.c
+        ${USBNIC_CORE_DIR}/app/fwupdate.c
+        ${USBNIC_CORE_DIR}/app/fw_header.c
+        ${USBNIC_CORE_DIR}/app/sha256.c
         ${USBNIC_CORE_DIR}/diag/stats.c
         ${USBNIC_CORE_DIR}/diag/logring.c
         ${USBNIC_CORE_DIR}/diag/usbtrace.c

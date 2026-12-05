@@ -28,7 +28,7 @@ make                               # all supported app x board combinations -> o
 | `make flash` | flash the attached board (see below) |
 | `make clean` | removes `build/` and `out/` |
 
-Images are written to `out/usbnic-<app>-<board>-<version>.uf2`. Each build also checks the RAM and flash budget and prints it. An RP2350 `.uf2` in `out/` is an install UF2: it writes the partition table and puts the image in slot A, whatever the board held before (see [docs/architecture.md](docs/architecture.md#flash-layout-and-firmware-slots)).
+Images are written to `out/usbnic-<app>-<board>-<version>.uf2`. Each build also checks the RAM and flash budget and prints it. An RP2350 `.uf2` in `out/` is an install UF2: it writes the partition table and puts the image in slot A, whatever the board held before (see [docs/architecture.md](docs/architecture.md#flash-layout-and-firmware-slots)). Next to it, `out/usbnic-<app>-<board>-<version>.fw` is the update file for a running device: `tools/fwupdate.py out/<file>.fw` (or the System page) writes it into the other slot and restarts into it on trial; a device nobody talks to within 120 s after that goes back to the old firmware, by design ([details](docs/architecture.md#firmware-update)). RP2040 boards get update support later in phase 6.
 
 **Version.** The version comes from git (`git describe --tags`). A source archive has no git metadata: `git archive` and GitHub's source downloads fill in the `VERSION` file automatically. For any other copy, pass the version in: `make USBNIC_VERSION=1.2.3` (and set `SOURCE_DATE_EPOCH` for the build date). Without either, the image says `0.0.0-unknown` and 1970, and the build warns; never release such an image. `picotool info -a <file.uf2>` or `strings <file.bin> | grep usbnic-id:` shows what an image is.
 
@@ -78,7 +78,8 @@ third_party/       pinned submodules: pico-sdk 2.3.1, TinyUSB 0.18.0, lwIP 2.2.1
 tools/hosttest/    Linux host regression test against an attached device
 tools/unittest/    native unit tests
 tools/flash.sh     flashing front-end (finds the device, software BOOTSEL, board check)
-tools/fwtool.py    firmware files: RP2350 install UF2 (build-time)
+tools/fwtool.py    firmware files: RP2350 install UF2, .fw update file (build-time)
+tools/fwupdate.py  firmware update over the web API, reports the outcome
 docs/              implementation plan and design notes
 ```
 

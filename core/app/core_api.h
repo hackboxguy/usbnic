@@ -11,6 +11,14 @@ void core_api_listen(void);      /* after the app's init(): start the server */
 void action_api_init(void);
 void action_task(void);          /* every main-loop pass, after the app's task() */
 void action_abort_job(const char *why);  /* cancel() the running job, end it as failed */
+const char *action_running(uint32_t *job);  /* id of the running action (and its job), or NULL */
+
+/* firmware update (fwupdate.c) */
+void fwupd_boot(void);           /* early in main(): finish or report the last update */
+void fwupd_api_init(void);
+void fwupd_task(void);           /* every main-loop pass: trial window, reboots */
+void fwupd_http_request(uint32_t peer);  /* every request that passed the Host check */
+bool fwupd_active(void);         /* upload or reboot under way: no new jobs */
 
 void app_glue_init(void);        /* core routes, app init(), listen */
 void app_glue_task(void);        /* app task(), net state, actions */

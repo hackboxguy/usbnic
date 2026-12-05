@@ -43,14 +43,15 @@ Offsets in the table are physical flash offsets, never runtime addresses. rp2 (`
 | boot | none | 0 – 8 KB | RP2350: the partition table in the boot ROM's two 4 KB boot slots |
 | image (slot A) | 0 – 960 KB | 8 – 1988 KB (1980 KB) | firmware |
 | image2 (slot B) | 960 – 1920 KB | 1988 – 3968 KB (1980 KB) | second firmware slot (phase 6: update from the page) |
-| jobstore | 64 KB before the recorder | same | stored files / jobs (phase 7) |
+| update record | none (phase 6 step 5) | 3968 – 3976 KB (2 × 4 KB) | what the last firmware update did ([Firmware update](#firmware-update)) |
+| jobstore | 64 KB before the recorder | 56 KB before the recorder | stored files / jobs (phase 7) |
 | recorder | last 64 KB (4 × 16 KB) | same | flight recorder, where phase 1 put it |
 
 The RP2040 layout gets a boot stage in front of slot A in phase 6 step 5; until then it is the phase 2 layout.
 
 **RP2350: the boot ROM's A/B partitions.** Slots A and B are the A/B partition pair of a partition table (`ports/rp2/partition_table.json.in`; the rest of flash is unpartitioned and open to "absolute" UF2 blocks). The ROM boots whichever holds a valid image. Every image is linked at `0x10000000`. The ROM maps the booted partition there (QMI address translation, `ATRANS0`–`3`) for exactly the partition's size, so the same image runs from A or B. Two consequences:
 - **Flash outside the running partition is never read through `XIP_BASE`.** A read past the partition is a bus fault. The port reads it through the untranslated, uncached alias (`XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE` + physical offset; `port_slot_read`). `flash_range_erase`/`program` take physical offsets already. Code that needs flash outside the image goes through the port.
-- **Every image is "try before you buy" and hashed.** `PICO_CRT0_IMAGE_TYPE_TBYB=1` and `pico_hash_binary()`; the ROM checks the image's SHA-256 at every boot and refuses a corrupted one. A flash-update boot (`rom_reboot(FLASH_UPDATE, slot)`, or the ROM's own after a slot-targeted UF2) runs a TBYB image on trial until it calls `rom_explicit_buy()`. A normal boot never chooses an image still on trial. The buy and the trial logic come with the updater (phase 6 step 2).
+- **Every image is "try before you buy" and hashed.** `PICO_CRT0_IMAGE_TYPE_TBYB=1` and `pico_hash_binary()`; the ROM checks the image's SHA-256 at every boot and refuses a corrupted one. A flash-update boot (`rom_reboot(FLASH_UPDATE, slot)`, or the ROM's own after a slot-targeted UF2) runs a TBYB image on trial until it calls `rom_explicit_buy()`. A normal boot never chooses an image still on trial. The updater's trial and buy: [Firmware update](#firmware-update).
 
 Hashing needs picotool built with mbedtls, which is pico-sdk's own nested submodule (`git -C third_party/pico-sdk submodule update --init --depth 1 lib/mbedtls`; dual-licensed, used under Apache-2.0, host tool only). The build then uses its own picotool directory (`build/_picotool-mbedtls`), so an older picotool build without hashing is never picked up.
 
@@ -59,7 +60,7 @@ Hashing needs picotool built with mbedtls, which is pico-sdk's own nested submod
 2. the image at slot A, with the TBYB flag cleared in the IMAGE_DEF the ROM boots (the last one in the block loop: the one `explicit_buy` clears; the SDK's start block keeps its copy, which lies inside the hashed image data);
 3. slot B's first sector blank.
 
-The ROM then boots A by the normal rules: it is the only valid image, and not on trial. The same inputs give the same bytes. The SDK's own UF2 (slot-targeted, TBYB) stays in the build directory. Dropped on an A/B board, it goes to the partition that is not booting and runs on trial. The updater uses the same mechanism in step 2. `tools/flash.sh` drops only install UF2s on an RP2350 (`FORCE=1` overrides).
+The ROM then boots A by the normal rules: it is the only valid image, and not on trial. The same inputs give the same bytes. The SDK's own UF2 (slot-targeted, TBYB) stays in the build directory. Dropped on an A/B board, it goes to the partition that is not booting and runs on trial, under the updater's rules (it has to see a good start, below). The install UF2 also blanks the update record: a fresh install has no update history. `tools/flash.sh` drops only install UF2s on an RP2350 (`FORCE=1` overrides).
 
 **RP2350 recovery by UF2.** Hold BOOT while plugging the board in; it comes up as the `RP2350` drive whatever the flash holds. Then `make flash` (it finds the drive) or drag the install UF2 from `out/` onto it. That gives a working A/B layout from every state: the old single-image layout, the A/B layout with either slot running or on trial, a slot erased, or a hung image. A board that still answers on the network needs no button: `make flash` reboots it into the drive itself.
 - **Old single-image UF2s are not for A/B boards.** Builds from before phase 6 step 1, and plain SDK UF2s, are slot-targeted. On an A/B board the ROM puts such a file into the free slot, boots it with a flash update and, the image not being on trial, erases the other slot's first sector. A pre-A/B image then bus-faults on its first recorder read, before USB is up. The board looks dead until BOOT is held (tested).
@@ -88,7 +89,42 @@ The ROM then boots A by the normal rules: it is the only valid image, and not on
 | A2 refuses a slot-targeted UF2 without the E10 block when a table exists | hardware |
 | The E10 block erases the last 4 KB of a 4 MB A2 board | flash state after one drop, consistent with the datasheet |
 | The ROM leaves the TBYB bit out of the IMAGE_DEF's hashed metadata | inferred: bought images still boot, picotool verifies the hash |
+| Web update (`.fw`): A → B and B → A, the same app and across apps (probe → wsled → tapster → probe); trial, good start 4.2 s after the reset, buy, old slot erased | hardware, Linux |
+| Web update across USB layouts (probe/wsled `cafe:4001` → tapster `cafe:4002`, a composite device): Linux re-enumerates, leases and confirms within 8 s | hardware, Linux (tapster built for the stick with unconnected pins, outside the repo) |
+| tapster's `shutdown()` before the first flash write: pins read back as off, logged between "accepted" and "erasing" | hardware (no tip attached) |
+| An update nobody talks to: the trial image resets at 120 s with the reason, the old image runs, erases the unbought one and records "reverted" | hardware |
+| Refused at the header (board, chip, layout, too large, missing payload kind, damaged header, wrong size, not a `.fw`, 409 while a job runs): app keeps running, no `shutdown()`, no reset | hardware |
+| Hash mismatch after writing; upload cut off: slot erased, "failed", restart into the unchanged image | hardware |
+| Power loss between the buy and our erase: the old image forwards to the bought one, the ROM erases the old slot | phase 6 step 4 (not yet tested) |
 | A3+ ignores the E10 block; rollback versions and secure boot (OTP) | datasheet only; OTP is never written |
+
+## Firmware update
+
+From the web UI or any HTTP client with the page's token: upload a `.fw` file, the device writes it into the other slot and restarts into it **on trial**. RP2350 now; RP2040 after phase 6 steps 5–6 (until then `/api/fw` says `"supported":false` and an upload gets 501).
+
+**The `.fw` file** (`core/app/fw_header.h`, written by `tools/fwtool.py fw` in the build, next to the install UF2 in `out/`; same inputs, same bytes). A 512-byte header, then the payloads. The header names chip, board, app, version, build date and the flash layout (KB before the slots, slot size), and lists up to 4 payloads with kind, offset, size and SHA-256. Its own SHA-256 covers bytes 0–479. A signature field is reserved; files with one are refused for now (no OTP, no ROM secure boot). RP2350 has one payload: the SDK's slot-targeted image, hashed and TBYB, which runs from either slot. RP2040 will carry one image linked for each slot. `fwtool.py fwinfo FILE.fw` checks a file the way the device does, plus every payload hash.
+
+**The upload** (`POST /api/fw/update`, `core/app/fwupdate.c`):
+1. Refused at once (409 with the reason) while a job runs, the app is busy, the running image is still on trial, or another update runs. A refused start of a job while an update runs gets 409 too.
+2. The header, as soon as its 512 bytes are in: format, hash, chip, board, layout, a payload of the slot's kind that fits the slot, and the upload size against the header. A refusal here (400 / 422 with the reason) changes nothing: the app keeps running, `shutdown()` is not called, no flash is written. Same or older versions are accepted (the page says which before the user confirms).
+3. Accepted: the app's `shutdown()` (pins and buses safe: tapster reads its pins back and logs them), then the other slot's first sector is erased, then the image is written sector by sector as it arrives, **its first sector last**: until the end the slot holds nothing bootable.
+4. At the end the slot is read back against the payload's SHA-256, the first sector is written and read back, and the image's IMAGE_DEF must still say "on trial" (an image that does not would replace the running one with no trial). Then the update record and the answer (`{"ok":true,"rebooting":"trial",...}`), and 0.5 s later a flash-update reset into the slot.
+5. Anything failing after `shutdown()` (upload cut off, hash mismatch, flash error) erases the slot's first sector again, records "failed" with the reason, answers 500 if it still can, and restarts into the running image, which is unchanged.
+
+**The trial.** The new image starts on trial (RP2350: the ROM's TBYB; our watchdog replaces the ROM's). It buys itself (`rom_explicit_buy`), making itself permanent, once it has seen a **good start**: USB mounted, a DHCP lease, and one HTTP request (any path, Host check passed) from the leasing host. That is normally a few seconds after the reset (4 s on Linux). Then it erases the old slot's first sector and records "updated". **An update nobody talks to within 120 s reverts, by design**: the image logs which part of the good start was missing, records it, and resets without buying. The ROM then boots the old image, which erases the unbought one and records "reverted" with the reason. A crash, hang or reset on trial ends the same way (the watchdog), reported as "did not confirm itself". "Reverted" is final until the next upload. The ROM never starts an unbought image on a normal boot, and the old image erases it, so there is one trial per upload and no loop. There is no fallback after the buy.
+
+**The update record** (`layout.fwrec`, two 4 KB sectors of 256-byte entries, each with a sequence number and a hash; the newest valid entry counts; a full sector is followed by erasing the other, so the newest entry survives a power loss in that erase). States: `trial` (written before the reset), `forwarding`, `updated`, `reverted`, `failed`, with a reason, both versions and apps, the slots, and the boot session. At every boot the image reads it (`fwupd_boot()`, before USB):
+- **on trial:** start the 120 s window (a trial image that is not from an upload, e.g. a slot-targeted UF2 dropped by hand, gets a record and the same rules);
+- **record "trial", running the target:** a normal boot picked it, so it was bought; the reset came between the buy and the erase. Erase the old slot, record "updated";
+- **record "trial", running the old slot, target bought:** the same reset, but the ROM picked the old image (equal versions: A wins). Record "forwarding" and flash-update-boot the target; the ROM erases this slot's first sector on that boot. A second try covers a power loss before that erase. If it comes back after two tries, it records "failed" and erases the target, so this never loops (phase 6 step 4 tests it with the real ROM);
+- **record "trial", running the old slot, target still on trial:** reverted (above);
+- **target empty:** "failed: the new image is gone from its slot".
+
+`GET /api/fw` (read-only, Host-checked like every request) shows the running slot, what the other slot holds (`empty`, `trial`, `bought`), the trial time left, upload progress, and the last record. `tools/fwupdate.py FILE.fw` does what the page does and reports the outcome; `--no-confirm` stays silent to test the revert.
+
+**Security.** Firmware update is a token-guarded POST like every other action: whoever can load the page can replace the firmware. Behind a reverse proxy that is everyone on the proxy's network segment (see [HTTP and security](#http-and-security)). The `.fw` checks catch the wrong board and damaged files, not a malicious one; signed files are reserved in the format.
+
+**Recovery.** As for any state of the flash: BOOT held while plugging in, then the install UF2 ([RP2350 recovery by UF2](#flash-layout-and-firmware-slots)). An update never touches the bootloader, the partition table or the running image's slot.
 
 ## Main loop
 
@@ -152,6 +188,8 @@ The styles use CSS variables, one accent colour, light and dark by `prefers-colo
 
 **Through a reverse proxy** (e.g. a host that forwards the device's page to another PC, rewriting Host and Origin): the pages work, as every URL is relative and the token is a header. Two checks on `/system` mean less there. The proxy check compares the boot nonce and the address the device saw the browser at with the leased address. A proxy on the host that holds the lease passes it, so "pass" there does not mean "direct"; it catches a proxy elsewhere. In the CSRF self-test, steps 4 and 5 target the device's other name (`<app>.usb` when the page was loaded by an IP address). If that name does not resolve on the browser's PC, both end "blocked" and pass without reaching the device; run T10 on a PC attached to the device.
 
+**A proxy widens who can replace the firmware.** Firmware update is a token-guarded action like any other: anyone who can reach the page can get the token and upload a `.fw`. Directly attached, that is the host. Behind a reverse proxy it is everyone who can reach the proxy, i.e. the whole network segment. Proxy the device only on networks where that is acceptable ([Firmware update](#firmware-update)).
+
 ## Apps
 
 - **probe**: diagnostics and the regression reference: download/upload test routes, the data-source test action, the T9/T10 page, the results JSON.
@@ -188,7 +226,7 @@ Part 1 added 5 × 1 KB request heads and a 1.5 KB fill buffer to bss; part 2 add
 | rest (TinyUSB, lwIP pools, USB trace, stats, SDK) | ~14 KB | ~14 KB | ~13 KB | |
 | **static total** | **~124 KB** | **~74 KB** | **≤ 64 KB** | |
 
-On top of the static RAM: the C heap (`malloc`: the job's 4 KB upload ring, the 3 KB `/api/info` buffer, small response bodies), peak 12 KB in hosttest (`/api/info` → `heap_arena`), and the stack. On a 128 KB part this leaves ~40 KB for an app instead of the plan's 48 KB; the remaining levers (`MEM_SIZE` 16 KB at ~485 KB/s, fewer connections) are per-board settings for the STM32 port.
+On top of the static RAM: the C heap (`malloc`: the job's 4 KB upload ring, the 3 KB `/api/info` buffer, small response bodies; during a firmware upload two 4 KB sector buffers, and 4 KB for the buy), peak 12 KB in hosttest (`/api/info` → `heap_arena`), and the stack. On a 128 KB part this leaves ~40 KB for an app instead of the plan's 48 KB; the remaining levers (`MEM_SIZE` 16 KB at ~485 KB/s, fewer connections) are per-board settings for the STM32 port.
 
 **Link-time budget** (`cmake/check_budget.cmake`, after every link): static RAM (`.data` + `.bss`) must stay within `USBNIC_CORE_RAM_KB` (80, `core/core.cmake`) + the app's `USBNIC_APP_RAM_KB` (default 8, `app.cmake`), and the image within the port's image slot. Each build prints both, e.g. `static RAM 76096 of 90112 B (84 %), image 164716 of 983040 B (16 %)`.
 
@@ -207,7 +245,8 @@ The peak was 28.4 KB of 32 KB on RP2350 and 16–17 KB on RP2040 in part 2: conc
 
 ## Tests
 
-- `make test`: native unit tests (`tools/unittest`), built with ASan/UBSan and `-Werror`. Each test compiles the firmware's own source file: `dns_parse.c`, `http_guard.c`, `http_parse.c`, `json.c`, `ntb_validate.c`, `usb_layout.c` + `ncm_function.c` (the released configuration descriptor as golden bytes, every output buffer size from 0 up), and the tapster core (`apps/tapster/tapster_core.c`) with the tapster project's fake HAL and clicker model. The parser tests include a randomised mutation loop on exact-size heap buffers, so any out-of-bounds access fails the test.
+- `make test`: native unit tests (`tools/unittest`), built with ASan/UBSan and `-Werror`. Each test compiles the firmware's own source file: `dns_parse.c`, `http_guard.c`, `http_parse.c`, `json.c`, `ntb_validate.c`, `usb_layout.c` + `ncm_function.c` (the released configuration descriptor as golden bytes, every output buffer size from 0 up), the tapster core (`apps/tapster/tapster_core.c`) with the tapster project's fake HAL and clicker model, and `fw_header.c` + `sha256.c` (FIPS 180-4 vectors; a `.fw` written by `fwtool.py testfw`, so the C reader and the Python writer agree; every header byte flipped once). `tools/fwtool.py --selftest` covers the install UF2 and the `.fw` writer. The parser tests include a randomised mutation loop on exact-size heap buffers, so any out-of-bounds access fails the test.
 - `tools/hosttest/hosttest.py`: Linux host regression test against an attached device (finds the device by itself; link/DHCP incl. the Android router rule as root, address and names, DNS, mDNS, page, `/api/info`, CSRF matrix, HTTP server behaviour incl. stalled connections, actions and jobs, the pages (`/system` controls only on `/system`, content types, the page CSP, `/system`'s version line and the app page's header in headless Chromium if installed), download CRC and throughput, upload, lwIP heap peak per section, optional reflash).
+- `tools/fwupdate.py FILE.fw`: a firmware update over the API, waits for the trial and reports the record (`--no-confirm`: the revert; `--expect refused|failed`: the error paths).
 - `docs/windows-checklist.md`: the manual Windows run (T1–T11).
 - Two devices on one PC (phase 2): probe (RP2350) and wsled (RP2040) behind one USB 2.0 hub, both hosttests at once: all checks pass, each with its own `/30`. Behind that hub upload measured 778 KB/s (device count 762 KB/s) against ~505 KB/s on a direct root port, download 488 against 503 KB/s; full-speed transfers through a high-speed hub's transaction translator are scheduled differently. Use a direct port for comparable throughput numbers.

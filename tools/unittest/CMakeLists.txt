@@ -60,4 +60,13 @@ add_test(NAME hosttest_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${HOSTTEST
 # firmware files (install UF2, later the .fw update file): build-time tool
 set(FWTOOL ${CMAKE_CURRENT_SOURCE_DIR}/../fwtool.py)
 add_test(NAME fwtool_selftest COMMAND ${PYTHON3} -I ${FWTOOL} --selftest)
-add_test(NAME fwtool_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${FWTOOL})
+add_test(NAME fwtool_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${FWTOOL} ${CMAKE_CURRENT_SOURCE_DIR}/../fwupdate.py)
+
+# .fw header (core/app): SHA-256 vectors, and a file written by fwtool, so the
+# C reader and the Python writer agree on the format
+add_executable(test_fw_header test_fw_header.c ${CORE}/app/fw_header.c ${CORE}/app/sha256.c)
+target_include_directories(test_fw_header PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CORE}/app)
+add_test(NAME fwtool_testfw COMMAND ${PYTHON3} -I ${FWTOOL} testfw ${CMAKE_CURRENT_BINARY_DIR}/test.fw)
+set_tests_properties(fwtool_testfw PROPERTIES FIXTURES_SETUP testfw)
+add_test(NAME test_fw_header COMMAND test_fw_header ${CMAKE_CURRENT_BINARY_DIR}/test.fw)
+set_tests_properties(test_fw_header PROPERTIES FIXTURES_REQUIRED testfw)

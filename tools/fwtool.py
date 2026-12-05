@@ -11,12 +11,22 @@
       it says whatever the board holds now (old single-image layout, A/B,
       blank) and then boots the image in A by the normal rules: B is not
       bootable, and A is not on trial.
+      --records OFF,SIZE blanks the firmware-update record as well (a fresh
+      install has no update history).
+  fwtool.py fw --image app.uf2 --chip C --board B --app A --version V
+               --date D --boot-kb N --slot-kb N --out app.fw
+      The .fw update file for the web UI (core/app/fw_header.h): a 512-byte
+      header naming chip, board, app, version and flash layout, then the
+      image with its SHA-256. RP2350: the SDK's slot-targeted UF2, which
+      must be "try before you buy" (the device runs it on trial).
+  fwtool.py fwinfo FILE.fw    check a .fw file (header and payload hashes) and print it
   fwtool.py info FILE.uf2     blocks per family, address ranges, IMAGE_DEF flags
   fwtool.py --selftest
 
 Output is a function of the inputs only (same inputs, same bytes).
 """
 import argparse
+import hashlib
 import struct
 import sys
 
@@ -177,7 +187,7 @@ def parse_size(s):
     return int(s.rstrip('K'), 0) * mul
 
 
-def make_install(image_uf2, table_uf2, slot_a, slot_b, slot_size, flash_size):
+def make_install(image_uf2, table_uf2, slot_a, slot_b, slot_size, flash_size, records=None):
     if slot_a % SECTOR or slot_b % SECTOR or slot_b < slot_a + slot_size or slot_b + slot_size > flash_size:
         raise FwError('bad layout: A 0x%x, B 0x%x, slot %d, flash %d' % (slot_a, slot_b, slot_size, flash_size))
     table = uf2_read(table_uf2)
@@ -193,6 +203,11 @@ def make_install(image_uf2, table_uf2, slot_a, slot_b, slot_size, flash_size):
     out = [(addr, bytes(pl)) for _fam, addr, pl, _f in table]
     out += [(XIP_BASE + slot_a + (a - XIP_BASE), bytes(pages[a])) for a in sorted(pages)]
     out += [(XIP_BASE + slot_b + o, b'\xff' * PAGE) for o in range(0, SECTOR, PAGE)]
+    if records:
+        r_off, r_size = records
+        if r_off % SECTOR or r_size % SECTOR or r_off < slot_b + slot_size or r_off + r_size > flash_size:
+            raise FwError('bad update-record region 0x%x+%d' % (r_off, r_size))
+        out += [(XIP_BASE + r_off + o, b'\xff' * PAGE) for o in range(0, r_size, PAGE)]
     return uf2_write(out, FAMILY_ABSOLUTE), cleared, hi - lo
 
 
@@ -201,7 +216,9 @@ def cmd_install(a):
         img = f.read()
     with open(a.table, 'rb') as f:
         pt = f.read()
-    data, cleared, size = make_install(img, pt, a.slot_a, a.slot_b, parse_size(a.slot_size), a.flash_size)
+    records = tuple(int(x, 0) for x in a.records.split(',')) if a.records else None
+    data, cleared, size = make_install(img, pt, a.slot_a, a.slot_b, parse_size(a.slot_size), a.flash_size,
+                                       records)
     with open(a.out, 'wb') as f:
         f.write(data)
     print('fwtool: %s: table + %d-byte image at 0x%x (TBYB bit cleared: %s) + B blank at 0x%x'
@@ -228,6 +245,111 @@ def cmd_info(a):
                 pass
         for p, flags in sorted(found):
             print('IMAGE_DEF at 0x%08x: flags 0x%04x, tbyb %s' % (p, flags, 'set' if flags & IMAGE_TYPE_TBYB else 'clear'))
+
+
+# ---------------------------------------------------------------- .fw
+FW_MAGIC = b'USBNICFW'
+FW_HEADER = 512
+KIND_RP2350_IMAGE = 1
+KIND_NAMES = {1: 'rp2350 image (A or B)', 2: 'rp2040 image, slot A', 3: 'rp2040 image, slot B'}
+FW_TEXT = (('chip', 24, 16), ('board', 40, 32), ('app', 72, 32), ('version', 104, 48), ('date', 152, 24))
+
+
+def rp2350_payload(image_uf2, slot_size):
+    """The slot image from the SDK's UF2: its rp2350-arm-s pages from
+    0x10000000 (gaps 0xff), checked to be TBYB."""
+    pages = image_pages(uf2_read(image_uf2), FAMILY_RP2350_ARM_S)
+    lo, hi = min(pages), max(pages) + PAGE
+    if lo != XIP_BASE or hi - XIP_BASE > slot_size:
+        raise FwError('image 0x%08x..0x%08x does not fit a %d-byte slot linked at 0x%08x'
+                      % (lo, hi, slot_size, XIP_BASE))
+    defs = image_defs(Flat(pages), XIP_BASE)
+    if not defs or not defs[-1][1] & IMAGE_TYPE_TBYB:
+        raise FwError('image is not "try before you buy": the device could not run it on trial')
+    img = bytearray(b'\xff' * (hi - lo))
+    for a, p in pages.items():
+        img[a - lo:a - lo + PAGE] = p
+    return bytes(img)
+
+
+def make_fw(meta, payloads):
+    """meta: dict chip/board/app/version/date (str), boot_kb, slot_kb (int);
+    payloads: [(kind, bytes)] -> .fw bytes."""
+    if not 1 <= len(payloads) <= 4:
+        raise FwError('1 to 4 payloads')
+    h = bytearray(FW_HEADER)
+    h[0:8] = FW_MAGIC
+    body, table, off = b'', [], FW_HEADER
+    for kind, data in payloads:
+        table.append(struct.pack('<4I', kind, off, len(data), 0) + hashlib.sha256(data).digest())
+        body += data
+        off += len(data)
+    struct.pack_into('<4I', h, 8, 1, FW_HEADER, off, 0)
+    for name, o, n in FW_TEXT:
+        v = meta[name].encode('ascii')
+        if not 0 < len(v) < n or any(c < 0x20 or c > 0x7e or c in b'"\\' for c in v):
+            raise FwError('%s %r: 1..%d printable characters, no quotes' % (name, meta[name], n - 1))
+        h[o:o + len(v)] = v
+    struct.pack_into('<4I', h, 176, meta['boot_kb'], meta['slot_kb'], len(payloads), 0)
+    h[192:192 + 48 * len(table)] = b''.join(table)
+    h[480:512] = hashlib.sha256(bytes(h[:480])).digest()
+    return bytes(h) + body
+
+
+def read_fw(data):
+    """Check a .fw file like the device does (header) plus every payload
+    hash -> (meta, [(kind, offset, size)])."""
+    if len(data) < FW_HEADER or data[:8] != FW_MAGIC:
+        raise FwError('not a usbnic .fw file')
+    h = data[:FW_HEADER]
+    fmt, hsize, fsize, flags = struct.unpack_from('<4I', h, 8)
+    if (fmt, hsize, flags) != (1, FW_HEADER, 0) or struct.unpack_from('<I', h, 384)[0] != 0:
+        raise FwError('unsupported .fw format/flags/signature')
+    if hashlib.sha256(h[:480]).digest() != h[480:512]:
+        raise FwError('.fw header hash mismatch')
+    if fsize != len(data):
+        raise FwError('.fw size %d, header says %d' % (len(data), fsize))
+    meta = {name: h[o:o + n].split(b'\0')[0].decode('ascii') for name, o, n in FW_TEXT}
+    meta['boot_kb'], meta['slot_kb'], n = struct.unpack_from('<3I', h, 176)
+    if not 1 <= n <= 4:
+        raise FwError('bad payload count')
+    out, end = [], FW_HEADER
+    for i in range(n):
+        kind, off, size, _z = struct.unpack_from('<4I', h, 192 + 48 * i)
+        if not kind or not size or off < end or off + size > fsize:
+            raise FwError('bad payload table')
+        if hashlib.sha256(data[off:off + size]).digest() != h[192 + 48 * i + 16:192 + 48 * i + 48]:
+            raise FwError('payload %d hash mismatch' % i)
+        out.append((kind, off, size))
+        end = off + size
+    if end != fsize:
+        raise FwError('payloads do not end at the end of the file')
+    return meta, out
+
+
+def cmd_fw(a):
+    with open(a.image, 'rb') as f:
+        img = f.read()
+    if a.chip != 'rp2350':
+        raise FwError('fw: only rp2350 so far')
+    meta = {'chip': a.chip, 'board': a.board, 'app': a.app, 'version': a.version, 'date': a.date,
+            'boot_kb': a.boot_kb, 'slot_kb': a.slot_kb}
+    payload = rp2350_payload(img, a.slot_kb * 1024)
+    data = make_fw(meta, [(KIND_RP2350_IMAGE, payload)])
+    read_fw(data)
+    with open(a.out, 'wb') as f:
+        f.write(data)
+    print('fwtool: %s: %s %s %s for %s, %d-byte image' % (a.out, a.app, a.version, a.chip, a.board, len(payload)))
+
+
+def cmd_fwinfo(a):
+    with open(a.file, 'rb') as f:
+        meta, payloads = read_fw(f.read())
+    for k in ('chip', 'board', 'app', 'version', 'date'):
+        print('%-8s %s' % (k, meta[k]))
+    print('layout   %d KB before the slots, %d KB slots' % (meta['boot_kb'], meta['slot_kb']))
+    for kind, off, size in payloads:
+        print('payload  %s: %d bytes at %d, sha256 ok' % (KIND_NAMES.get(kind, 'kind %d' % kind), size, off))
 
 
 # ---------------------------------------------------------------- self-test
@@ -301,6 +423,34 @@ def selftest():
         check('refuses: broken block loop', False)
     except FwError:
         check('refuses: broken block loop', True)
+    out_r = make_install(uf2, pt, 0x2000, 0x1F1000, 1980 * 1024, 4 << 20, (0x3E0000, 0x2000))[0]
+    r_pages = [(a, p) for _f, a, p, _fl in uf2_read(out_r) if a >= XIP_BASE + 0x3E0000]
+    check('install --records blanks the update record (8 KB of 0xff)',
+          [a for a, _p in r_pages] == [XIP_BASE + 0x3E0000 + o for o in range(0, 0x2000, PAGE)] and
+          all(p == b'\xff' * PAGE for _a, p in r_pages))
+    meta = {'chip': 'rp2350', 'board': 'rp2350-nologo-usb', 'app': 'probe', 'version': '1.2.3-4-gabcdef0',
+            'date': '2026-12-05T00:00:00Z', 'boot_kb': 8, 'slot_kb': 1980}
+    payload = rp2350_payload(uf2, 1980 * 1024)
+    check('fw payload = the image bytes from 0x10000000', payload == bytes(img))
+    fw = make_fw(meta, [(KIND_RP2350_IMAGE, payload)])
+    m2, pl = read_fw(fw)
+    check('fw: header round trip, payload right after the header',
+          m2 == meta and pl == [(1, 512, len(img))] and fw[512:] == bytes(img) and
+          fw[:8] == FW_MAGIC and hashlib.sha256(fw[:480]).digest() == fw[480:512])
+    check('fw: reproducible', make_fw(meta, [(KIND_RP2350_IMAGE, payload)]) == fw)
+    for name, f in (('flipped payload byte', fw[:600] + bytes([fw[600] ^ 1]) + fw[601:]),
+                    ('flipped header byte', fw[:30] + bytes([fw[30] ^ 1]) + fw[31:]),
+                    ('truncated', fw[:-1])):
+        try:
+            read_fw(f)
+            check('fwinfo refuses: ' + name, False)
+        except FwError:
+            check('fwinfo refuses: ' + name, True)
+    try:
+        rp2350_payload(uf2_clear, 1980 * 1024)
+        check('fw refuses an image that is not TBYB', False)
+    except FwError:
+        check('fw refuses an image that is not TBYB', True)
     return ok
 
 
@@ -315,7 +465,18 @@ def main(argv=None):
     p.add_argument('--slot-b', required=True, type=lambda s: int(s, 0))
     p.add_argument('--slot-size', required=True)
     p.add_argument('--flash-size', required=True, type=lambda s: int(s, 0))
+    p.add_argument('--records', help='OFF,SIZE of the update record to blank')
     p.add_argument('--out', required=True)
+    p = sub.add_parser('fw', help='.fw update file')
+    p.add_argument('--image', required=True)
+    for k in ('chip', 'board', 'app', 'version', 'date', 'out'):
+        p.add_argument('--' + k, required=True)
+    p.add_argument('--boot-kb', required=True, type=int)
+    p.add_argument('--slot-kb', required=True, type=int)
+    p = sub.add_parser('fwinfo', help='check and print a .fw file')
+    p.add_argument('file')
+    p = sub.add_parser('testfw', help='write a small valid .fw (unit tests)')
+    p.add_argument('out')
     p = sub.add_parser('info', help='what a UF2 holds')
     p.add_argument('file')
     a = ap.parse_args(argv)
@@ -324,6 +485,16 @@ def main(argv=None):
             return 0 if selftest() else 1
         if a.cmd == 'install':
             cmd_install(a)
+        elif a.cmd == 'fw':
+            cmd_fw(a)
+        elif a.cmd == 'fwinfo':
+            cmd_fwinfo(a)
+        elif a.cmd == 'testfw':
+            uf2, _img = _test_image()
+            meta = {'chip': 'rp2350', 'board': 'rp2350-nologo-usb', 'app': 'probe', 'version': '1.2.3',
+                    'date': '2026-12-05T00:00:00Z', 'boot_kb': 8, 'slot_kb': 1980}
+            with open(a.out, 'wb') as f:
+                f.write(make_fw(meta, [(KIND_RP2350_IMAGE, rp2350_payload(uf2, 1980 * 1024))]))
         elif a.cmd == 'info':
             cmd_info(a)
         else:

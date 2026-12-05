@@ -104,6 +104,7 @@ typedef struct {
     port_region_t boot;             /* before the slots: partition table (RP2350); size 0 if none */
     port_region_t image;            /* image slot A (link-time checked) */
     port_region_t image2;           /* image slot B, same size (phase 6: web-UI update) */
+    port_region_t fwrec;            /* firmware-update record (2 sectors); size 0 if none */
     port_region_t jobstore;         /* stored files / jobs (phase 7) */
     port_region_t recorder;         /* flight recorder slots */
 } port_flash_layout_t;
@@ -121,5 +122,32 @@ bool     port_slot_erase(unsigned slot);
 bool     port_slot_erase_range(unsigned slot, uint32_t off, uint32_t len);
 bool     port_slot_write(unsigned slot, uint32_t off, const void *data, size_t len);
 bool     port_slot_read(unsigned slot, uint32_t off, void *buf, size_t len);
+
+/* ---- raw flash (offsets from the start of flash, physical) ----
+ * For the firmware updater: the other image slot and the update record.
+ * Refused (false) outside flash, unaligned (erase: erase_size; program:
+ * write_size), or touching the boot region or the running image's slot.
+ * Erase runs sector by sector with interrupts back on in between. */
+bool port_flash_erase(uint32_t off, uint32_t len);
+bool port_flash_program(uint32_t off, const void *data, size_t len);
+bool port_flash_read(uint32_t off, void *buf, size_t len);
+
+/* ---- firmware slots (phase 6) ----
+ * Slot 0 = layout.image (A), 1 = layout.image2 (B). */
+int  port_fw_running(void);                 /* slot of the running image; -1: no update support */
+uint32_t port_fw_payload_kind(int slot);    /* .fw payload kind for that slot (fw_header.h); 0 none */
+/* The running image was started on trial: the boot ROM (RP2350 "try before
+ * you buy") or the boot stage runs the other slot at the next reset unless
+ * port_fw_buy() makes it permanent. */
+bool port_fw_on_trial(void);
+bool port_fw_buy(void);
+/* What the slot's image metadata says (not a hash check): */
+typedef enum { PORT_FW_EMPTY, PORT_FW_TRIAL, PORT_FW_BOUGHT } port_fw_slot_t;
+port_fw_slot_t port_fw_slot_state(int slot);
+/* Reset into the image in slot: on trial if it is a trial image (RP2350:
+ * FLASH_UPDATE boot; for a bought image the ROM erases the other slot's
+ * first sector). */
+void port_fw_boot_slot(int slot) __attribute__((noreturn));
+void port_reboot(void) __attribute__((noreturn));   /* plain reset, normal boot */
 
 #endif /* USBNIC_PORT_H */

@@ -3,6 +3,7 @@
 #include "usbnic/port.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hardware/flash.h"
@@ -13,6 +14,10 @@
 #include "hardware/watchdog.h"
 #include "pico/binary_info.h"
 #include "pico/bootrom.h"
+#if PICO_RP2350
+#include "boot/picobin.h"
+#include "boot/picoboot_constants.h"
+#endif
 #include "pico/rand.h"
 #include "pico/stdlib.h"
 #include "pico/unique_id.h"
@@ -28,7 +33,15 @@ bi_decl(bi_program_build_attribute("app=" USBNIC_APP_NAME))
 bi_decl(bi_program_build_attribute("board=" USBNIC_BOARD_NAME))
 bi_decl(bi_program_build_attribute("chip=" USBNIC_CHIP_NAME))
 
+#if PICO_RP2350
+static boot_info_t boot_info;           /* how the ROM started us (read once) */
+static bool boot_info_ok;
+#endif
+
 void port_init(void) {
+#if PICO_RP2350
+    boot_info_ok = rom_get_boot_info(&boot_info);
+#endif
 #if PROBE_UART_LOG
     stdio_uart_init();      /* UART0 on GP0 (TX) / GP1 (RX), 115200 8N1 */
 #endif
@@ -169,7 +182,8 @@ void port_console_write(const char *s, size_t len) {
  * RP2040: [image | image2 | jobstore 64 KB | recorder 4 x 16 KB]
  *   image and image2 split the rest evenly (64 KB aligned): 960 KB each on
  *   2 MB flash. (Phase 6 step 5 adds the boot stage in front.)
- * RP2350: [partition table 8 KB | A | B | jobstore 64 KB | recorder 4 x 16 KB]
+ * RP2350: [partition table 8 KB | A | B | update record 8 KB | jobstore 56 KB |
+ *          recorder 4 x 16 KB]
  *   The boot ROM's two boot slots (4 KB each) hold the partition table; A
  *   and B are its linked A/B partitions, 4 KB aligned: 1980 KB each on 4 MB.
  *   The ROM maps the booted partition to XIP_BASE (address translation), so
@@ -184,7 +198,9 @@ void port_console_write(const char *s, size_t len) {
 #define BOOT_SIZE     (8 * KB)
 #define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - BOOT_SIZE - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (4 * KB)) * (4 * KB))
 #define FLASH_READ_BASE XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE
+#define FWREC_SIZE    (8 * KB)
 #else
+#define FWREC_SIZE    0u
 #define BOOT_SIZE     0u
 #define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (64 * KB)) * (64 * KB))
 #define FLASH_READ_BASE XIP_BASE
@@ -197,7 +213,8 @@ static const port_flash_layout_t layout = {
     .boot       = {0, BOOT_SIZE},
     .image      = {BOOT_SIZE, IMAGE_SIZE},
     .image2     = {BOOT_SIZE + IMAGE_SIZE, IMAGE_SIZE},
-    .jobstore   = {PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE, JOBSTORE_SIZE},
+    .fwrec      = {PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE, FWREC_SIZE},
+    .jobstore   = {PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE + FWREC_SIZE, JOBSTORE_SIZE - FWREC_SIZE},
     .recorder   = {PICO_FLASH_SIZE_BYTES - RECORDER_SIZE, RECORDER_SIZE},
 };
 _Static_assert(BOOT_SIZE + 2 * IMAGE_SIZE + JOBSTORE_SIZE + RECORDER_SIZE <= PICO_FLASH_SIZE_BYTES, "flash layout");
@@ -247,3 +264,131 @@ bool port_slot_read(unsigned slot, uint32_t off, void *buf, size_t len) {
     memcpy(buf, (const uint8_t *)(FLASH_READ_BASE + slot_off(slot) + off), len);
     return true;
 }
+
+/* ---- raw flash (updater) ---- */
+
+static bool overlaps(uint32_t off, uint32_t len, port_region_t r) {
+    return r.size && off < r.offset + r.size && r.offset < off + len;
+}
+
+static bool flash_ok(uint32_t off, uint32_t len) {
+    if (off > PICO_FLASH_SIZE_BYTES || len > PICO_FLASH_SIZE_BYTES - off) return false;
+    int run = port_fw_running();
+    port_region_t own = run == 1 ? layout.image2 : layout.image;   /* RP2040: always A */
+    return !overlaps(off, len, layout.boot) && !overlaps(off, len, own);
+}
+
+bool port_flash_erase(uint32_t off, uint32_t len) {
+    if (off % FLASH_SECTOR_SIZE || len % FLASH_SECTOR_SIZE || !flash_ok(off, len)) return false;
+    for (uint32_t o = off; o < off + len; o += FLASH_SECTOR_SIZE) {
+        uint32_t irq = save_and_disable_interrupts();
+        flash_range_erase(o, FLASH_SECTOR_SIZE);
+        restore_interrupts(irq);
+    }
+    return true;
+}
+
+bool port_flash_program(uint32_t off, const void *data, size_t len) {
+    if (off % FLASH_PAGE_SIZE || len % FLASH_PAGE_SIZE || !flash_ok(off, (uint32_t)len)) return false;
+    /* page by page: ~1 ms each with interrupts off */
+    for (size_t o = 0; o < len; o += FLASH_PAGE_SIZE) {
+        uint32_t irq = save_and_disable_interrupts();
+        flash_range_program(off + o, (const uint8_t *)data + o, FLASH_PAGE_SIZE);
+        restore_interrupts(irq);
+    }
+    return true;
+}
+
+bool port_flash_read(uint32_t off, void *buf, size_t len) {
+    if (off > PICO_FLASH_SIZE_BYTES || len > PICO_FLASH_SIZE_BYTES - off) return false;
+    memcpy(buf, (const uint8_t *)(FLASH_READ_BASE + off), len);
+    return true;
+}
+
+/* ---- firmware slots ----
+ * RP2350: the boot ROM's A/B partitions (partition table entries 0 and 1)
+ * with "try before you buy" images; docs/architecture.md, "Firmware update".
+ * RP2040: no update support yet (phase 6 step 5). */
+#if PICO_RP2350
+int port_fw_running(void) {
+    if (!boot_info_ok || boot_info.partition < 0 || boot_info.partition > 1) return -1;
+    return boot_info.partition;
+}
+
+uint32_t port_fw_payload_kind(int slot) { return slot == 0 || slot == 1 ? 1u : 0u; }
+
+bool port_fw_on_trial(void) {
+    return boot_info_ok && (boot_info.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING);
+}
+
+bool port_fw_buy(void) {
+    uint8_t *buf = malloc(FLASH_SECTOR_SIZE);      /* the ROM rewrites the image's first sector */
+    if (!buf) return false;
+    int rc = rom_explicit_buy(buf, FLASH_SECTOR_SIZE);
+    free(buf);
+    return rc == 0;
+}
+
+static uint32_t rd32(uint32_t off) { return *(const volatile uint32_t *)(FLASH_READ_BASE + off); }
+
+/* The image's block loop (picobin, as tools/fwtool.py reads it): the first
+ * block within the first 4 KB, then the links. The ROM boots the last
+ * executable IMAGE_DEF in the loop; its TBYB flag says trial or bought. */
+port_fw_slot_t port_fw_slot_state(int slot) {
+    if (slot != 0 && slot != 1) return PORT_FW_EMPTY;
+    uint32_t base = slot ? layout.image2.offset : layout.image.offset;
+    uint32_t first = UINT32_MAX;
+    for (uint32_t o = 0; o < FLASH_SECTOR_SIZE; o += 4)
+        if (rd32(base + o) == PICOBIN_BLOCK_MARKER_START) { first = o; break; }
+    if (first == UINT32_MAX) return PORT_FW_EMPTY;
+    int32_t flags = -1;
+    uint32_t b = first;
+    for (int nb = 0; nb < 16; nb++) {
+        uint32_t p = b + 4, link = 0;
+        for (int items = 0;; items++) {
+            if (items > 64 || p > IMAGE_SIZE - 12) return PORT_FW_EMPTY;
+            uint32_t h = rd32(base + p), t = h & 0xff;
+            if (t == PICOBIN_BLOCK_ITEM_2BS_LAST) {
+                link = rd32(base + p + 4);
+                if (rd32(base + p + 8) != PICOBIN_BLOCK_MARKER_END) return PORT_FW_EMPTY;
+                break;
+            }
+            uint32_t size = (h >> 8) & (t & 0x80 ? 0xffff : 0xff);
+            if (!size) return PORT_FW_EMPTY;
+            if (t == PICOBIN_BLOCK_ITEM_1BS_IMAGE_TYPE &&
+                ((h >> 16) & PICOBIN_IMAGE_TYPE_IMAGE_TYPE_BITS) == PICOBIN_IMAGE_TYPE_IMAGE_TYPE_EXE)
+                flags = (int32_t)(h >> 16);
+            p += 4 * size;
+        }
+        b += link;                                  /* signed offset, wraps */
+        if (b == first) {
+            if (flags < 0) return PORT_FW_EMPTY;
+            return flags & PICOBIN_IMAGE_TYPE_EXE_TBYB_BITS ? PORT_FW_TRIAL : PORT_FW_BOUGHT;
+        }
+        if (b > IMAGE_SIZE - 4 || b % 4 || rd32(base + b) != PICOBIN_BLOCK_MARKER_START) return PORT_FW_EMPTY;
+    }
+    return PORT_FW_EMPTY;
+}
+
+void port_fw_boot_slot(int slot) {
+    uint32_t off = slot ? layout.image2.offset : layout.image.offset;
+    rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 10, XIP_BASE + off, 0);
+    for (;;) {}
+}
+
+void port_reboot(void) {
+    rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_NORMAL | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 10, 0, 0);
+    for (;;) {}
+}
+#else
+int port_fw_running(void) { return -1; }
+uint32_t port_fw_payload_kind(int slot) { (void)slot; return 0; }
+bool port_fw_on_trial(void) { return false; }
+bool port_fw_buy(void) { return false; }
+port_fw_slot_t port_fw_slot_state(int slot) { (void)slot; return PORT_FW_EMPTY; }
+void port_fw_boot_slot(int slot) { (void)slot; port_reboot(); }
+void port_reboot(void) {
+    watchdog_reboot(0, 0, 10);
+    for (;;) {}
+}
+#endif

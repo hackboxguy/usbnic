@@ -58,6 +58,10 @@ typedef struct {
     int8_t   job;           // index into jobs[], -1 = none
     bool     manual_high;
     uint64_t manual_since;
+    // USBNIC: ON / PLAY held by SET_LEVEL (max press, host timeout, ABORT);
+    // as tapster 0.3.0's core: one timer per tip, from the first button held
+    uint8_t  btn_held;      // BTN_ON | BTN_PLAY
+    uint64_t btn_since;
     // MCU_PULSE readback
     bool     rb_level;
     uint8_t  rb_edges;
@@ -99,6 +103,14 @@ static bool     init_web;
 static volatile uint16_t web_done;        // pulses finished by the web job
 static volatile bool     web_pulsing;     // a web pulse job is active
 static volatile uint32_t last_width_us;   // measured, any job
+#define BTN_ON   (1u << 0)
+#define BTN_PLAY (1u << 1)
+
+// USBNIC: host keep-alive (SET_HOST_TIMEOUT)
+static uint16_t host_timeout_ms;          // 0 = off
+static uint64_t last_out_us;              // last HID OUT report
+static uint32_t host_timeouts;            // expiries since boot
+
 // USBNIC: web disarm (press ON on a playing tip, then check it stopped)
 static uint8_t  disarm_state;             // 0 none, 1 pressing, 2 checking
 static uint8_t  disarm_mask, disarm_pressed, disarm_ok;
@@ -356,6 +368,29 @@ static uint8_t cmd_pulse(const uint8_t *m)
     return TP_OK;
 }
 
+// USBNIC: release ON / PLAY held by SET_LEVEL on these tips
+static void release_held_buttons(uint8_t mask)
+{
+    for (int i = 0; i < B->ntips; i++) {
+        if (!(mask & (1u << i)))
+            continue;
+        if (tips[i].btn_held & BTN_ON)
+            tapster_hal_pin_button(B->tips[i].on, false);
+        if (tips[i].btn_held & BTN_PLAY)
+            tapster_hal_pin_button(B->tips[i].play, false);
+        tips[i].btn_held = 0;
+    }
+}
+
+static uint8_t held_mask(void)
+{
+    uint8_t m = 0;
+    for (int i = 0; i < B->ntips; i++)
+        if (tips[i].manual_high || tips[i].btn_held)
+            m |= 1u << i;
+    return m;
+}
+
 static void abort_tips(uint8_t mask)
 {
     uint32_t s = tapster_hal_irq_save();
@@ -386,6 +421,7 @@ static void abort_tips(uint8_t mask)
             set_pulse_level(1u << i, false);
             tips[i].manual_high = false;
         }
+        release_held_buttons(1u << i); // USBNIC
         if (tips[i].ist != I_IDLE && tips[i].ist != I_DONE) {
             tapster_hal_pin_button(B->tips[i].on, false);
             tapster_hal_pin_button(B->tips[i].play, false);
@@ -493,6 +529,7 @@ static uint8_t cmd_tip_init(const uint8_t *m)
             return TP_UNSUPPORTED;
 
     uint64_t now = tapster_hal_now_us();
+    release_held_buttons(mask); // USBNIC: TIP_INIT drives ON / PLAY itself
     init_active = true;
     init_web = web_cmd; // USBNIC
     init_mask = mask;
@@ -568,6 +605,14 @@ static uint8_t cmd_set_level(const uint8_t *m)
             tips[i].manual_since = now;
         } else {
             tapster_hal_pin_button(sig == TP_SIG_ON ? c->on : c->play, level);
+            uint8_t bit = sig == TP_SIG_ON ? BTN_ON : BTN_PLAY; // USBNIC: max press, host timeout
+            if (level) {
+                if (!tips[i].btn_held)
+                    tips[i].btn_since = now;
+                tips[i].btn_held |= bit;
+            } else {
+                tips[i].btn_held &= (uint8_t)~bit;
+            }
         }
     }
     return TP_OK;
@@ -670,6 +715,20 @@ static void handle_msg(const uint8_t *m)
             tapster_core_disarm_for_reboot();   // USBNIC: moved into a function
         }
         break;
+    case TP_CMD_SET_HOST_TIMEOUT: { // USBNIC
+        if (!(B->features & TP_FEAT_HOST_TIMEOUT)) {
+            st = TP_UNSUPPORTED;
+            break;
+        }
+        uint16_t v = tp_get_u16(&m[2]);
+        if (v != 0 && (v < TP_HOST_TIMEOUT_MIN_MS || v > TP_HOST_TIMEOUT_MAX_MS))
+            st = TP_BAD_ARG;        // state unchanged; the reply still carries it
+        else
+            host_timeout_ms = v;
+        tp_put_u16(d, host_timeout_ms);
+        respond(op, seq, st, d, 2);
+        return;
+    }
     case TP_CMD_TIP_POWER:
     case TP_CMD_SEQ_BEGIN:
     case TP_CMD_SEQ_STEP:
@@ -707,6 +766,8 @@ void tapster_core_disarm_for_reboot(void)
 }
 
 bool tapster_core_reboot_pending(void) { return reboot_state != 0; }
+uint16_t tapster_core_host_timeout_ms(void) { return host_timeout_ms; }
+uint32_t tapster_core_host_timeouts(void) { return host_timeouts; }
 
 // ---- USBNIC: web actions ----------------------------------------------------
 
@@ -802,10 +863,7 @@ bool tapster_core_active(void)
 {
     if (tapster_core_busy_mask() || init_active || reboot_state || disarm_state)
         return true;
-    for (int i = 0; i < B->ntips; i++)
-        if (tips[i].manual_high)
-            return true;
-    return false;
+    return held_mask() != 0; // USBNIC: held ON / PLAY count as well
 }
 
 uint8_t tapster_core_armed_mask(void)
@@ -832,10 +890,13 @@ void tapster_core_init(const tp_board_t *board)
         tips[i].ist_t = now;
     }
     q_head = q_tail = q_lost = 0;
+    host_timeout_ms = 0;    // USBNIC: keep-alive off after power-on
+    last_out_us = now;
 }
 
 void tapster_core_handle_report(const uint8_t *buf, size_t len)
 {
+    last_out_us = tapster_hal_now_us(); // USBNIC: any OUT report is a keep-alive
     for (size_t off = 0; off + TP_MSG_SIZE <= len; off += TP_MSG_SIZE) {
         if (buf[off] == 0)
             break;
@@ -896,6 +957,29 @@ void tapster_core_poll(void)
             tapster_hal_irq_restore(s);
             tips[i].manual_high = false;
             uint8_t a[2] = {(uint8_t)(1u << i), TP_SAFETY_MAX_PRESS};
+            event(TP_EV_SAFETY, 0, TP_EVMASK_SAFETY, a, 2);
+        }
+        // USBNIC: the same guard for ON / PLAY held by SET_LEVEL
+        if (tips[i].btn_held && now - tips[i].btn_since > ms(max_press_ms)) {
+            release_held_buttons(1u << i);
+            uint8_t a[2] = {(uint8_t)(1u << i), TP_SAFETY_MAX_PRESS};
+            event(TP_EV_SAFETY, 0, TP_EVMASK_SAFETY, a, 2);
+        }
+    }
+
+    // USBNIC: host keep-alive: abort HID-owned open-ended activity (endless
+    // trains, a PULSE, ON or PLAY line held by SET_LEVEL) when the host has gone quiet. The same
+    // release as ABORT; bounded trains, TIP_INIT and web jobs are left alone.
+    if (host_timeout_ms && now - last_out_us > ms(host_timeout_ms)) {
+        uint8_t mask = 0;
+        for (int j = 0; j < TP_MAX_TIPS; j++)
+            if (jobs[j].active && jobs[j].infinite && !jobs[j].web)
+                mask |= jobs[j].mask;
+        mask |= held_mask(); // a held PULSE, ON or PLAY line
+        if (mask) {
+            abort_tips(mask);
+            host_timeouts++;
+            uint8_t a[2] = {mask, TP_SAFETY_HOST_TIMEOUT};
             event(TP_EV_SAFETY, 0, TP_EVMASK_SAFETY, a, 2);
         }
     }
@@ -974,8 +1058,10 @@ void tapster_core_usb_lost(bool full)
         free_job_locked(j);
     }
     rearm_locked();
-    if (full)
+    if (full) {
         q_head = q_tail = q_lost = 0;
+        host_timeout_ms = 0;            // USBNIC: off again after reset or unmount
+    }
     tapster_hal_irq_restore(s);
 
     for (int i = 0; i < B->ntips; i++) {
@@ -985,6 +1071,7 @@ void tapster_core_usb_lost(bool full)
             tapster_hal_irq_restore(s);
             tips[i].manual_high = false;
         }
+        release_held_buttons(1u << i); // USBNIC: like a held PULSE line
         if (!full)
             continue;
         if (B->tips[i].on != TP_NO_PIN)

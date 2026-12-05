@@ -82,7 +82,7 @@ static const tp_board_t board = {
     .variant = TP_VARIANT_RP2040_ZERO, .ntips = 1, .tips = tip_cfg, .probe_pin = PIN_PROBE,
     .report_size = 64,
     .features = TP_FEAT_EDGE_TIMESTAMPS | TP_FEAT_TIME_SYNC | TP_FEAT_PROBE_OUT |
-                TP_FEAT_BOOTLOADER_CMD | TP_FEAT_TIP_READBACK,
+                TP_FEAT_BOOTLOADER_CMD | TP_FEAT_TIP_READBACK | TP_FEAT_HOST_TIMEOUT,
     .fw_major = 0, .fw_minor = 1,
 };
 
@@ -508,6 +508,175 @@ static void test_usbnic_web(void)
     CHECK(find(TP_EV_INIT_DONE, 0, 0) < 0, "INIT_DONE sent over HID for a web arm");
 }
 
+// USBNIC: host keep-alive (SET_HOST_TIMEOUT) and max press on held buttons.
+static uint8_t seqn = 0x60;
+
+static int host_timeout(uint16_t v, uint16_t *now_in_force)
+{
+    uint8_t a[2];
+    tp_put_u16(a, v);
+    uint8_t q = ++seqn;
+    send(TP_CMD_SET_HOST_TIMEOUT, q, a, 2);
+    int r = find(TP_RESPONSE(TP_CMD_SET_HOST_TIMEOUT), q, 0);
+    if (r < 0)
+        return -1;
+    *now_in_force = tp_get_u16(&msgs[r][3]);
+    return msgs[r][2];
+}
+
+static int safety_events(uint8_t reason)
+{
+    int n = 0;
+    for (int i = 0; i < nmsgs; i++)
+        n += msgs[i][0] == TP_EV_SAFETY && msgs[i][3] == reason;
+    return n;
+}
+
+static void endless(uint8_t seq)
+{
+    uint8_t a[6] = {0x01, 200, 0, 0xE8, 0x03, 0};   // 20 ms every 100 ms, endless
+    send(TP_CMD_PULSE, seq, a, 6);
+}
+
+static void level(uint8_t sig, uint8_t lv)
+{
+    uint8_t a[3] = {0x01, sig, lv};
+    send(TP_CMD_SET_LEVEL, ++seqn, a, 3);
+}
+
+static void test_usbnic_host_timeout(void)
+{
+    printf("test_usbnic_host_timeout\n");
+    reset(C_OFF);
+    uint8_t all[2] = {0xFF, 0xFF};
+    send(TP_CMD_SET_EVENTS, 1, all, 2);
+    uint16_t v = 1;
+    CHECK(host_timeout(0xFFFF, &v) == TP_BAD_ARG && v == 0, "not off by default (or 0xFFFF not BAD_ARG): %u", v);
+    uint16_t bad[] = {1, 199, 60001, 0xFFFE, 0xFFFF};
+    for (unsigned k = 0; k < sizeof bad / sizeof bad[0]; k++)
+        CHECK(host_timeout(bad[k], &v) == TP_BAD_ARG && v == 0, "%u accepted (now %u)", bad[k], v);
+    CHECK(host_timeout(300, &v) == TP_OK && v == 300, "300 refused");
+    CHECK(host_timeout(99, &v) == TP_BAD_ARG && v == 300, "bad value changed the state");
+    uint32_t n0 = tapster_core_host_timeouts();
+
+    // endless HID train, then silence: released after 300 ms, SAFETY HOST_TIMEOUT
+    nmsgs = 0;
+    endless(2);
+    run_us(250000);
+    CHECK(tapster_core_active(), "train stopped before the timeout");
+    run_us(150000);
+    CHECK(!tapster_core_active() && (out_pins & 1) == 0, "train still running after 400 ms of silence");
+    CHECK(safety_events(TP_SAFETY_HOST_TIMEOUT) == 1 && tapster_core_host_timeouts() == n0 + 1,
+          "events %d, count %u", safety_events(TP_SAFETY_HOST_TIMEOUT), tapster_core_host_timeouts() - n0);
+    CHECK(host_timeout(0xFFFF, &v) == TP_BAD_ARG && v == 300, "timeout not kept after expiry");
+
+    // keep-alives every 100 ms for 1.5 s: keeps running; then ABORT
+    nmsgs = 0;
+    endless(3);
+    for (int k = 0; k < 15; k++) {
+        run_us(100000);
+        send(TP_CMD_GET_STATUS, ++seqn, NULL, 0);
+    }
+    CHECK(tapster_core_active() && safety_events(TP_SAFETY_HOST_TIMEOUT) == 0, "stopped despite keep-alives");
+    uint8_t ab[1] = {0};
+    send(TP_CMD_ABORT, 4, ab, 1);
+    CHECK(!tapster_core_active(), "ABORT");
+
+    // held lines: PULSE, ON, PLAY, each released by the timeout
+    uint8_t sigs[3] = {TP_SIG_PULSE, TP_SIG_ON, TP_SIG_PLAY};
+    for (int k = 0; k < 3; k++) {
+        nmsgs = 0;
+        level(sigs[k], 1);
+        CHECK(tapster_core_active(), "held signal %d not active (busy rule, web 409)", sigs[k]);
+        run_us(400000);
+        bool held = sigs[k] == TP_SIG_PULSE ? (out_pins & 1) : sigs[k] == TP_SIG_ON ? pressed[PIN_ON] : pressed[PIN_PLAY];
+        CHECK(!held && !tapster_core_active() && safety_events(TP_SAFETY_HOST_TIMEOUT) == 1,
+              "held signal %d not released by the host timeout", sigs[k]);
+    }
+    reset(C_OFF);                                    // the button presses toggled the model
+    CHECK(host_timeout(300, &v) == TP_OK, "set again");
+
+    // bounded train: not affected (5 x 20 ms every 200 ms = ~1 s, no reports)
+    nmsgs = 0;
+    uint8_t b5[6] = {0x01, 200, 0, 0xD0, 0x07, 5};
+    send(TP_CMD_PULSE, 5, b5, 6);
+    run_us(1500000);
+    int done = find(TP_EV_PULSE_DONE, 5, 0);
+    CHECK(done >= 0 && tp_get_u16(&msgs[done][3]) == 5 && safety_events(TP_SAFETY_HOST_TIMEOUT) == 0,
+          "bounded train cut by the host timeout");
+
+    // web job: not affected
+    CHECK(tapster_core_web_pulse(1, 20000, 100000, 0) == TP_OK, "web endless");
+    run_us(1000000);
+    tapster_web_status_t ws;
+    tapster_core_web_status(&ws);
+    CHECK(ws.pulsing && safety_events(TP_SAFETY_HOST_TIMEOUT) == 0, "web job cut by the host timeout");
+    tapster_core_web_abort();
+
+    // USB reset / unmount: off again; then the old-tool behaviour: endless runs on
+    tapster_core_usb_lost(true);
+    CHECK(host_timeout(0xFFFF, &v) == TP_BAD_ARG && v == 0, "not reset by usb_lost(true): %u", v);
+    nmsgs = 0;
+    endless(6);
+    run_us(3000000);
+    CHECK(tapster_core_active() && safety_events(TP_SAFETY_HOST_TIMEOUT) == 0, "old-tool endless train stopped");
+    send(TP_CMD_ABORT, 7, ab, 1);
+}
+
+static void test_usbnic_button_max_press(void)
+{
+    printf("test_usbnic_button_max_press\n");
+    reset(C_OFF);
+    uint8_t all[2] = {0xFF, 0xFF};
+    send(TP_CMD_SET_EVENTS, 1, all, 2);
+    uint8_t lim[2] = {0xF4, 0x01};                  // 500 ms
+    send(TP_CMD_SET_LIMITS, 2, lim, 2);
+    uint8_t sigs[2] = {TP_SIG_ON, TP_SIG_PLAY};
+    int pins[2] = {PIN_ON, PIN_PLAY};
+    for (int k = 0; k < 2; k++) {
+        nmsgs = 0;
+        level(sigs[k], 1);
+        run_us(450000);
+        CHECK(pressed[pins[k]] && tapster_core_active(), "button %d released early", sigs[k]);
+        run_us(150000);
+        CHECK(!pressed[pins[k]] && !tapster_core_active() && safety_events(TP_SAFETY_MAX_PRESS) == 1,
+              "button %d not released at max press (events %d)", sigs[k], safety_events(TP_SAFETY_MAX_PRESS));
+    }
+    // one timer per tip (as tapster 0.3.0): PLAY added 300 ms after ON goes
+    // with ON at ON's limit; a second "ON 1" does not restart it
+    nmsgs = 0;
+    level(TP_SIG_ON, 1);
+    run_us(300000);
+    level(TP_SIG_PLAY, 1);
+    level(TP_SIG_ON, 1);
+    run_us(250000);
+    CHECK(!pressed[PIN_ON] && !pressed[PIN_PLAY] && safety_events(TP_SAFETY_MAX_PRESS) == 1,
+          "held buttons not released together at the first one's limit");
+    reset(C_OFF);
+    send(TP_CMD_SET_LIMITS, 5, lim, 2);
+    // released by hand before the limit: no event; ABORT releases a held button
+    nmsgs = 0;
+    level(TP_SIG_ON, 1);
+    run_us(100000);
+    level(TP_SIG_ON, 0);
+    run_us(600000);
+    CHECK(safety_events(TP_SAFETY_MAX_PRESS) == 0, "event after a release by hand");
+    level(TP_SIG_PLAY, 1);
+    uint8_t ab[1] = {0};
+    send(TP_CMD_ABORT, 3, ab, 1);
+    CHECK(!pressed[PIN_PLAY] && !tapster_core_active(), "ABORT left PLAY held");
+    // TIP_INIT takes held buttons over: no stray max-press event later
+    nmsgs = 0;
+    level(TP_SIG_PLAY, 1);
+    uint8_t im[1] = {0x01};
+    send(TP_CMD_TIP_INIT, 6, im, 1);
+    run_us(15000000);
+    CHECK(safety_events(TP_SAFETY_MAX_PRESS) == 0, "max-press event after TIP_INIT took the buttons over");
+    uint8_t lim2[2] = {0x10, 0x27};                 // back to 10 s
+    send(TP_CMD_SET_LIMITS, 4, lim2, 2);
+    reset(C_OFF);
+}
+
 int main(int argc, char **argv)
 {
     tapster_core_init(&board);
@@ -528,6 +697,8 @@ int main(int argc, char **argv)
     test_tip_init_failure();
     test_usbnic_active();
     test_usbnic_web();
+    test_usbnic_host_timeout();
+    test_usbnic_button_max_press();
     test_bootloader();      // last: it leaves the core in its reboot state, as
                             // the real device has rebooted by then
     printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);

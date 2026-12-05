@@ -80,6 +80,10 @@ uint8_t tapster_core_armed_mask(void);
 // tapster_hal_reboot_bootloader() 200 ms later. No-op if already under way.
 void tapster_core_disarm_for_reboot(void);
 bool tapster_core_reboot_pending(void);
+// USBNIC: host keep-alive (SET_HOST_TIMEOUT): the timeout in force (0 = off)
+// and how often it has expired since boot.
+uint16_t tapster_core_host_timeout_ms(void);
+uint32_t tapster_core_host_timeouts(void);
 
 // USBNIC: web actions (usbnic tapster.c), on the same pulse scheduler. One
 // owner at a time: tips driven by a web job are busy for HID commands

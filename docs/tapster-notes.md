@@ -67,6 +67,45 @@ that catches it, every pulse test released in `try`/`finally`, and a release (jo
 check) at the end of every run, also on Ctrl-C and SIGTERM. On an armed tip, hosttest now taps
 only with `--live-tip`, after printing what it will do.
 
+## Regression with the real tip, image 5b2d483 (tapster host tool)
+
+| Item | Result |
+|---|---|
+| `init` from OFF, and again while armed | armed; stays armed |
+| 10 × 50 ms every 1000 ms | widths 50.003–50.005 ms, intervals 999.999–1000.001 ms |
+| 50 × 20 ms every 100 ms | widths 20.003–20.005 ms |
+| clock sync × 10 | 8 within 9.2–31 µs; two single readings of 39.6 and 53.9 µs |
+| drift | +27.13 ppm |
+| latency, 100 × 50 ms | 100/100; 30.02 / 34.37 / 37.65 / 38.52 ms (min / median / p95 / max) |
+| abort, max press | pass |
+| main loop over ~4 minutes | longest pass 38.4 ms (recorder 37.8 ms), USB event latency max 10.6 ms |
+
+All match 0.2.0.
+
+**Link loss with the tip powered:** de-authorising the USB device during an endless web train
+stopped the tapping; one touch came 29 ms later (a pulse already under way); the job ended "USB
+link down".
+
+**Windows:** the composite device works on the home PC and on the managed work PC (page, arm,
+single and repeated taps).
+
+## HID host keep-alive (protocol 0.2)
+
+A tool that sets `SET_HOST_TIMEOUT` and then dies (killed, crashed, host asleep without a USB
+suspend) cannot leave the tip tapping: the device aborts endless trains and held lines once no
+HID report has arrived for the timeout. Any HID OUT report restarts the timer, from any program:
+a second tool instance that polls the status keeps a dead tool's train alive (accepted: simple).
+On Linux, USB autosuspend of the quiet device would also stop open-ended activity (through the
+suspend path); hosttest holds autosuspend off while it tests the timeout and checks that the
+release came with reason `HOST_TIMEOUT`.
+
+Checked with the tapster host tool of the same protocol (tapster 7010d11) against the usbnic
+image, pulse line only (no tip): `tapsterctl --host-timeout=500 tap -n 0`, then `kill -9` of the
+tool: the device released the train by itself 0.55 s later (`app.host_timeouts` counted it). With
+Ctrl-C instead, the tool stopped the train and set the timeout back to 0 (no expiry). hosttest:
+released 0.337 s after the last report with a 300 ms timeout; kept running for 1.5 s with a report
+every 100 ms.
+
 ## Still open
 
 - Unplug during a train with the tip powered.

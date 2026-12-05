@@ -60,7 +60,8 @@ static const tp_board_t board = {
     .probe_pin   = USBNIC_TAPSTER_PROBE,
     .report_size = REPORT_SIZE,
     .features    = TP_FEAT_EDGE_TIMESTAMPS | TP_FEAT_TIME_SYNC | TP_FEAT_PROBE_OUT |
-                   TP_FEAT_BOOTLOADER_CMD | TP_FEAT_TIP_READBACK | TP_FEAT_TIME_TX,
+                   TP_FEAT_BOOTLOADER_CMD | TP_FEAT_TIP_READBACK | TP_FEAT_TIME_TX |
+                   TP_FEAT_HOST_TIMEOUT,
     .fw_major    = FW_MAJOR,
     .fw_minor    = FW_MINOR,
     .fw_patch    = FW_PATCH,
@@ -494,6 +495,8 @@ static void tapster_info(json_t *j) {
     tapster_core_web_status(&ws);
     json_u32(j, "pulses", ws.pulses);                   /* the current/last web train */
     json_u32(j, "last_width_us", ws.last_width_us);     /* measured, any job */
+    json_u32(j, "host_timeout_ms", tapster_core_host_timeout_ms());   /* HID keep-alive, 0 = off */
+    json_u32(j, "host_timeouts", tapster_core_host_timeouts());
     json_obj(j, "pins");                        /* tip 0 and the probe output */
     pin_push_pull(j, "pulse", USBNIC_TAPSTER_PULSE);
     json_str(j, "on", button_state(USBNIC_TAPSTER_ON));

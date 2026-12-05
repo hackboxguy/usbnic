@@ -489,6 +489,8 @@ class TapsterHid:
     def __init__(self, path):
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
         self.seq = 0x40
+        self.last = b""          # the last matched response, 8 bytes
+        self.events = []         # every other message read (events, stray responses)
 
     def close(self):
         os.close(self.fd)
@@ -504,14 +506,31 @@ class TapsterHid:
             if not r:
                 continue
             rep = os.read(self.fd, 64)
+            found = None
             for k in range(0, len(rep) - 7, 8):
-                if rep[k] == (op | 0x80) and rep[k + 1] == self.seq:
-                    return rep[k + 2]
+                msg = rep[k:k + 8]
+                if found is None and msg[0] == (op | 0x80) and msg[1] == self.seq:
+                    found, self.last = msg[2], msg
+                elif msg[0]:
+                    self.events.append(msg)
+            if found is not None:
+                return found
         return None
+
+    def drain(self, timeout=0.2):
+        """Read whatever arrives for timeout s into self.events."""
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.02)
+            if r:
+                rep = os.read(self.fd, 64)
+                self.events += [rep[k:k + 8] for k in range(0, len(rep) - 7, 8) if rep[k]]
 
 
 TP_OK, TP_BUSY = 0, 3
 TP_CMD_PULSE, TP_CMD_ABORT = 0x20, 0x21
+TP_CMD_GET_STATUS, TP_CMD_SET_EVENTS, TP_CMD_SET_HOST_TIMEOUT = 0x02, 0x04, 0x06
+TP_EV_SAFETY, TP_SAFETY_USB, TP_SAFETY_HOST_TIMEOUT = 0xC4, 2, 4
 
 
 def tapster_hidraw(info):
@@ -613,7 +632,7 @@ def test_tapster(rep, ip, info, token=None, live_tip=False):
     rep.check("USB event latency in /api/info", "usb_evt_lat_max_us" in j and len(j.get("usb_evt_lat_hist", [])) == 4,
               f"max {j.get('usb_evt_lat_max_us')} us, hist {j.get('usb_evt_lat_hist')}")
     if token:
-        test_tapster_web(rep, ip, token, "/dev/" + os.path.basename(hidraw[0]) if hidraw else None, live_tip)
+        test_tapster_web(rep, ip, token, "/dev/" + os.path.basename(hidraw[0]) if hidraw else None, live_tip, dev)
 
 
 LIVE_TIP_PLAN = """\
@@ -621,12 +640,14 @@ LIVE_TIP_PLAN = """\
     web:  1 x 30 ms; 5 x 20 ms every 100 ms; an endless 20 ms / 100 ms train
           stopped by max_s after 1 s; an endless 20 ms / 40 ms train cancelled
           after ~0.3 s (a second start and a HID PULSE are refused meanwhile)
-    HID:  an endless 10 ms / 40 ms train for ~0.2 s, then ABORT
+    HID:  an endless 10 ms / 40 ms train for ~0.2 s, then ABORT; host keep-alive:
+          an endless 20 ms / 100 ms train left to time out (~0.3 s), then one
+          kept alive for 1.5 s, then ABORT
   It never presses ON or PLAY (no arm, no disarm). Ctrl-C at any time releases
   the tip. Starting in 5 s."""
 
 
-def test_tapster_web(rep, ip, token, hidraw, live_tip=False):
+def test_tapster_web(rep, ip, token, hidraw, live_tip=False, dev=None):
     """Web actions and web/HID ownership. Pulse tests run only when they cannot
     touch a panel by surprise: with the tip not playing (unarmed=1: the line
     toggles, the clicker is off), or with --live-tip on an armed tip, after
@@ -764,7 +785,86 @@ def test_tapster_web(rep, ip, token, hidraw, live_tip=False):
             finally:
                 h.cmd(TP_CMD_ABORT, b"\x00")         # the HID train must not outlive this block
                 h.close()
+        if hidraw:
+            test_tapster_keepalive(rep, ip, hidraw, dev)
     print("  INFO  tapster.arm / tapster.disarm not run (they press the clicker's buttons: bench procedure)")
+
+
+def test_tapster_keepalive(rep, ip, hidraw, dev):
+    """HID host keep-alive (SET_HOST_TIMEOUT, protocol 0.2). Called inside the
+    caller's tip_guard. USB autosuspend is held off meanwhile: a suspend would
+    also stop the endless train and hide whether the timeout did it."""
+    rep.section("tapster HID host keep-alive (SET_HOST_TIMEOUT)")
+    ctl = os.path.join(dev, "power", "control") if dev else None
+    old_ctl = None
+    try:
+        old_ctl = open(ctl).read().strip()
+        with open(ctl, "w") as f:
+            f.write("on")
+    except (OSError, TypeError):
+        print("  INFO  USB power/control not writable: autosuspend not held off")
+    h = TapsterHid(hidraw)
+    train = bytes([0x01]) + (200).to_bytes(2, "little") + (1000).to_bytes(2, "little") + bytes([0])
+    try:
+        h.cmd(TP_CMD_SET_EVENTS, (0x001F).to_bytes(2, "little"))       # all events (the default)
+        st = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (0xFFFF).to_bytes(2, "little"))   # out of range: reads it
+        v0 = int.from_bytes(h.last[3:5], "little") if st == 1 else None
+        bad = [h.cmd(TP_CMD_SET_HOST_TIMEOUT, x.to_bytes(2, "little")) for x in (199, 60001)]
+        st = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (300).to_bytes(2, "little"))
+        v = int.from_bytes(h.last[3:5], "little") if st == TP_OK else None
+        rep.check("SET_HOST_TIMEOUT: off by default (0xFFFF -> BAD_ARG with the value), 199 and 60001 -> BAD_ARG, "
+                  "300 accepted",
+                  v0 == 0 and bad == [1, 1] and v == 300, f"query {v0}, bad {bad}, set {st}/{v}")
+
+        # endless train, then silence: released by the timeout, not by a suspend
+        h.events.clear()
+        st = h.cmd(TP_CMD_PULSE, train)
+        t0 = time.time()
+        released = None
+        while time.time() - t0 < 1.5:
+            if get_info(ip)["app"].get("owner") == "none":
+                released = time.time() - t0
+                break
+            time.sleep(0.02)
+        h.drain(0.2)
+        why = [e[3] for e in h.events if e[0] == TP_EV_SAFETY]
+        a = get_info(ip)["app"]
+        runtime = None
+        try:
+            runtime = open(os.path.join(dev, "power", "runtime_status")).read().strip()
+        except (OSError, TypeError):
+            pass
+        rep.check("silent host: endless train released after 300-500 ms, SAFETY reason HOST_TIMEOUT (not USB), "
+                  "device stayed active",
+                  st == TP_OK and released is not None and 0.28 <= released <= 0.5 and TP_SAFETY_HOST_TIMEOUT in why
+                  and TP_SAFETY_USB not in why and runtime in (None, "active") and tapster_pins_safe(a.get("pins", {})),
+                  f"released after {released if released is None else round(released, 3)} s, safety {why}, "
+                  f"runtime {runtime}, host_timeouts {a.get('host_timeouts')}")
+
+        # keep-alives every 100 ms: keeps running
+        h.events.clear()
+        st = h.cmd(TP_CMD_PULSE, train)
+        for _ in range(15):
+            time.sleep(0.1)
+            h.cmd(TP_CMD_GET_STATUS)
+        a = get_info(ip)["app"]
+        why = [e[3] for e in h.events if e[0] == TP_EV_SAFETY]
+        rep.check("keep-alive every 100 ms for 1.5 s: train still running (owner hid), no SAFETY",
+                  st == TP_OK and a.get("owner") == "hid" and a.get("active") is True and not why,
+                  f"owner {a.get('owner')}, safety {why}")
+        st = h.cmd(TP_CMD_ABORT, b"\x00")
+        time.sleep(0.05)
+        rep.check("ABORT releases", st == TP_OK and get_info(ip)["app"].get("owner") == "none", str(st))
+    finally:
+        h.cmd(TP_CMD_ABORT, b"\x00")
+        h.cmd(TP_CMD_SET_HOST_TIMEOUT, (0).to_bytes(2, "little"))     # off again: the default
+        h.close()
+        if old_ctl:
+            try:
+                with open(ctl, "w") as f:
+                    f.write(old_ctl)
+            except OSError:
+                pass
 
 
 def test_wsled(rep, ip, token):

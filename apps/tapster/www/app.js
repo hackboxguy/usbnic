@@ -63,6 +63,8 @@
      ['Pulse line (read back)', p.pulse && p.pulse.driven && p.pulse.out && !p.pulse.level
        ? 'driven high, pad reads low (expected with the level-converter wiring)' : pp(p.pulse)], ['ON button', p.on || '?'], ['PLAY button', p.play || '?'],
      ['Readback input', p.readback ? 'high' : 'low'], ['Probe output', pp(p.probe)],
+     ['HID host keep-alive', a.host_timeout_ms ? a.host_timeout_ms + ' ms (expired ' + a.host_timeouts + 'x since boot)'
+       : 'off' + (a.host_timeouts ? ' (expired ' + a.host_timeouts + 'x since boot)' : '')],
      ['Pulse timer', a.alarm_ok ? 'ok' : 'NOT AVAILABLE']].forEach(([k, val]) => {
       const r = el('tr'); r.appendChild(el('th', k)); r.appendChild(el('td', val)); t.appendChild(r);
     });

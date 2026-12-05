@@ -21,7 +21,7 @@
 #define TP_USAGE                0x0001u
 
 #define TP_PROTO_MAJOR          0
-#define TP_PROTO_MINOR          1
+#define TP_PROTO_MINOR          2 // 2: SET_HOST_TIMEOUT (USBNIC)
 
 #define TP_MSG_SIZE             8
 #define TP_MAX_TIPS             8
@@ -33,6 +33,14 @@ enum {
     TP_CMD_TIME         = 0x03, //                             -> device time u40 (us)
     TP_CMD_SET_EVENTS   = 0x04, // [2..3] event mask u16
     TP_CMD_SET_LIMITS   = 0x05, // [2..3] max_press_ms u16
+    // USBNIC (protocol 0.2): host keep-alive. [2..3] timeout_ms u16: 0 = off
+    // (default; also after power-on, USB reset or unmount), 200..60000;
+    // anything else -> BAD_ARG, unchanged. Response [3..4] (OK and BAD_ARG):
+    // the timeout in force, so 0xFFFF reads it. While non-zero, an
+    // endless HID PULSE train or a line held by SET_LEVEL (PULSE, ON, PLAY) is aborted
+    // (event SAFETY, reason HOST_TIMEOUT) when no OUT report of any kind has
+    // arrived for timeout_ms; any report (e.g. GET_STATUS) is a keep-alive.
+    TP_CMD_SET_HOST_TIMEOUT = 0x06,
     TP_CMD_TIP_TIMING   = 0x10, // [2] tips, [3..4] press_ms, [5..6] settle_ms
     TP_CMD_TIP_INIT     = 0x11, // [2] tips                    -> event INIT_DONE
     TP_CMD_TIP_POWER    = 0x12, // [2] tips, [3] on
@@ -87,6 +95,7 @@ enum {
     TP_SAFETY_MAX_PRESS = 1,
     TP_SAFETY_USB       = 2,
     TP_SAFETY_WATCHDOG  = 3,
+    TP_SAFETY_HOST_TIMEOUT = 4, // USBNIC: no HID report within the host timeout
 };
 
 // SET_LEVEL signals
@@ -116,6 +125,9 @@ enum {
 #define TP_FEAT_BOOTLOADER_CMD    (1u << 9)
 #define TP_FEAT_TIP_READBACK      (1u << 10) // TIP_INIT verifies via MCU_PULSE
 #define TP_FEAT_TIME_TX           (1u << 11) // TIME is followed by TIME_TX
+#define TP_FEAT_HOST_TIMEOUT      (1u << 12) // USBNIC: SET_HOST_TIMEOUT
+#define TP_HOST_TIMEOUT_MIN_MS    200u
+#define TP_HOST_TIMEOUT_MAX_MS    60000u
 
 // GET_INFO page 3+n: per-tip signal flags
 #define TP_TIPSIG_PULSE     (1u << 0)

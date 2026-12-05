@@ -561,9 +561,19 @@ def test_tapster_web(rep, ip, token, hidraw):
     rep.check("tapster.tap without token -> 403", s == 403, str(s))
     bad = [("tapster.tap", "width_ms=abc"), ("tapster.tap", "width_ms=0"), ("tapster.tap", "width_ms=6553.6"),
            ("tapster.tap", "width_ms=20.55"), ("tapster.repeat", "width_ms=50&period_ms=50"),
-           ("tapster.repeat", "width_ms=20&period_ms=100&count=256")]
+           ("tapster.repeat", "width_ms=20&period_ms=100&count=256"),
+           ("tapster.tap", "width_ms=429496730"),                   # wrapped to 0.4 ms by a 32-bit * 10
+           ("tapster.tap", "width_ms=-5"), ("tapster.tap", "width_ms=+5"), ("tapster.tap", "width_ms=5."),
+           ("tapster.repeat", "width_ms=20&period_ms=100&count=0000000000000000005"),  # truncated: "000..." = 0
+           ("tapster.repeat", "width_ms=20&period_ms=100&count=4294967296"),
+           ("tapster.repeat", "width_ms=20&period_ms=100&count=0&max_s=0"),
+           ("tapster.repeat", "width_ms=20&period_ms=100&count=0&max_s=601")]
     got = [start(a, p)[0] for a, p in bad]
-    rep.check("bad parameters -> 400 (width, period <= width, count, 0.1 ms steps)", got == [400] * len(bad), str(got))
+    rep.check("bad parameters -> 400 (width, period <= width, count, 0.1 ms steps, overflow, truncation, max_s)",
+              got == [400] * len(bad), str(got))
+    a = app()
+    rep.check("nothing started by the refused requests", a.get("owner") == "none" and a.get("active") is False,
+              f"owner {a.get('owner')}")
 
     s, j = start("tapster.tap", "width_ms=30")
     jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
@@ -583,6 +593,16 @@ def test_tapster_web(rep, ip, token, hidraw):
     rep.check("after the train: nobody owns the tip, pins safe",
               a.get("owner") == "none" and a.get("active") is False and tapster_pins_safe(a.get("pins", {})),
               f"owner {a.get('owner')}")
+
+    t0 = time.time()
+    s, j = start("tapster.repeat", "width_ms=20&period_ms=100&count=0&max_s=1")
+    jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
+    dt = time.time() - t0
+    a = app()
+    rep.check("endless train with max_s=1 stops by itself after 1 s, PASS, tip released",
+              jr.get("pass") is True and "limit" in (jr.get("message") or "") and 0.9 <= dt < 2.0
+              and a.get("owner") == "none" and tapster_pins_safe(a.get("pins", {})),
+              f"{jr.get('message')} in {dt:.2f} s")
 
     s, j = start("tapster.repeat", "width_ms=20&period_ms=40&count=0")
     time.sleep(0.3)

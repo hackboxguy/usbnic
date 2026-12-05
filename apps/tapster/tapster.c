@@ -18,7 +18,6 @@
  *    off for 100-250 ms would lengthen a pulse).
  */
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "tusb.h"
@@ -219,16 +218,46 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_
 
 static enum { WJ_NONE, WJ_PULSE, WJ_ARM, WJ_DISARM } wj;
 static uint8_t wj_count;
+static uint32_t wj_t0_ms, wj_max_ms;   /* endless web train: started, limit */
 
-/* "50" or "50.5": ms in 0.1 ms steps (the core's pulse unit), into tenths */
+/* Endless (count=0) web trains stop by themselves after this long, so a
+ * closed browser tab cannot leave the tip tapping; max_s sets it lower. */
+#define ENDLESS_MAX_S 600u
+
+/* Plain decimal digits, at most maxdigits of them (so no overflow, and a
+ * value usbnic_job_param truncated to its buffer is refused, not misread);
+ * *end is set after the last digit. */
+static bool parse_digits(const char *s, int maxdigits, uint32_t *v, const char **end) {
+    uint32_t x = 0;
+    int n = 0;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        if (++n > maxdigits) return false;
+        x = x * 10 + (uint32_t)(*s - '0');
+    }
+    *v = x;
+    *end = s;
+    return n > 0;
+}
+
+static bool parse_uint(const char *s, int maxdigits, uint32_t lo, uint32_t hi, uint32_t *out) {
+    const char *end;
+    uint32_t v;
+    if (!parse_digits(s, maxdigits, &v, &end) || *end || v < lo || v > hi) return false;
+    *out = v;
+    return true;
+}
+
+/* "50" or "50.5": ms in 0.1 ms steps (the core's pulse unit), into tenths.
+ * Range-checked after scaling, which cannot wrap: at most 5 integer digits. */
 static bool parse_tenths(const char *s, uint32_t lo, uint32_t hi, uint32_t *out) {
-    char *end;
-    if (!*s || *s < '0' || *s > '9') return false;
-    unsigned long v = strtoul(s, &end, 10) * 10;
-    if (*end == '.' && end[1] >= '0' && end[1] <= '9' && !end[2]) v += (unsigned long)(end[1] - '0');
+    const char *end;
+    uint32_t v;
+    if (!parse_digits(s, 5, &v, &end)) return false;
+    v *= 10;
+    if (*end == '.' && end[1] >= '0' && end[1] <= '9' && !end[2]) v += (uint32_t)(end[1] - '0');
     else if (*end) return false;
     if (v < lo || v > hi) return false;
-    *out = (uint32_t)v;
+    *out = v;
     return true;
 }
 
@@ -247,19 +276,19 @@ static int pulse_start(const usbnic_job_t *job, bool repeat) {
         count = 10;
         if (usbnic_job_param(job, "period_ms", v, sizeof v) && !parse_tenths(v, 2, MAX_TENTHS, &period))
             return 400;
-        if (usbnic_job_param(job, "count", v, sizeof v)) {
-            char *end;
-            unsigned long c = strtoul(v, &end, 10);
-            if (!*v || *end || c > 255) return 400;
-            count = (uint32_t)c;
-        }
+        if (usbnic_job_param(job, "count", v, sizeof v) && !parse_uint(v, 3, 0, 255, &count)) return 400;
         if (period <= width) return 400;
     }
+    uint32_t max_s = ENDLESS_MAX_S;
+    if (repeat && usbnic_job_param(job, "max_s", v, sizeof v) && !parse_uint(v, 3, 1, ENDLESS_MAX_S, &max_s))
+        return 400;
     if (tapster_core_active()) return 409;           /* the HID side owns the tip */
     int e = status_http(tapster_core_web_pulse(1, width * 100, period * 100, (uint8_t)count));
     if (e) return e;
     wj = WJ_PULSE;
     wj_count = (uint8_t)count;
+    wj_t0_ms = port_time_ms();
+    wj_max_ms = max_s * 1000u;
     usbnic_action_progress(0, count == 0 ? "until cancelled" : "pulsing");
     return 0;
 }
@@ -299,6 +328,13 @@ static void web_job_task(void) {
     char msg[80];
     switch (wj) {
     case WJ_PULSE:
+        if (ws.pulsing && wj_count == 0 && port_time_ms() - wj_t0_ms >= wj_max_ms) {
+            tapster_core_web_abort();           /* the endless-train limit */
+            snprintf(msg, sizeof msg, "stopped at the %lu s limit for endless trains",
+                     (unsigned long)(wj_max_ms / 1000));
+            usbnic_action_done(true, msg);
+            break;
+        }
         if (ws.pulsing) {
             snprintf(msg, sizeof msg, "%u pulses", ws.pulses);
             usbnic_action_progress(wj_count ? (uint8_t)(ws.pulses * 100u / wj_count) : 0, msg);
@@ -330,7 +366,7 @@ static void web_job_task(void) {
 static const usbnic_action_t act_tap = {
     .id = "tapster.tap", .title = "Tap once (width_ms)", .start = tap_start, .cancel = web_cancel};
 static const usbnic_action_t act_repeat = {
-    .id = "tapster.repeat", .title = "Tap repeatedly (width_ms, period_ms, count; 0 = until stopped)",
+    .id = "tapster.repeat", .title = "Tap repeatedly (width_ms, period_ms, count; 0 = until stopped, at most max_s, default 600)",
     .start = repeat_start, .cancel = web_cancel};
 static const usbnic_action_t act_arm = {
     .id = "tapster.arm", .title = "Arm the tip (switch the clicker on and playing)", .start = arm_start,

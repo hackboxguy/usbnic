@@ -25,16 +25,35 @@
   const v = (id) => $(id).value.trim();
   $('t_tap').addEventListener('click', () => run('tapster.tap', 'width_ms=' + v('t_width')));
   $('t_start').addEventListener('click', () => run('tapster.repeat',
-    new URLSearchParams({width_ms: v('t_width'), period_ms: v('t_period'), count: v('t_count')}).toString()));
-  $('t_stop').addEventListener('click', () => u.api('/api/job/cancel', {method: 'POST'}));
+    new URLSearchParams({width_ms: v('t_width'), period_ms: v('t_period'), count: v('t_count'),
+      max_s: v('t_max')}).toString()));
+  const stop = () => u.api('/api/job/cancel', {method: 'POST'});
+  $('t_stop').addEventListener('click', stop);
   $('t_arm').addEventListener('click', () => {
     if (confirm('Arm the tip: presses the clicker\'s ON/PLAY buttons until it plays (up to ~10 s). Continue?'))
       run('tapster.arm', '');
   });
   $('t_disarm').addEventListener('click', () => run('tapster.disarm', ''));
 
+  /* running banner: shown whenever someone drives the tip, also on page load */
+  function banner(a) {
+    const b = $('t_banner');
+    b.textContent = '';
+    b.hidden = a.owner !== 'web' && a.owner !== 'hid';
+    if (b.hidden) return;
+    if (a.owner === 'web') {
+      b.appendChild(el('strong', 'The tip is running (web job): ' + a.pulses + ' pulses so far. '));
+      const s = el('button', 'Stop');
+      s.addEventListener('click', stop);
+      b.appendChild(s);
+    } else {
+      b.appendChild(el('strong', 'The tip is driven by the HID host tool (tapsterctl); the buttons here are refused until it is done.'));
+    }
+  }
+
   u.onInfo((j) => {
     const a = j.app || {}, n = a.tips || 0, t = $('tip'), p = a.pins || {};
+    banner(a);
     t.textContent = '';
     [['Driven by', a.owner === 'web' ? 'this page / web actions' : a.owner === 'hid' ? 'the HID host tool' : 'nobody'],
      ['Armed', tips(a.armed, n)], ['Alive (readback toggling)', tips(a.alive, n)],

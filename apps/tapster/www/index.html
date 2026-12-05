@@ -7,6 +7,7 @@
 <title>usbnic tapster</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/usbnic.css">
+<style>.banner { border:2px solid var(--bad); border-radius:6px; padding:8px 12px; margin:0 0 10px; } .banner[hidden] { display:none; }</style>
 </head>
 <body>
 <header>
@@ -17,13 +18,16 @@
 <main>
   <section>
     <h2>Touch tip</h2>
+    <div id="t_banner" class="banner" hidden></div>
     <p class="hint">Taps run on the device's pulse timer (edges to the microsecond). Panels miss taps shorter than
-      about 20-26 ms; leave 80-100 ms between taps. The tip is driven by one side at a time: while the tapster
+      about 20-26 ms; leave 80-100 ms between taps. An endless train (count 0) keeps running when this page is closed, until
+      Stop, unplug or the limit (at most 600 s, set below), when the device stops it by itself. The tip is driven by one side at a time: while the tapster
       host tool (<code>tapsterctl</code>, HID) drives it, these buttons are refused, and the other way round.</p>
     <div class="row">
       <label>Width (ms) <input type="number" id="t_width" min="0.1" max="6553.5" step="0.1" value="50"></label>
       <label>Period (ms) <input type="number" id="t_period" min="0.2" max="6553.5" step="0.1" value="200"></label>
       <label>Count <input type="number" id="t_count" min="0" max="255" value="10"> <span class="hint">0 = until stopped</span></label>
+      <label>Stop endless after (s) <input type="number" id="t_max" min="1" max="600" value="600"></label>
     </div>
     <div class="row">
       <button id="t_tap">Tap once</button>

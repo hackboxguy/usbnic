@@ -31,3 +31,6 @@ usbnic_unittest(test_ntb test_ntb.c ${CORE}/usb/ntb_validate.c)
 # stub first: its tusb_config.h must win over the firmware one in core/usb
 target_include_directories(test_ntb BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub)
 target_include_directories(test_ntb PRIVATE ${CORE}/usb ${TUSB})
+
+usbnic_unittest(test_http_parse test_http_parse.c ${CORE}/http/http_parse.c ${CORE}/http/http_guard.c)
+target_include_directories(test_http_parse PRIVATE ${CORE}/http)

@@ -123,7 +123,9 @@ def test_dns(rep, ip, info):
     d, _ = dns_send(ip, pkt)
     r = dns_parse(d) if d else None
     rep.check(f"AAAA {host}.usb -> NODATA", r and r["rcode"] == 0 and r["an"] == 0, json.dumps(r))
-    for name in ("example.com", "wpad.example.net"):
+    # foreign names, also with the DHCP domain "usb" appended (seen from Android)
+    for name in ("example.com", "wpad.example.net", "connectivitycheck.gstatic.com.usb",
+                 "www.example.com.usb", "x" + host + ".usb", host + ".usb.usb", "probe.local"):
         tid, pkt = dns_query(name)
         d, _ = dns_send(ip, pkt)
         r = dns_parse(d) if d else None
@@ -166,7 +168,65 @@ def test_link(rep, ip, info):
         mac = open(f"/sys/class/net/{dev}/address").read().strip()
         drv = os.path.basename(os.path.realpath(f"/sys/class/net/{dev}/device/driver"))
         rep.check("host driver is cdc_ncm", drv == "cdc_ncm", f"{dev} {mac} driver={drv}")
+        # host-side MAC: locally-administered bit clear (Linux names it eth%d,
+        # Android 13/14 and vendor images manage only eth*; plan 7.4)
+        rep.check("host MAC is not locally administered", not int(mac[:2], 16) & 2, mac)
+        out = subprocess.run(["ip", "-4", "-o", "route", "show", "default"], capture_output=True, text=True).stdout
+        rep.check("no default route via the device", f"dev {dev} " not in out + " ", out.strip() or "none")
+        test_dhcp_router(rep, dev, mac)
     return dev
+
+
+def dhcp_discover(dev, mac, vendor):
+    """DISCOVER on dev from mac with option 60 = vendor (None: absent).
+    Returns the reply's options {code: bytes}. Needs root (port 68)."""
+    xid = os.urandom(4)
+    p = struct.pack("!BBBB4sHH4s4s4s4s16s64s128s", 1, 1, 6, 0, xid, 0, 0x8000, bytes(4), bytes(4),
+                    bytes(4), bytes(4), bytes.fromhex(mac.replace(":", "")) + bytes(10), bytes(64),
+                    bytes(128)) + bytes([99, 130, 83, 99, 53, 1, 1])
+    if vendor is not None:
+        p += bytes([60, len(vendor)]) + vendor.encode()
+    p += bytes([55, 3, 1, 3, 6, 255])
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+        s.bind(("0.0.0.0", 68))
+        s.settimeout(2)
+        s.sendto(p, ("255.255.255.255", 67))
+        while True:
+            d, _ = s.recvfrom(1500)
+            if d[4:8] == xid and d[236:240] == bytes([99, 130, 83, 99]):
+                break
+    finally:
+        s.close()
+    opts, o = {}, 240
+    while o < len(d) and d[o] != 255:
+        if d[o] == 0:
+            o += 1
+            continue
+        opts[d[o]] = d[o + 2:o + 2 + d[o + 1]]
+        o += 2 + d[o + 1]
+    return opts
+
+
+def test_dhcp_router(rep, dev, mac):
+    """The router option (default route) goes to Android only: it would take
+    over the default route of a Windows or Linux PC (plan 7.4)."""
+    if os.geteuid() != 0:
+        print("  SKIP  DHCP router option per vendor class (needs root: sudo hosttest.py)")
+        return
+    for vendor, want in (("android-dhcp-17", True), ("android-dhcp-14", True),
+                         ("MSFT 5.0", False), ("dhcpcd-10.0.0:Linux", False), (None, False)):
+        try:
+            o = dhcp_discover(dev, mac, vendor)
+            got = 3 in o
+            detail = f"offer, router {socket.inet_ntoa(o[3]) if got else 'absent'}"
+            ok = o.get(53) == b"\x02" and got == want
+        except OSError as e:
+            ok, detail = False, f"no offer ({e})"
+        rep.check(f"DHCP vendor {vendor!r}: router option {'given' if want else 'absent'}", ok, detail)
 
 
 # ---------------------------------------------------------------- page, info
@@ -175,10 +235,19 @@ def test_page(rep, ip, info):
     rep.section("page and /api/info")
     s, h, b = req(ip, "GET", "/")
     page = b.decode(errors="replace")
-    tok = re.search(r'data-token="([0-9a-f]{32})"', page)
-    nonce = re.search(r'data-nonce="([0-9a-f]+)"', page)
     rep.check("GET / -> 200 html", s == 200 and "text/html" in h.get("content-type", ""), f"{s} {len(b)} B")
-    rep.check("page carries token and nonce", tok is not None and nonce is not None and nonce.group(1) == info["nonce"])
+    m = re.search(r'data-token="([0-9a-f]{32})"', page)
+    if m:                                       # phase 1 page: SSI-embedded values
+        token, nonce = m.group(1), re.search(r'data-nonce="([0-9a-f]+)"', page).group(1)
+        rep.check("page carries token and nonce", nonce == info["nonce"])
+    else:                                       # own server: GET /api/session
+        s, _, b = req(ip, "GET", "/api/session")
+        sess = json.loads(b) if s == 200 else {}
+        token, nonce = sess.get("token"), sess.get("nonce")
+        rep.check("GET /api/session: token, nonce, seen_from = leased address",
+                  s == 200 and token and len(token) == 32 and nonce == info["nonce"]
+                  and sess.get("seen_from") == info["host_ip"], f"{s} seen_from={sess.get('seen_from')}")
+    tok = re.match("[0-9a-f]{32}$", token or "")
     for p in ("/app.js", "/style.css"):
         s, _, b = req(ip, "GET", p)
         rep.check(f"GET {p} -> 200", s == 200 and len(b) > 100, f"{len(b)} B")
@@ -190,7 +259,62 @@ def test_page(rep, ip, info):
     rep.check("/api/info has the expected keys", not missing, f"missing {missing}" if missing else
               f"{info['fw_variant']} {info['fw_build']} {info['board']} {info['chip']} {info['ncm_profile']}")
     rep.check("hostname matches uid", info["hostname"].endswith(info["uid"][-4:].lower()), info["hostname"])
-    return tok.group(1) if tok else None
+    return tok.group(0) if tok else None
+
+
+def own_server(ip):
+    s, _, _ = req(ip, "GET", "/api/session")
+    return s == 200
+
+
+def test_http_server(rep, ip, info):
+    """Checks for the own HTTP server (phase 2): rebinding, methods, keep-alive."""
+    rep.section("HTTP server (Host check on GET, methods, keep-alive)")
+    for path in ("/", "/api/info", "/api/session", "/api/log"):
+        s, _, b = req(ip, "GET", path, headers={"Host": "evil.example"})
+        rep.check(f"GET {path} with Host=evil.example -> 403 (DNS rebinding)", s == 403, str(s))
+    s, _, _ = req(ip, "GET", "/api/info", headers={"Host": None})
+    rep.check("GET without Host -> 403", s == 403, str(s))
+    s, _, _ = req(ip, "GET", "/api/info", headers={"Host": info["hostname"] + ".local:80"})
+    rep.check("GET with Host=<host>.local:80 -> 200", s == 200, str(s))
+    s, h, _ = req(ip, "OPTIONS", "/api/csrf-check", headers={"Origin": "http://evil.example"})
+    rep.check("OPTIONS -> 405, no CORS headers",
+              s == 405 and not [k for k in h if k.startswith("access-control-")], str(s))
+    s, _, _ = req(ip, "PUT", "/api/sink", body=b"x")
+    rep.check("PUT -> 405", s == 405, str(s))
+    # keep-alive: three requests on one connection
+    c = http.client.HTTPConnection(ip, 80, timeout=5)
+    ok = True
+    for p in ("/api/info", "/style.css", "/api/session"):
+        c.request("GET", p, headers={"Host": ip})
+        r = c.getresponse()
+        r.read()
+        ok &= r.status == 200 and r.getheader("Connection", "").lower() == "keep-alive"
+    sock_same = c.sock is not None
+    c.close()
+    rep.check("keep-alive: 3 requests on one connection", ok and sock_same)
+    # pipelined: two requests in one write
+    sk = socket.create_connection((ip, 80), timeout=5)
+    sk.sendall(f"GET /api/session HTTP/1.1\r\nHost: {ip}\r\n\r\nGET /style.css HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n".encode())
+    data = b""
+    while True:
+        d = sk.recv(65536)
+        if not d:
+            break
+        data += d
+    sk.close()
+    rep.check("pipelined requests answered in order", data.count(b"HTTP/1.1 200") == 2
+              and data.index(b"application/json") < data.index(b"text/css"))
+    # malformed / limits
+    sk = socket.create_connection((ip, 80), timeout=5)
+    sk.sendall(b"GET / HTTP/1.1\r\nHost: " + ip.encode() + b"\r\nX-Pad: " + b"a" * 2000 + b"\r\n\r\n")
+    d = sk.recv(4096)
+    sk.close()
+    rep.check("header > 1 KB -> 431", d.startswith(b"HTTP/1.1 431"), d[:20].decode(errors="replace"))
+    s, _, _ = req(ip, "POST", "/api/sink", headers={"X-Probe-Token": "0" * 32}, body=os.urandom(32768))
+    rep.check("refused POST with 32 KB body: 403 arrives (body drained, no RST)", s == 403, str(s))
+    s, _, _ = req(ip, "GET", "/api/bb9.txt")
+    rep.check("GET /api/bb9.txt -> 404", s == 404, str(s))
 
 
 # ---------------------------------------------------------------- CSRF
@@ -225,7 +349,7 @@ def test_csrf(rep, ip, info, token):
         rejects += want == 403
     after = get_info(ip)["csrf_reject"]
     rep.check("device counted every reject", after - before == rejects, f"{after - before} of {rejects}")
-    # lwIP httpd answers unknown methods with 501 or just closes: either way
+    # the own server answers OPTIONS with 405 (phase 1 httpd: 501 or close); either way
     # the browser's preflight fails, which is what matters.
     try:
         s, hh, _ = req(ip, "OPTIONS", "/api/csrf-check",
@@ -277,14 +401,15 @@ def download(ip, kb):
     return r.status, data, len(data) / (t1 - t0), (t_hdr - t0) * 1000
 
 
-def upload(ip, body, work):
+def upload(ip, body, work, token):
     t0 = time.perf_counter()
-    s, _, b = req(ip, "POST", f"/api/sink?work={work}", body=body, timeout=60)
+    s, _, b = req(ip, "POST", f"/api/sink?work={work}", headers={"X-Probe-Token": token},
+                  body=body, timeout=60)
     t1 = time.perf_counter()
     return s, json.loads(b) if s == 200 else None, len(body) / (t1 - t0)
 
 
-def test_throughput(rep, ip, kb, runs, min_down, min_up):
+def test_throughput(rep, ip, kb, runs, min_down, min_up, token):
     rep.section(f"throughput (median of {runs} x {kb} KB)")
     n = kb * 1024
     exp_crc = zlib.crc32(pattern(n))
@@ -304,7 +429,7 @@ def test_throughput(rep, ip, kb, runs, min_down, min_up):
     for work in (0, 2000):
         speeds, all_seen = [], True
         for i in range(runs):
-            s, res, bps = upload(ip, body, work)
+            s, res, bps = upload(ip, body, work, token)
             seen = s == 200 and res and res["bytes"] == n
             all_seen &= bool(seen)
             speeds.append(bps)
@@ -369,7 +494,9 @@ def main():
     test_mdns(rep, a.ip, info)
     if token:
         test_csrf(rep, a.ip, info, token)
-    tp = None if a.skip_throughput else test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up)
+    if own_server(a.ip):
+        test_http_server(rep, a.ip, info)
+    tp = None if a.skip_throughput else test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up, token)
     end = get_info(a.ip)
     rep.section("device counters after the run")
     rep.check("no pbuf allocation failures", end.get("pbuf_fail", 0) == 0, f"pbuf_fail={end.get('pbuf_fail')}")

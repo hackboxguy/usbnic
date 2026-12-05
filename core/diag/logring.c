@@ -10,6 +10,9 @@
 static char ring[LOGRING_SIZE];
 static size_t head;         /* next write position */
 static size_t used;         /* bytes valid, <= LOGRING_SIZE */
+static unsigned long total; /* bytes ever written */
+
+unsigned long logring_total(void) { return total; }
 
 void logring_init(void) {
 #if PROBE_UART_LOG
@@ -22,6 +25,7 @@ static void ring_put(const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         ring[head] = s[i];
         head = (head + 1) % LOGRING_SIZE;
+        total++;
     }
     used = (used + n > LOGRING_SIZE) ? LOGRING_SIZE : used + n;
 }

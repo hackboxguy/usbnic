@@ -20,7 +20,10 @@ PORT=rp2          # the only port so far; later: from boards/<board>/board.cmake
 . "$ROOT/ports/$PORT/flash.sh"     # port_bootloader_present, port_wait_bootloader, port_chip, port_flash
 
 if ! port_bootloader_present; then
-    token=$(curl -s -m 3 "http://$IP/" | sed -n 's/.*data-token="\([0-9a-f]*\)".*/\1/p')
+    # token: GET /api/session (own HTTP server), else the page (phase 1 SSI)
+    token=$(curl -s -m 3 "http://$IP/api/session" | sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')
+    [ -n "$token" ] ||
+        token=$(curl -s -m 3 "http://$IP/" | sed -n 's/.*data-token="\([0-9a-f]*\)".*/\1/p')
     if [ -n "$token" ]; then
         echo "usbnic device at $IP: requesting bootloader"
         curl -s -m 3 -X POST -H "$TOKEN_HEADER: $token" --data x "http://$IP/api/bootsel" || true

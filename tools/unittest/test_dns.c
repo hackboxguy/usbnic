@@ -109,6 +109,14 @@ int main(void) {
     CHECK(!dns_is_own_name("fpga-probe-44ea.usb.evil", "fpga-probe-44ea", "probe.usb"));
     CHECK(!dns_is_own_name("usb", "fpga-probe-44ea", "probe.usb"));
     CHECK(!dns_is_own_name("", "fpga-probe-44ea", "probe.usb"));
+    /* foreign names with the DHCP search domain "usb" appended (Android) */
+    CHECK(!dns_is_own_name("connectivitycheck.gstatic.com.usb", "fpga-probe-44ea", "probe.usb"));
+    CHECK(!dns_is_own_name("www.google.com.usb", "fpga-probe-44ea", "probe.usb"));
+    CHECK(!dns_is_own_name("probe.usb.usb", "fpga-probe-44ea", "probe.usb"));
+    CHECK(!dns_is_own_name("fpga-probe-44ea.usb.usb", "fpga-probe-44ea", "probe.usb"));
+    CHECK(!dns_is_own_name("xfpga-probe-44ea.usb", "fpga-probe-44ea", "probe.usb"));
+    CHECK(!dns_is_own_name("a.fpga-probe-44ea.usb", "fpga-probe-44ea", "probe.usb"));
+    CHECK(!dns_is_own_name("probe.local", "fpga-probe-44ea", "probe.usb"));
 
     /* random packets: parse and reply in place must stay in bounds (ASan) */
     srand(2);

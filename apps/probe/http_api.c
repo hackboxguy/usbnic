@@ -1,19 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * probe app: HTTP API on top of lwIP httpd.
+ * probe app: HTTP API on the core HTTP server (core/http/http_server.h).
  *
- *   GET  /              dashboard (index.shtml, SSI: nonce, token, host, ip, variant)
- *   GET  /api/info      JSON counters                      (custom file)
- *   GET  /api/log       log ring, text                      (custom file)
- *   GET  /api/bbN.txt   flight-recorder slot N boots ago    (custom file, from flash)
- *   GET  /api/source?kb=N   N KB generated pattern, max 4096 (CGI + dynamic read)
+ *   GET  /, /app.js, /style.css   page (static, embedded)
+ *   GET  /api/session       per-boot token, names, nonce, address the browser is seen at
+ *   GET  /api/info          JSON counters
+ *   GET  /api/log           log ring, text
+ *   GET  /api/bbN.txt       flight-recorder slot N boots ago (from flash)
+ *   GET  /api/source?kb=N   N KB generated pattern, max 4096
  *   POST /api/sink?work=US  discard body; US us of simulated work per KB via the
  *                           TCP window (default 2000, max 16 MB body)
- *   POST /api/csrf-check    200 only with X-Probe-Token + allowed Host/Origin
- *   POST /api/bootsel       same check, then reboot into the UF2 bootloader
+ *   POST /api/csrf-check    200 (the core's guard already checked token/Host/Origin)
+ *   POST /api/bootsel       same, then reboot into the UF2 bootloader
  *
- * No response carries Access-Control-* headers. Non-GET/POST methods
- * (e.g. an OPTIONS preflight) get lwIP's 501.
+ * The core checks Host on every request and token + Origin on every POST.
+ * No response carries Access-Control-* headers.
  */
 #include <ctype.h>
 #include <stdarg.h>
@@ -21,9 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "lwip/apps/fs.h"
-#include "lwip/apps/httpd.h"
-#include "lwip/pbuf.h"
+#include "lwip/def.h"
+#include "lwip/ip4_addr.h"
 #include "lwip/stats.h"
 #include "lwip/timeouts.h"
 #include "pico/stdlib.h"
@@ -31,7 +31,7 @@
 
 #include "blackbox.h"
 #include "http_api.h"
-#include "http_guard.h"
+#include "http_server.h"
 #include "logring.h"
 #include "net_glue.h"
 #include "usbnic_config.h"
@@ -44,23 +44,6 @@ extern uint32_t g_ncm_in_busy_us, g_ncm_in_xfers, g_ncm_in_bytes;
 
 #define SOURCE_MAX_KB   4096
 #define SINK_MAX_BYTES  (16u * 1024 * 1024)
-#define HDR_MAX         200
-
-/* ---- SSI: per-boot values embedded in index.shtml ---- */
-
-static const char *ssi_tags[] = {"nonce", "host", "ip", "variant", "token"};
-
-static u16_t ssi_handler(int index, char *insert, int insert_len) {
-    const char *v = "";
-    switch (index) {
-    case 0: v = g_ids.nonce_str; break;
-    case 1: v = g_ids.hostname; break;
-    case 2: v = g_ids.ip_str; break;
-    case 3: v = PROBE_VARIANT_STR; break;
-    case 4: v = g_ids.token; break;
-    }
-    return (u16_t)snprintf(insert, (size_t)insert_len, "%s", v);
-}
 
 /* ---- /api/info ---- */
 
@@ -116,46 +99,67 @@ static int build_info(char *b, size_t max) {
     return n < (int)max ? n : (int)max - 1;
 }
 
-/* ---- response helpers ---- */
+/* ---- GET ---- */
 
-/* Own header so the API gets proper status/Content-Type and is never cached. */
-static int put_header(char *b, size_t max, const char *status, const char *ctype, int body_len) {
-    return snprintf(b, max,
-                    "HTTP/1.0 %s\r\nServer: " HTTPD_SERVER_AGENT "\r\n"
-                    "Content-Type: %s\r\nContent-Length: %d\r\n"
-                    "Cache-Control: no-store\r\n\r\n", status, ctype, body_len);
+static void get_info(usbnic_req_t *r) {
+    char *b = malloc(2048);
+    if (!b) { usbnic_resp_printf(r, 503, "application/json", "{\"ok\":false,\"why\":\"memory\"}"); return; }
+    usbnic_resp_owned(r, 200, "application/json", b, (uint32_t)build_info(b, 2048));
 }
 
-/* Fill file with a malloc'd header+body; body is built by the caller into
- * buf + HDR_MAX first. */
-static int finish_file(struct fs_file *file, char *buf, int body_len, const char *status,
-                       const char *ctype) {
-    char hdr[HDR_MAX];
-    int h = put_header(hdr, sizeof hdr, status, ctype, body_len);
-    memcpy(buf, hdr, (size_t)h);
-    memmove(buf + h, buf + HDR_MAX, (size_t)body_len);
-    memset(file, 0, sizeof *file);
-    file->data = buf;
-    file->len = h + body_len;
-    file->index = h + body_len;
-    file->flags = FS_FILE_FLAGS_HEADER_INCLUDED;
-    return 1;
+static void get_session(usbnic_req_t *r) {
+    char peer[16];
+    ip4_addr_t a = {.addr = usbnic_req_peer_ip(r)};
+    ip4addr_ntoa_r(&a, peer, sizeof peer);
+    usbnic_resp_printf(r, 200, "application/json",
+        "{\"token\":\"%s\",\"host\":\"%s\",\"ip\":\"%s\",\"variant\":\"%s\",\"nonce\":\"%s\","
+        "\"seen_from\":\"%s\"}",
+        g_ids.token, g_ids.hostname, g_ids.ip_str, PROBE_VARIANT_STR, g_ids.nonce_str, peer);
 }
 
-static int json_file(struct fs_file *file, const char *status, const char *fmt, ...) {
-    char *buf = malloc(HDR_MAX + 256);
-    if (!buf) return 0;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(buf + HDR_MAX, 256, fmt, ap);
-    va_end(ap);
-    if (n > 255) n = 255;
-    return finish_file(file, buf, n, status, "application/json");
+static void get_log(usbnic_req_t *r) {
+    char *b = malloc(LOGRING_SIZE);
+    if (!b) { usbnic_resp_printf(r, 503, "application/json", "{\"ok\":false,\"why\":\"memory\"}"); return; }
+    usbnic_resp_owned(r, 200, "text/plain; charset=utf-8", b, (uint32_t)logring_copy(b, LOGRING_SIZE));
+}
+
+/* flight-recorder slots are copied out of flash (bb0 may be rewritten while
+ * sent), after a first line saying which boot and when the snapshot was taken */
+static struct { const char *data; char line[72]; uint32_t line_len; } bb_out;
+
+static size_t fill_bb(usbnic_req_t *r, uint8_t *dst, size_t max, uint32_t off) {
+    (void)r;
+    size_t n = 0;
+    if (off < bb_out.line_len) {
+        n = bb_out.line_len - off < max ? bb_out.line_len - off : max;
+        memcpy(dst, bb_out.line + off, n);
+    }
+    if (n < max) memcpy(dst + n, bb_out.data + (off + n - bb_out.line_len), max - n);
+    return max;
+}
+
+static void get_bb(usbnic_req_t *r) {
+    const char *p = usbnic_req_path(r);       /* /api/bbN.txt */
+    const char *d;
+    int l;
+    uint32_t sess, up;
+    if (!(p[7] >= '0' && p[7] <= '3' && strcmp(p + 8, ".txt") == 0)) {
+        usbnic_resp_printf(r, 404, "application/json", "{\"ok\":false,\"why\":\"not found\"}");
+        return;
+    }
+    if (!blackbox_get((unsigned)(p[7] - '0'), &d, &l, &sess, &up)) {
+        usbnic_resp_printf(r, 404, "application/json", "{\"ok\":false,\"why\":\"empty slot\"}");
+        return;
+    }
+    /* one bb download at a time is enough for a diagnostic file */
+    bb_out.data = d;
+    bb_out.line_len = (uint32_t)snprintf(bb_out.line, sizeof bb_out.line,
+        "# flight recorder: boot session %lu, snapshot at %lu.%03lu s\n",
+        (unsigned long)sess, (unsigned long)(up / 1000), (unsigned long)(up % 1000));
+    usbnic_resp_stream(r, 200, "text/plain; charset=utf-8", bb_out.line_len + (uint32_t)l, fill_bb);
 }
 
 /* ---- /api/source: deterministic pattern, byte o = lowbias32(o/4) >> 8*(o%4) ---- */
-
-static uint32_t source_kb_req = 1024;     /* set by the CGI right before fs_open */
 
 static inline uint32_t mix32(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352du;
@@ -164,270 +168,145 @@ static inline uint32_t mix32(uint32_t x) {
     return x;
 }
 
-static const char *cgi_source(int idx, int n, char *params[], char *values[]) {
-    (void)idx;
-    source_kb_req = 1024;
-    for (int i = 0; i < n; i++)
-        if (strcmp(params[i], "kb") == 0) source_kb_req = (uint32_t)strtoul(values[i], NULL, 10);
-    if (source_kb_req == 0) source_kb_req = 1;
-    if (source_kb_req > SOURCE_MAX_KB) source_kb_req = SOURCE_MAX_KB;
-    return "/api/source.bin";
-}
-
-static const tCGI cgis[] = {{"/api/source", cgi_source}};
-
-int fs_read_custom(struct fs_file *file, char *buffer, int count) {
-    int left = file->len - file->index;
-    if (left <= 0) return FS_READ_EOF;
-    if (count > left) count = left;
-    uint32_t o = (uint32_t)file->index;
-    int i = 0;
-    while (i < count && (o & 3)) { buffer[i++] = (char)(mix32(o >> 2) >> (8 * (o & 3))); o++; }
+static size_t fill_source(usbnic_req_t *r, uint8_t *buffer, size_t count, uint32_t o) {
+    (void)r;
+    size_t i = 0;
+    while (i < count && (o & 3)) { buffer[i++] = (uint8_t)(mix32(o >> 2) >> (8 * (o & 3))); o++; }
     for (; i + 4 <= count; i += 4, o += 4) {          /* one hash per word */
         uint32_t v = mix32(o >> 2);
-        buffer[i] = (char)v; buffer[i + 1] = (char)(v >> 8);
-        buffer[i + 2] = (char)(v >> 16); buffer[i + 3] = (char)(v >> 24);
+        buffer[i] = (uint8_t)v; buffer[i + 1] = (uint8_t)(v >> 8);
+        buffer[i + 2] = (uint8_t)(v >> 16); buffer[i + 3] = (uint8_t)(v >> 24);
     }
-    for (; i < count; i++, o++) buffer[i] = (char)(mix32(o >> 2) >> (8 * (o & 3)));
-    file->index += count;
+    for (; i < count; i++, o++) buffer[i] = (uint8_t)(mix32(o >> 2) >> (8 * (o & 3)));
     g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
     return count;
 }
 
-/* ---- POST: sink, csrf-check, bootsel ---- */
+static void get_source(usbnic_req_t *r) {
+    char v[12];
+    uint32_t kb = 1024;
+    if (usbnic_req_param(r, "kb", v, sizeof v)) kb = (uint32_t)strtoul(v, NULL, 10);
+    if (kb == 0) kb = 1;
+    if (kb > SOURCE_MAX_KB) kb = SOURCE_MAX_KB;
+    g_stats.source_runs++;
+    LOG("http: GET /api/source %lu KB", (unsigned long)kb);
+    usbnic_resp_stream(r, 200, "application/octet-stream", kb * 1024, fill_source);
+}
 
-typedef enum { P_NONE, P_SINK, P_CSRF, P_BOOTSEL } post_kind_t;
+/* ---- POST /api/sink: the "work" is the TCP window, not the data ---- */
 
 static struct {
-    void *conn;
-    post_kind_t kind;
-    bool allowed;               /* csrf/bootsel verdict */
-    char why[48];
-    uint32_t content_len, bytes, pending, work_us_per_kb;
+    usbnic_req_t *conn;
+    uint32_t content_len, bytes, work_us_per_kb;
     uint64_t t_start_us, t_credit_us;
     bool timer_on;
-} post;
+} sink;
 
-static struct { uint32_t bytes, ms, kBps, work; bool valid; } sink_last;
+static struct { uint32_t bytes, ms, kBps, work; } sink_last;
 
-/* find header value (case-insensitive name) inside the raw request headers */
-static bool csrf_verdict(const char *hdrs, u16_t len, char *why, size_t whymax) {
-    const http_guard_t g = {
+static void sink_timer(void *arg) {
+    (void)arg;
+    sink.timer_on = false;
+    if (sink.conn) usbnic_http_post_resume(sink.conn);
+}
+
+static int sink_begin(usbnic_req_t *r, uint32_t len) {
+    if (sink.conn) { LOG("http: POST /api/sink refused, another upload is running"); return 503; }
+    char v[12];
+    memset(&sink, 0, sizeof sink);
+    sink.work_us_per_kb = 2000;
+    if (usbnic_req_param(r, "work", v, sizeof v)) sink.work_us_per_kb = (uint32_t)strtoul(v, NULL, 10);
+    if (sink.work_us_per_kb > 100000) sink.work_us_per_kb = 100000;
+    sink.conn = r;
+    sink.content_len = len;
+    sink.t_start_us = sink.t_credit_us = time_us_64();
+    g_stats.sink_runs++;
+    LOG("http: POST /api/sink %lu bytes, work %lu us/KB", (unsigned long)len,
+        (unsigned long)sink.work_us_per_kb);
+    return 0;
+}
+
+/* simulated work: accept 1 KB per work_us_per_kb; the core keeps the TCP
+ * window closed for the rest until the timer resumes the request */
+static size_t sink_data(usbnic_req_t *r, const void *p, size_t len) {
+    (void)r; (void)p;
+    g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
+    size_t n = len;
+    if (sink.work_us_per_kb) {
+        uint64_t now = time_us_64();
+        uint64_t allowed = (now - sink.t_credit_us) * 1024u / sink.work_us_per_kb;
+        if (allowed < n) n = (size_t)allowed;
+        sink.t_credit_us += (uint64_t)n * sink.work_us_per_kb / 1024u;
+        if (n < len && !sink.timer_on) {
+            sink.timer_on = true;
+            sys_timeout(1, sink_timer, NULL);
+        }
+    }
+    sink.bytes += (uint32_t)n;
+    return n;
+}
+
+static void sink_end(usbnic_req_t *r, bool complete) {
+    uint32_t ms = (uint32_t)((time_us_64() - sink.t_start_us) / 1000);
+    if (sink.timer_on) { sys_untimeout(sink_timer, NULL); sink.timer_on = false; }
+    sink.conn = NULL;
+    if (!complete) {
+        g_stats.sink_aborts++;
+        LOG("http: sink ABORTED after %lu of %lu bytes", (unsigned long)sink.bytes,
+            (unsigned long)sink.content_len);
+        return;
+    }
+    sink_last.bytes = sink.bytes;
+    sink_last.ms = ms ? ms : 1;
+    sink_last.kBps = (uint32_t)((uint64_t)sink.bytes * 1000 / 1024 / sink_last.ms);
+    sink_last.work = sink.work_us_per_kb;
+    LOG("http: sink done %lu bytes in %lu ms = %lu KB/s", (unsigned long)sink.bytes,
+        (unsigned long)ms, (unsigned long)sink_last.kBps);
+    usbnic_resp_printf(r, 200, "application/json",
+                       "{\"bytes\":%lu,\"ms\":%lu,\"kBps\":%lu,\"work_us_per_kb\":%lu}",
+                       (unsigned long)sink_last.bytes, (unsigned long)sink_last.ms,
+                       (unsigned long)sink_last.kBps, (unsigned long)sink_last.work);
+}
+
+static const usbnic_post_ops_t sink_ops = {sink_begin, sink_data, sink_end};
+
+/* ---- POST /api/csrf-check, /api/bootsel: the guard has already passed ---- */
+
+static void csrf_end(usbnic_req_t *r, bool complete) {
+    if (complete) usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true}");
+}
+
+static void bootsel_end(usbnic_req_t *r, bool complete) {
+    if (!complete) return;
+    LOG("http: bootsel accepted, rebooting to UF2 bootloader");
+    g_bootsel_at_ms = to_ms_since_boot(get_absolute_time()) + 300;
+    usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true,\"rebooting\":\"bootsel\"}");
+}
+
+static const usbnic_post_ops_t csrf_ops = {NULL, NULL, csrf_end};
+static const usbnic_post_ops_t bootsel_ops = {NULL, NULL, bootsel_end};
+
+/* ---- init ---- */
+
+extern const usbnic_file_t probe_files[];
+extern const unsigned probe_files_count;
+
+static http_guard_t guard;
+
+void http_api_init(void) {
+    guard = (http_guard_t){
         .ip = g_ids.ip_str, .hostname = g_ids.hostname, .alias = PROBE_DNS_ALIAS,
         .token_header = PROBE_TOKEN_HEADER, .token = g_ids.token,
     };
-    return http_csrf_verdict(&g, hdrs, len, why, whymax);
-}
-
-static void sink_ack_timer(void *arg);
-
-static void sink_ack(uint32_t n) {
-    while (n && post.conn) {
-        u16_t c = (u16_t)(n > 0xF000 ? 0xF000 : n);
-        post.pending -= c;
-        n -= c;
-        httpd_post_data_recved(post.conn, c);   /* may finish the POST */
-    }
-}
-
-/* simulated work: open the window by 1 KB per work_us_per_kb */
-static void sink_ack_timer(void *arg) {
-    (void)arg;
-    post.timer_on = false;
-    if (post.kind != P_SINK || !post.conn || post.pending == 0) return;
-    uint64_t now = time_us_64();
-    uint64_t allowed = (now - post.t_credit_us) * 1024u / post.work_us_per_kb;
-    if (allowed > post.pending) allowed = post.pending;
-    if (allowed) {
-        post.t_credit_us += allowed * post.work_us_per_kb / 1024u;
-        sink_ack((uint32_t)allowed);
-    }
-    if (post.kind == P_SINK && post.conn && post.pending) {
-        post.timer_on = true;
-        sys_timeout(1, sink_ack_timer, NULL);
-    }
-}
-
-err_t httpd_post_begin(void *connection, const char *uri, const char *http_request,
-                       u16_t http_request_len, int content_len, char *response_uri,
-                       u16_t response_uri_len, u8_t *post_auto_wnd) {
-    g_stats.http_reqs++;
-    g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
-    if (post.conn) {                              /* one POST at a time */
-        LOG("http: POST %s refused, another POST is running", uri);
-        snprintf(response_uri, response_uri_len, "/api/busy.json");
-        return ERR_INPROGRESS;
-    }
-    memset(&post, 0, sizeof post);
-    post.content_len = (uint32_t)content_len;
-
-    if (strncmp(uri, "/api/sink", 9) == 0 && (uri[9] == 0 || uri[9] == '?')) {
-        if ((uint32_t)content_len > SINK_MAX_BYTES) {
-            LOG("http: POST /api/sink refused, %d bytes > 16 MB", content_len);
-            snprintf(response_uri, response_uri_len, "/api/toolarge.json");
-            return ERR_VAL;
-        }
-        post.work_us_per_kb = 2000;
-        const char *w = strstr(uri, "work=");
-        if (w) post.work_us_per_kb = (uint32_t)strtoul(w + 5, NULL, 10);
-        if (post.work_us_per_kb > 100000) post.work_us_per_kb = 100000;
-        post.kind = P_SINK;
-        post.conn = connection;
-        post.t_start_us = post.t_credit_us = time_us_64();
-        *post_auto_wnd = 0;                       /* we open the window ourselves */
-        g_stats.sink_runs++;
-        LOG("http: POST /api/sink %d bytes, work %lu us/KB", content_len,
-            (unsigned long)post.work_us_per_kb);
-        return ERR_OK;
-    }
-    if (strcmp(uri, "/api/csrf-check") == 0 || strcmp(uri, "/api/bootsel") == 0) {
-        post.kind = uri[5] == 'c' ? P_CSRF : P_BOOTSEL;
-        post.conn = connection;
-        post.allowed = csrf_verdict(http_request, http_request_len, post.why, sizeof post.why);
-        if (post.allowed) g_stats.csrf_ok++; else g_stats.csrf_reject++;
-        char origin[64] = "-", host[64] = "-";
-        http_get_header(http_request, http_request_len, "Origin", origin, sizeof origin);
-        http_get_header(http_request, http_request_len, "Host", host, sizeof host);
-        LOG("http: POST %s -> %s (%s) origin=%s host=%s", uri,
-            post.allowed ? "200" : "403", post.why, origin, host);
-        return ERR_OK;                            /* body is drained, verdict sent at the end */
-    }
-    LOG("http: POST %s -> 404", uri);
-    return ERR_ARG;
-}
-
-err_t httpd_post_receive_data(void *connection, struct pbuf *p) {
-    uint16_t n = p->tot_len;
-    pbuf_free(p);                                 /* the "work" is the window, not the data */
-    if (connection != post.conn) return ERR_OK;
-    g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
-    if (post.kind == P_SINK) {
-        post.bytes += n;
-        post.pending += n;
-        if (post.work_us_per_kb == 0) {
-            sink_ack(post.pending);
-        } else if (!post.timer_on) {
-            post.timer_on = true;
-            sys_timeout(1, sink_ack_timer, NULL);
-        }
-    }
-    return ERR_OK;
-}
-
-void httpd_post_finished(void *connection, char *response_uri, u16_t response_uri_len) {
-    if (connection != post.conn) return;
-    post_kind_t kind = post.kind;
-    post.conn = NULL;
-    if (post.timer_on) {
-        sys_untimeout(sink_ack_timer, NULL);
-        post.timer_on = false;
-    }
-    if (kind == P_SINK) {
-        uint32_t ms = (uint32_t)((time_us_64() - post.t_start_us) / 1000);
-        if (post.bytes < post.content_len) {
-            g_stats.sink_aborts++;
-            LOG("http: sink ABORTED after %lu of %lu bytes", (unsigned long)post.bytes,
-                (unsigned long)post.content_len);
-            return;                               /* connection is gone */
-        }
-        sink_last.bytes = post.bytes;
-        sink_last.ms = ms ? ms : 1;
-        sink_last.kBps = (uint32_t)((uint64_t)post.bytes * 1000 / 1024 / sink_last.ms);
-        sink_last.work = post.work_us_per_kb;
-        sink_last.valid = true;
-        LOG("http: sink done %lu bytes in %lu ms = %lu KB/s", (unsigned long)post.bytes,
-            (unsigned long)ms, (unsigned long)sink_last.kBps);
-        snprintf(response_uri, response_uri_len, "/api/sink-result.json");
-    } else if (kind == P_CSRF) {
-        snprintf(response_uri, response_uri_len, post.allowed ? "/api/csrf-ok.json" : "/api/csrf-403.json");
-    } else if (kind == P_BOOTSEL) {
-        if (post.allowed) {
-            LOG("http: bootsel accepted, rebooting to UF2 bootloader");
-            g_bootsel_at_ms = to_ms_since_boot(get_absolute_time()) + 300;
-            snprintf(response_uri, response_uri_len, "/api/bootsel-ok.json");
-        } else {
-            snprintf(response_uri, response_uri_len, "/api/csrf-403.json");
-        }
-    }
-}
-
-/* ---- custom files ---- */
-
-int fs_open_custom(struct fs_file *file, const char *name) {
-    /* httpd probes /404.html, /404.htm, /404.shtml for its error page */
-    if (strncmp(name, "/40", 3) == 0 || strncmp(name, "/50", 3) == 0) return 0;
-    g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
-
-    if (strcmp(name, "/api/info") == 0) {
-        g_stats.http_reqs++;
-        char *buf = malloc(HDR_MAX + 2048);
-        if (!buf) return 0;
-        return finish_file(file, buf, build_info(buf + HDR_MAX, 2048), "200 OK", "application/json");
-    }
-    if (strcmp(name, "/api/log") == 0) {
-        g_stats.http_reqs++;
-        char *buf = malloc(HDR_MAX + LOGRING_SIZE);
-        if (!buf) return 0;
-        int n = (int)logring_copy(buf + HDR_MAX, LOGRING_SIZE);
-        return finish_file(file, buf, n, "200 OK", "text/plain; charset=utf-8");
-    }
-    if (strncmp(name, "/api/bb", 7) == 0 && name[7] >= '0' && name[7] <= '3' &&
-        strcmp(name + 8, ".txt") == 0) {
-        g_stats.http_reqs++;
-        const char *d;
-        int l;
-        uint32_t sess;
-        if (!blackbox_get((unsigned)(name[7] - '0'), &d, &l, &sess)) return 0;
-        memset(file, 0, sizeof *file);
-        file->data = d;                           /* straight from flash */
-        file->len = l;
-        file->index = l;
-        file->flags = FS_FILE_FLAGS_HEADER_PERSISTENT;
-        return 1;
-    }
-    if (strcmp(name, "/api/source.bin") == 0) {
-        g_stats.http_reqs++;
-        g_stats.source_runs++;
-        LOG("http: GET /api/source %lu KB", (unsigned long)source_kb_req);
-        memset(file, 0, sizeof *file);
-        file->data = NULL;                        /* -> fs_read_custom */
-        file->len = (int)(source_kb_req * 1024);
-        file->index = 0;
-        file->flags = FS_FILE_FLAGS_HEADER_PERSISTENT;   /* Content-Length */
-        return 1;
-    }
-    /* POST responses */
-    if (strcmp(name, "/api/sink-result.json") == 0)
-        return json_file(file, "200 OK", "{\"bytes\":%lu,\"ms\":%lu,\"kBps\":%lu,\"work_us_per_kb\":%lu}",
-                         (unsigned long)sink_last.bytes, (unsigned long)sink_last.ms,
-                         (unsigned long)sink_last.kBps, (unsigned long)sink_last.work);
-    if (strcmp(name, "/api/csrf-ok.json") == 0)
-        return json_file(file, "200 OK", "{\"ok\":true}");
-    if (strcmp(name, "/api/csrf-403.json") == 0)
-        return json_file(file, "403 Forbidden", "{\"ok\":false,\"why\":\"%s\"}", post.why);
-    if (strcmp(name, "/api/bootsel-ok.json") == 0)
-        return json_file(file, "200 OK", "{\"ok\":true,\"rebooting\":\"bootsel\"}");
-    if (strcmp(name, "/api/busy.json") == 0)
-        return json_file(file, "503 Service Unavailable", "{\"ok\":false,\"why\":\"busy\"}");
-    if (strcmp(name, "/api/toolarge.json") == 0)
-        return json_file(file, "413 Payload Too Large", "{\"ok\":false,\"why\":\"max 16 MB\"}");
-
-    g_stats.http_reqs++;
-    LOG("http: GET %s", name);
-    return 0;                                     /* static files from fsdata */
-}
-
-void fs_close_custom(struct fs_file *file) {
-    uintptr_t a = (uintptr_t)file->data;
-    if (a == 0) return;                                                   /* generated */
-    if (a >= XIP_BASE && a < XIP_BASE + PICO_FLASH_SIZE_BYTES) return;   /* flash slot */
-    free((void *)file->data);
-    file->data = NULL;
-}
-
-void http_api_init(void) {
-    http_set_ssi_handler(ssi_handler, ssi_tags, (int)(sizeof ssi_tags / sizeof ssi_tags[0]));
-    http_set_cgi_handlers(cgis, 1);
-    httpd_init();
+    usbnic_http_static(probe_files, probe_files_count);
+    usbnic_http_get("/api/session", get_session);
+    usbnic_http_get("/api/info", get_info);
+    usbnic_http_get("/api/log", get_log);
+    usbnic_http_get("/api/bb*", get_bb);
+    usbnic_http_get("/api/source", get_source);
+    usbnic_http_post("/api/sink", &sink_ops, SINK_MAX_BYTES);
+    usbnic_http_post("/api/csrf-check", &csrf_ops, 1024);
+    usbnic_http_post("/api/bootsel", &bootsel_ops, 1024);
+    usbnic_http_init(&guard, 80);
     LOG("http: listening on %s:80", g_ids.ip_str);
 }

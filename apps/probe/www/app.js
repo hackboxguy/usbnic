@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 'use strict';
-(function () {
+(async function () {
   const $ = (id) => document.getElementById(id);
-  const boot = $('boot').dataset;
+  /* per-boot session values (token, names); same-origin, Host-checked */
+  let boot;
+  try {
+    boot = await (await fetch('/api/session', {cache: 'no-store'})).json();
+  } catch (e) {
+    $('badge').textContent = 'offline: /api/session ' + e.message;
+    return;
+  }
+  document.title = 'USB-NIC Probe ' + boot.host;
   let last = null;
   let proxyState = 'pending';
 
@@ -75,11 +83,16 @@
         setBadge(false, 'unexpected response');
         return;
       }
-      if (j.nonce === boot.nonce) {
-        proxyState = 'pass (nonce ' + j.nonce + ' matches)';
+      /* The device reports the address it saw this browser at. Through a
+       * proxy it would see the proxy, not the address it leased. */
+      if (j.nonce !== boot.nonce) {
+        proxyState = 'MISMATCH: session ' + boot.nonce + ' vs api ' + j.nonce +
+          ' (proxy, or the probe rebooted: reload)';
+      } else if (boot.seen_from !== j.host_ip) {
+        proxyState = 'MISMATCH: device saw this browser at ' + boot.seen_from +
+          ', leased ' + j.host_ip + ' (proxy in the path?)';
       } else {
-        proxyState = 'MISMATCH: page ' + boot.nonce + ' vs api ' + j.nonce +
-          ' (cached page, proxy, or the probe rebooted: reload)';
+        proxyState = 'pass (nonce ' + j.nonce + ', seen from ' + boot.seen_from + ')';
       }
       $('proxy').textContent = proxyState;
       last = j;
@@ -211,7 +224,7 @@
       for (let i = 0; i < body.length; i += 65536) crypto.getRandomValues(body.subarray(i, Math.min(i + 65536, body.length)));
       const t0 = performance.now();
       const r = await fetch('/api/sink?work=' + work, {method: 'POST', body, cache: 'no-store',
-        headers: {'Content-Type': 'application/octet-stream'}});
+        headers: {'Content-Type': 'application/octet-stream', 'X-Probe-Token': boot.token}});
       const j = await r.json();
       const ms = performance.now() - t0;
       const kBps = Math.round(body.length / 1024 / (ms / 1000));

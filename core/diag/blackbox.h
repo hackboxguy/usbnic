@@ -11,6 +11,6 @@ void blackbox_init(void);              /* pick this boot's slot */
 void blackbox_task(void);              /* scheduled snapshots */
 void blackbox_trigger(uint32_t delay_ms);
 /* Pointer/length of the slot written n boots ago (0 = this boot); false if empty. */
-bool blackbox_get(unsigned n, const char **data, int *len, uint32_t *session);
+bool blackbox_get(unsigned n, const char **data, int *len, uint32_t *session, uint32_t *uptime_ms);
 extern uint32_t g_bb_session, g_bb_writes;
 #endif

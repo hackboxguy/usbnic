@@ -17,6 +17,8 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/net/dns_own.c
         ${USBNIC_CORE_DIR}/net/dns_parse.c
         ${USBNIC_CORE_DIR}/http/http_guard.c
+        ${USBNIC_CORE_DIR}/http/http_parse.c
+        ${USBNIC_CORE_DIR}/http/http_server.c
         ${USBNIC_CORE_DIR}/diag/stats.c
         ${USBNIC_CORE_DIR}/diag/logring.c
         ${USBNIC_CORE_DIR}/diag/usbtrace.c

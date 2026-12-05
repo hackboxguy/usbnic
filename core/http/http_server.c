@@ -1,0 +1,522 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "http_server.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "lwip/pbuf.h"
+#include "lwip/tcp.h"
+
+#include "http_parse.h"
+#include "logring.h"
+#include "stats.h"
+
+#define HTTP_MAX_CONN     5
+#define HTTP_HEAD_MAX     1024     /* request line + headers */
+#define HTTP_MAX_ROUTES   16
+#define HTTP_POLL         2        /* tcp_poll interval: 2 x 500 ms */
+#define HTTP_IDLE_POLLS   10       /* close an idle keep-alive connection after ~10 s */
+#define HTTP_CHUNK        TCP_MSS
+#define HTTP_DRAIN_MAX    (64 * 1024)  /* unread body still read after an error response */
+
+typedef enum { S_FREE, S_HEAD, S_BODY, S_HANDLER, S_SEND, S_DRAIN } conn_state_t;
+
+typedef struct {
+    const char *path;
+    bool prefix;
+    bool post;
+    usbnic_get_fn get;
+    const usbnic_post_ops_t *ops;
+    uint32_t max_body;
+} route_t;
+
+struct usbnic_req {
+    struct tcp_pcb *pcb;
+    conn_state_t st;
+    struct pbuf *rx;               /* received, not yet consumed */
+    char head[HTTP_HEAD_MAX];
+    size_t head_fill;
+    http_head_t h;
+    const route_t *route;
+    uint32_t body_left;
+    bool paused, keep_alive, closing;
+    void *ctx;
+    uint32_t peer;
+    uint8_t idle;
+    /* response */
+    bool resp_set;
+    char hdr[224];
+    uint16_t hdr_len, hdr_off;
+    const uint8_t *body;
+    uint32_t body_len, body_off;
+    bool owned;
+    usbnic_fill_fn fill;
+};
+
+usbnic_http_stats_t g_http_stats;
+
+static usbnic_req_t conns[HTTP_MAX_CONN];
+static route_t routes[HTTP_MAX_ROUTES];
+static size_t n_routes;
+static const usbnic_file_t *files;
+static size_t n_files;
+static const http_guard_t *guard;
+static uint8_t fillbuf[HTTP_CHUNK];
+
+static err_t process(usbnic_req_t *c);
+
+/* ---------------------------------------------------------------- helpers */
+
+static const char *reason(int s) {
+    switch (s) {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 411: return "Length Required";
+    case 413: return "Payload Too Large";
+    case 414: return "URI Too Long";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    case 503: return "Service Unavailable";
+    case 505: return "HTTP Version Not Supported";
+    default:  return "Status";
+    }
+}
+
+static void rx_consume(usbnic_req_t *c, size_t n) {
+    if (!n) return;
+    c->rx = pbuf_free_header(c->rx, (u16_t)n);
+    if (c->pcb) tcp_recved(c->pcb, (u16_t)n);
+}
+
+static void conn_free(usbnic_req_t *c) {
+    if (c->owned && c->body) free((void *)c->body);
+    if (c->rx) pbuf_free(c->rx);
+    memset(c, 0, sizeof *c);
+    if (g_http_stats.conns) g_http_stats.conns--;
+}
+
+static void post_abort(usbnic_req_t *c) {
+    if (c->st == S_BODY && c->route && c->route->ops->end) c->route->ops->end(c, false);
+}
+
+/* returns ERR_ABRT if the pcb had to be aborted */
+static err_t conn_close(usbnic_req_t *c) {
+    err_t ret = ERR_OK;
+    post_abort(c);
+    struct tcp_pcb *pcb = c->pcb;
+    if (pcb) {
+        /* Ack what we hold but never read (e.g. the body of a refused POST):
+         * lwIP sends RST instead of FIN when received data is unacknowledged,
+         * and an RST can destroy the response still in flight. Later data
+         * goes to lwIP's default handler, which acks and drops it. */
+        if (c->rx) {
+            tcp_recved(pcb, c->rx->tot_len);
+            pbuf_free(c->rx);
+            c->rx = NULL;
+        }
+        tcp_arg(pcb, NULL);
+        tcp_recv(pcb, NULL);
+        tcp_sent(pcb, NULL);
+        tcp_err(pcb, NULL);
+        tcp_poll(pcb, NULL, 0);
+        if (tcp_close(pcb) != ERR_OK) {
+            tcp_abort(pcb);
+            ret = ERR_ABRT;
+        }
+    }
+    conn_free(c);
+    return ret;
+}
+
+/* ---------------------------------------------------------------- send */
+
+static void start_response(usbnic_req_t *c, int status, const char *ctype, uint32_t len) {
+    c->resp_set = true;
+    c->body_len = len;
+    c->body_off = 0;
+    int n = snprintf(c->hdr, sizeof c->hdr,
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
+                     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                     "%sConnection: %s\r\n\r\n",
+                     status, reason(status), ctype, (unsigned long)len,
+                     status == 405 ? "Allow: GET, POST\r\n" : "",
+                     c->keep_alive ? "keep-alive" : "close");
+    c->hdr_len = (uint16_t)(n < (int)sizeof c->hdr ? n : (int)sizeof c->hdr - 1);
+    c->hdr_off = 0;
+    c->st = S_SEND;
+}
+
+/* queue as much as lwIP takes; true when everything is queued */
+static bool send_more(usbnic_req_t *c) {
+    struct tcp_pcb *pcb = c->pcb;
+    for (;;) {
+        u16_t space = tcp_sndbuf(pcb);
+        if (space == 0 || tcp_sndqueuelen(pcb) >= TCP_SND_QUEUELEN - 1) break;
+        if (c->hdr_off < c->hdr_len) {
+            u16_t n = (u16_t)(c->hdr_len - c->hdr_off);
+            if (n > space) n = space;
+            if (tcp_write(pcb, c->hdr + c->hdr_off, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
+            c->hdr_off += n;
+            continue;
+        }
+        if (c->body_off >= c->body_len) break;
+        uint32_t left = c->body_len - c->body_off;
+        u16_t n = (u16_t)(left < space ? left : space);
+        if (c->fill) {
+            if (n > HTTP_CHUNK) n = HTTP_CHUNK;
+            size_t got = c->fill(c, fillbuf, n, c->body_off);
+            if (got == 0) break;                        /* producer not ready */
+            if (tcp_write(pcb, fillbuf, (u16_t)got, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
+            c->body_off += (uint32_t)got;
+        } else {
+            u8_t fl = c->owned ? TCP_WRITE_FLAG_COPY : 0;     /* const: persistent */
+            if (n > HTTP_CHUNK * 4) n = HTTP_CHUNK * 4;
+            if (c->body_off + n < c->body_len) fl |= TCP_WRITE_FLAG_MORE;
+            if (tcp_write(pcb, c->body + c->body_off, n, fl) != ERR_OK) break;
+            c->body_off += n;
+        }
+    }
+    tcp_output(pcb);
+    return c->hdr_off >= c->hdr_len && c->body_off >= c->body_len;
+}
+
+/* response fully queued: next request or close */
+static err_t response_queued(usbnic_req_t *c) {
+    if (c->owned && c->body) free((void *)c->body);
+    c->body = NULL;
+    c->owned = false;
+    c->fill = NULL;
+    if (!c->keep_alive) {
+        /* lwIP answers data that arrives after tcp_close() with RST, which
+         * can destroy the response. Read the rest of a short body first. */
+        if (c->body_left && c->body_left <= HTTP_DRAIN_MAX) {
+            c->st = S_DRAIN;
+            return process(c);
+        }
+        return conn_close(c);
+    }
+    c->st = S_HEAD;
+    c->head_fill = 0;
+    c->route = NULL;
+    c->resp_set = false;
+    c->ctx = NULL;
+    c->paused = false;
+    return process(c);                                  /* pipelined request? */
+}
+
+static err_t kick(usbnic_req_t *c) {
+    if (c->st == S_SEND && send_more(c)) return response_queued(c);
+    return ERR_OK;
+}
+
+static void error_resp(usbnic_req_t *c, int status, const char *why) {
+    c->keep_alive = false;               /* the rest of the request is not read */
+    usbnic_resp_printf(c, status, "application/json", "{\"ok\":false,\"why\":\"%s\"}", why);
+}
+
+/* ---------------------------------------------------------------- receive */
+
+static const route_t *find_route(const char *path, bool post) {
+    for (size_t i = 0; i < n_routes; i++) {
+        const route_t *r = &routes[i];
+        if (r->post != post) continue;
+        if (r->prefix ? strncmp(path, r->path, strlen(r->path)) == 0 : strcmp(path, r->path) == 0)
+            return r;
+    }
+    return NULL;
+}
+
+static const usbnic_file_t *find_file(const char *path) {
+    if (strcmp(path, "/") == 0) path = "/index.html";
+    for (size_t i = 0; i < n_files; i++)
+        if (strcmp(files[i].path, path) == 0) return &files[i];
+    return NULL;
+}
+
+static void handle_head(usbnic_req_t *c) {
+    g_http_stats.reqs++;
+    g_stats.http_reqs++;
+    int rc = http_parse_head(c->head, c->head_fill, &c->h);
+    c->keep_alive = rc == 0 && c->h.keep_alive;
+    c->body_left = rc == 0 && c->h.has_len ? c->h.content_len : 0;   /* unread body */
+    if (rc) {
+        LOG("http: bad request (%d)", rc);
+        error_resp(c, rc, "bad request");
+        return;
+    }
+    char v[96];
+    if (!usbnic_req_header(c, "Host", v, sizeof v) || !http_host_allowed(guard, v)) {
+        g_http_stats.host_reject++;
+        if (c->h.method == HTTP_M_POST) g_stats.csrf_reject++;    /* as before the own server */
+        LOG("http: %s %s refused: Host '%s'", c->h.method == HTTP_M_POST ? "POST" : "GET",
+            c->h.path, v[0] ? v : "-");
+        error_resp(c, 403, "bad host");
+        return;
+    }
+    if (c->h.chunked) { error_resp(c, 501, "chunked body"); return; }
+
+    if (c->h.method == HTTP_M_GET) {
+        if (c->h.has_len && c->h.content_len) { error_resp(c, 400, "body on GET"); return; }
+        const route_t *r = find_route(c->h.path, false);
+        if (r) {
+            c->st = S_HANDLER;
+            r->get(c);
+            if (!c->resp_set) error_resp(c, 500, "no response");
+            return;
+        }
+        const usbnic_file_t *f = find_file(c->h.path);
+        if (f) {
+            usbnic_resp_const(c, 200, f->ctype, f->data, f->len);
+            return;
+        }
+        LOG("http: GET %s -> 404", c->h.path);
+        error_resp(c, 404, "not found");
+        return;
+    }
+    if (c->h.method != HTTP_M_POST) {
+        error_resp(c, 405, "method");
+        return;
+    }
+
+    const route_t *r = find_route(c->h.path, true);
+    if (!r) { LOG("http: POST %s -> 404", c->h.path); error_resp(c, 404, "not found"); return; }
+    if (!c->h.has_len) { error_resp(c, 411, "length required"); return; }
+    if (c->h.content_len > r->max_body) {
+        LOG("http: POST %s refused, %lu bytes", c->h.path, (unsigned long)c->h.content_len);
+        error_resp(c, 413, "too large");
+        return;
+    }
+    char why[32], origin[64] = "-";
+    bool ok = http_csrf_verdict(guard, c->head, c->head_fill, why, sizeof why);
+    if (ok) g_stats.csrf_ok++; else g_stats.csrf_reject++;
+    usbnic_req_header(c, "Origin", origin, sizeof origin);
+    LOG("http: POST %s -> %s (%s) origin=%s host=%s", c->h.path, ok ? "accepted" : "403",
+        why, origin, v);
+    if (!ok) { error_resp(c, 403, why); return; }
+    c->route = r;
+    if (r->ops->begin) {
+        int s = r->ops->begin(c, c->h.content_len);
+        if (s) { error_resp(c, s, s == 503 ? "busy" : "refused"); return; }
+    }
+    c->st = S_BODY;
+    c->body_left = c->h.content_len;
+}
+
+static err_t process(usbnic_req_t *c) {
+    for (;;) {
+        if (c->st == S_HEAD) {
+            if (!c->rx) return ERR_OK;
+            size_t n = pbuf_copy_partial(c->rx, c->head + c->head_fill,
+                                         (u16_t)(HTTP_HEAD_MAX - c->head_fill), 0);
+            size_t end = http_head_end(c->head, c->head_fill + n);
+            if (!end) {
+                if (c->head_fill + n >= HTTP_HEAD_MAX) {
+                    c->head_fill = HTTP_HEAD_MAX;
+                    error_resp(c, 431, "header too large");
+                    return kick(c);
+                }
+                c->head_fill += n;
+                rx_consume(c, n);
+                return ERR_OK;
+            }
+            rx_consume(c, end - c->head_fill);
+            c->head_fill = end;
+            handle_head(c);
+            if (c->st == S_SEND) return kick(c);
+            continue;
+        }
+        if (c->st == S_BODY) {
+            if (c->body_left == 0) {
+                c->st = S_HANDLER;
+                c->route->ops->end(c, true);
+                if (!c->resp_set) error_resp(c, 500, "no response");
+                return kick(c);
+            }
+            if (c->paused || !c->rx) return ERR_OK;
+            size_t take = c->rx->len < c->body_left ? c->rx->len : c->body_left;
+            size_t n = c->route->ops->data ? c->route->ops->data(c, c->rx->payload, take) : take;
+            if (n > take) n = take;
+            rx_consume(c, n);
+            c->body_left -= (uint32_t)n;
+            if (n < take) { c->paused = true; return ERR_OK; }
+            continue;
+        }
+        if (c->st == S_DRAIN) {
+            while (c->rx && c->body_left) {
+                size_t n = c->rx->len < c->body_left ? c->rx->len : c->body_left;
+                rx_consume(c, n);
+                c->body_left -= (uint32_t)n;
+            }
+            if (c->body_left == 0) return conn_close(c);
+            return ERR_OK;
+        }
+        return ERR_OK;                  /* S_SEND: pipelined bytes wait in rx */
+    }
+}
+
+/* ---------------------------------------------------------------- lwIP callbacks */
+
+static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) {
+    usbnic_req_t *c = arg;
+    (void)pcb;
+    if (!c) { if (p) pbuf_free(p); return ERR_OK; }
+    if (!p || err != ERR_OK) {
+        if (p) pbuf_free(p);
+        return conn_close(c);                       /* peer closed */
+    }
+    c->idle = 0;
+    if (c->rx) pbuf_cat(c->rx, p); else c->rx = p;
+    return process(c);
+}
+
+static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len) {
+    (void)pcb; (void)len;
+    usbnic_req_t *c = arg;
+    if (!c) return ERR_OK;
+    c->idle = 0;
+    return kick(c);
+}
+
+static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
+    usbnic_req_t *c = arg;
+    if (!c) { tcp_abort(pcb); return ERR_ABRT; }
+    if (c->st == S_SEND) return kick(c);
+    if ((c->st == S_HEAD || c->st == S_DRAIN) && ++c->idle > HTTP_IDLE_POLLS) return conn_close(c);
+    return ERR_OK;
+}
+
+static void on_err(void *arg, err_t err) {
+    (void)err;
+    usbnic_req_t *c = arg;
+    if (!c) return;
+    c->pcb = NULL;                                  /* already freed by lwIP */
+    post_abort(c);
+    conn_free(c);
+}
+
+static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
+    (void)arg;
+    if (err != ERR_OK || !pcb) return ERR_VAL;
+    usbnic_req_t *c = NULL;
+    for (int i = 0; i < HTTP_MAX_CONN; i++)
+        if (conns[i].st == S_FREE) { c = &conns[i]; break; }
+    if (!c) {
+        g_http_stats.refused++;
+        tcp_abort(pcb);
+        return ERR_ABRT;
+    }
+    memset(c, 0, sizeof *c);
+    c->pcb = pcb;
+    c->st = S_HEAD;
+    c->peer = ip_2_ip4(&pcb->remote_ip)->addr;
+    g_http_stats.conns++;
+    if (g_http_stats.conns > g_http_stats.conns_max) g_http_stats.conns_max = g_http_stats.conns;
+    tcp_setprio(pcb, TCP_PRIO_MIN);
+    tcp_arg(pcb, c);
+    tcp_recv(pcb, on_recv);
+    tcp_sent(pcb, on_sent);
+    tcp_err(pcb, on_err);
+    tcp_poll(pcb, on_poll, HTTP_POLL);
+    return ERR_OK;
+}
+
+/* ---------------------------------------------------------------- API */
+
+void usbnic_http_init(const http_guard_t *g, uint16_t port) {
+    guard = g;
+    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
+    if (!pcb || tcp_bind(pcb, IP_ANY_TYPE, port) != ERR_OK) { LOG("http: bind FAILED"); return; }
+    pcb = tcp_listen_with_backlog(pcb, HTTP_MAX_CONN);
+    if (!pcb) { LOG("http: listen FAILED"); return; }
+    tcp_accept(pcb, on_accept);
+}
+
+static route_t *add_route(const char *path, bool post) {
+    if (n_routes >= HTTP_MAX_ROUTES) { LOG("http: route table full (%s)", path); return NULL; }
+    route_t *r = &routes[n_routes++];
+    size_t l = strlen(path);
+    r->path = path;
+    r->post = post;
+    if (l && path[l - 1] == '*') {
+        r->prefix = true;
+        /* match on the part before '*': store a pointer, compare l-1 chars */
+        static char prefixes[HTTP_MAX_ROUTES][32];
+        snprintf(prefixes[n_routes - 1], sizeof prefixes[0], "%.*s", (int)(l - 1), path);
+        r->path = prefixes[n_routes - 1];
+    }
+    return r;
+}
+
+void usbnic_http_get(const char *path, usbnic_get_fn fn) {
+    route_t *r = add_route(path, false);
+    if (r) r->get = fn;
+}
+
+void usbnic_http_post(const char *path, const usbnic_post_ops_t *ops, uint32_t max_body) {
+    route_t *r = add_route(path, true);
+    if (r) { r->ops = ops; r->max_body = max_body; }
+}
+
+void usbnic_http_post_resume(usbnic_req_t *r) {
+    if (!r->paused) return;
+    r->paused = false;
+    process(r);
+}
+
+void usbnic_http_static(const usbnic_file_t *f, size_t n) {
+    files = f;
+    n_files = n;
+}
+
+const char *usbnic_req_path(const usbnic_req_t *r) { return r->h.path; }
+const char *usbnic_req_query(const usbnic_req_t *r) { return r->h.query; }
+bool usbnic_req_param(const usbnic_req_t *r, const char *name, char *out, size_t outmax) {
+    return http_query_param(r->h.query, name, out, outmax);
+}
+bool usbnic_req_header(const usbnic_req_t *r, const char *name, char *out, size_t outmax) {
+    out[0] = 0;
+    const char *nl = memchr(r->head, '\n', r->head_fill);     /* skip the request line */
+    if (!nl) return false;
+    return http_get_header(nl + 1, r->head_fill - (size_t)(nl + 1 - r->head), name, out, outmax);
+}
+uint32_t usbnic_req_peer_ip(const usbnic_req_t *r) { return r->peer; }
+void *usbnic_req_ctx(const usbnic_req_t *r) { return r->ctx; }
+void usbnic_req_set_ctx(usbnic_req_t *r, void *ctx) { r->ctx = ctx; }
+
+void usbnic_resp_const(usbnic_req_t *r, int status, const char *ctype, const void *body, uint32_t len) {
+    start_response(r, status, ctype, len);
+    r->body = body;
+    r->owned = false;
+}
+
+void usbnic_resp_owned(usbnic_req_t *r, int status, const char *ctype, void *body, uint32_t len) {
+    start_response(r, status, ctype, len);
+    r->body = body;
+    r->owned = true;
+}
+
+void usbnic_resp_printf(usbnic_req_t *r, int status, const char *ctype, const char *fmt, ...) {
+    char *b = malloc(1024);
+    int n = 0;
+    if (b) {
+        va_list ap;
+        va_start(ap, fmt);
+        n = vsnprintf(b, 1024, fmt, ap);
+        va_end(ap);
+        if (n < 0) n = 0;
+        if (n > 1023) n = 1023;
+    }
+    usbnic_resp_owned(r, status, ctype, b, (uint32_t)n);
+}
+
+void usbnic_resp_stream(usbnic_req_t *r, int status, const char *ctype, uint32_t len, usbnic_fill_fn fill) {
+    start_response(r, status, ctype, len);
+    r->body = NULL;
+    r->fill = fill;
+}

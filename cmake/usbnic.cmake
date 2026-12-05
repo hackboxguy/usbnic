@@ -53,3 +53,20 @@ function(usbnic_check_requirements result_var why_var)
     set(${result_var} TRUE PARENT_SCOPE)
     set(${why_var} "" PARENT_SCOPE)
 endfunction()
+
+# Static web files of an app, compiled into the image (cmake/embed_files.cmake).
+#   usbnic_embed_files(<target> <symbol> <dir> file1 file2 ...)
+function(usbnic_embed_files target symbol dir)
+    set(out ${CMAKE_CURRENT_BINARY_DIR}/generated/${symbol}.c)
+    set(deps "")
+    foreach (f IN LISTS ARGN)
+        list(APPEND deps ${dir}/${f})
+    endforeach ()
+    string(REPLACE ";" "\;" files_arg "${ARGN}")
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${CMAKE_COMMAND} -DOUT=${out} -DSYMBOL=${symbol} -DDIR=${dir}
+                "-DFILES=${files_arg}" -P ${USBNIC_ROOT}/cmake/embed_files.cmake
+        DEPENDS ${deps} ${USBNIC_ROOT}/cmake/embed_files.cmake
+        COMMENT "usbnic: embedding ${symbol}")
+    target_sources(${target} PRIVATE ${out})
+endfunction()

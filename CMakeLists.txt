@@ -43,7 +43,18 @@ target_compile_options(usbnic PRIVATE -Wall -Wextra)
 usbnic_port_configure(usbnic)    # from ports/<port>/port.cmake
 usbnic_core_configure(usbnic)    # from core/core.cmake
 usbnic_app_configure(usbnic)     # from apps/<app>/app.cmake
-usbnic_port_finalize(usbnic "usbnic-${USBNIC_APP}-${USBNIC_BOARD}-${USBNIC_VERSION}")
+# Experiment builds: extra compile definitions, marked in the image name.
+set(USBNIC_EXTRA_DEFS "" CACHE STRING "extra compile definitions (experiments only)")
+set(USBNIC_EXP_TAG "" CACHE STRING "image name suffix for experiment builds")
+set(_usbnic_name "usbnic-${USBNIC_APP}-${USBNIC_BOARD}-${USBNIC_VERSION}")
+if (USBNIC_EXTRA_DEFS)
+    if (NOT USBNIC_EXP_TAG)
+        message(FATAL_ERROR "usbnic: USBNIC_EXTRA_DEFS needs USBNIC_EXP_TAG (image name suffix)")
+    endif ()
+    target_compile_definitions(usbnic PRIVATE ${USBNIC_EXTRA_DEFS})
+    set(_usbnic_name "${_usbnic_name}-${USBNIC_EXP_TAG}")
+endif ()
+usbnic_port_finalize(usbnic "${_usbnic_name}")
 
 message(STATUS "usbnic: app=${USBNIC_APP} board=${USBNIC_BOARD} "
                "port=${USBNIC_BOARD_PORT} chip=${USBNIC_BOARD_CHIP} version=${USBNIC_VERSION}")

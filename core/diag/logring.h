@@ -11,5 +11,7 @@ void probe_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define LOG(...) probe_log(__VA_ARGS__)
 /* Copy the ring (oldest first) into dst; returns bytes written. */
 size_t logring_copy(char *dst, size_t max);
+/* Bytes ever written; changes whenever a line is logged. */
+unsigned long logring_total(void);
 
 #endif

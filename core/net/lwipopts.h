@@ -43,23 +43,14 @@
 #define MEM_STATS                    1
 #define LWIP_DEBUG                   0
 
+/* DHCP vendor-class log + Android router option: see net_services.c */
+struct pbuf; struct netif;
+int usbnic_ip4_input_hook(struct pbuf *p, struct netif *inp);
+#define LWIP_HOOK_IP4_INPUT(p, inp)  usbnic_ip4_input_hook((p), (inp))
+
 /* mDNS */
 #define LWIP_MDNS_RESPONDER          1
 #define MDNS_MAX_SERVICES            1
 #define LWIP_MDNS_SEARCH             0
-
-/* httpd */
-#define LWIP_HTTPD_SSI               1
-#define LWIP_HTTPD_SSI_INCLUDE_TAG   0
-#define LWIP_HTTPD_SSI_MULTIPART     0
-#define LWIP_HTTPD_MAX_TAG_INSERT_LEN 64
-#define LWIP_HTTPD_CGI               1   /* only for ?kb= on /api/source */
-#define LWIP_HTTPD_SUPPORT_POST      1
-#define LWIP_HTTPD_POST_MANUAL_WND   1   /* /api/sink throttles the TCP window */
-#define LWIP_HTTPD_DYNAMIC_HEADERS   1
-#define LWIP_HTTPD_CUSTOM_FILES      1
-#define LWIP_HTTPD_DYNAMIC_FILE_READ 1   /* /api/source is generated on the fly */
-#define HTTPD_FSDATA_FILE            "pico_fsdata.inc"
-#define HTTPD_SERVER_AGENT           "usbnic-probe"
 
 #endif

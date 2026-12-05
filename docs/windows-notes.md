@@ -30,13 +30,13 @@ Windows sends DNS queries to every adapter that has a DNS server, including this
 - answers **REFUSED** for everything else. NXDOMAIN would be cached as "does not exist" and could shadow a real name; REFUSED makes Windows ask its other DNS servers. The device never forwards and never recurses;
 - answers `<host>.local` over unicast DNS too. Windows asks unicast DNS first, and an error answer there delayed the mDNS fallback by several seconds.
 
-DHCP offers no router, so the default route never changes. On the managed PC the corporate VPN client reported "reconnecting" on plug-in and on unplug, then recovered by itself. A plain USB-Ethernet adapter does the same, so this is the VPN client reacting to any new adapter, not to this device.
+DHCP offers Windows no router, so the default route never changes. (Only clients whose DHCP vendor class starts with `android-dhcp` get one; Windows sends `MSFT 5.0`. See [android-notes.md](android-notes.md).) On the managed PC the corporate VPN client reported "reconnecting" on plug-in and on unplug, then recovered by itself. A plain USB-Ethernet adapter does the same, so this is the VPN client reacting to any new adapter, not to this device.
 
 ## 6. Flight recorder
 
 On a PC where the network never comes up there is no way to read the log. The device therefore stores log snapshots in flash (one slot per boot, four boots kept), with every SETUP packet, bus reset, suspend and stall captured in the USB ISR. After the failing session, plug the device into a working PC and read `/api/bb1.txt` (the previous boot). This is how §2 was found.
 
-Flash writes disable interrupts for 100–250 ms, which would break enumeration. Snapshots are only written after 700 ms without SETUP packets, and at most 24 times per boot.
+Flash writes disable interrupts for 100–250 ms, which would break enumeration. Snapshots are only written after 700 ms without SETUP packets, never while HTTP data is moving, and at most 24 times per boot.
 
 ## 7. Throughput
 

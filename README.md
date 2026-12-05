@@ -43,6 +43,8 @@ tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, thro
 
 Then open `http://192.168.7.1/`, `http://probe.usb/` or `http://fpga-probe-xxxx.local/`. Windows: see [docs/windows-checklist.md](docs/windows-checklist.md) and [docs/windows-notes.md](docs/windows-notes.md).
 
+**Android** (USB-C phones): the page works, but only with **Wi-Fi and mobile data switched off**. Android otherwise keeps its own network as the default and does not send browser traffic to the dongle. See [docs/android-notes.md](docs/android-notes.md).
+
 ## Boards
 
 | Board | Chip | Status |

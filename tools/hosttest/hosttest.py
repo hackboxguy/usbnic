@@ -467,7 +467,9 @@ def test_http_server(rep, ip, info):
 
 
 def tapster_pins_safe(p):
-    """No touch, no button pressed, nothing driven high (tapster /api/info app.pins)."""
+    """No touch, no button pressed, nothing driven high (tapster /api/info app.pins).
+    At rest only: during a pulse the pulse pad reads low with the level-converter
+    wiring (out 1, level 0), which is expected and not checked."""
     return (p.get("pulse", {}).get("driven") is True and p["pulse"].get("out") == 0 and p["pulse"].get("level") == 0
             and p.get("probe", {}).get("driven") is True and p["probe"].get("out") == 0 and p["probe"].get("level") == 0
             and p.get("on") == "released" and p.get("play") == "released")
@@ -549,6 +551,10 @@ def test_tapster_web(rep, ip, token, hidraw):
         s, _, b = req(ip, "POST", f"/api/action/{action}", headers=T, body=params.encode())
         return s, (json.loads(b) if b.startswith(b"{") else {})
 
+    def pulse(action, params):
+        """tap/repeat: unarmed=1 unless the tip is alive (a bench without a powered clicker)"""
+        return start(action, params + ("" if app().get("alive", 0) & 1 else "&unarmed=1"))
+
     def app():
         return get_info(ip)["app"]
 
@@ -574,8 +580,19 @@ def test_tapster_web(rep, ip, token, hidraw):
     a = app()
     rep.check("nothing started by the refused requests", a.get("owner") == "none" and a.get("active") is False,
               f"owner {a.get('owner')}")
+    got = [start(a_, p)[0] for a_, p in [("tapster.tap", "width_ms=30&unarmed=2"),
+                                         ("tapster.tap", "width_ms=30&unarmed=0000000000000001")]]
+    rep.check("bad unarmed -> 400 (also when too long for the buffer)", got == [400, 400], str(got))
+    if a.get("alive", 0) & 1:
+        print("  INFO  tip is alive (armed): the 'not armed' refusal is not tested")
+    else:
+        s, j = start("tapster.tap", "width_ms=30")
+        s2, j2 = start("tapster.repeat", "width_ms=20&period_ms=100&count=5")
+        rep.check("tip not playing (readback idle): tap and repeat -> 409 'tip not armed', nothing driven",
+                  s == 409 and s2 == 409 and "not armed" in j.get("why", "") and "not armed" in j2.get("why", "")
+                  and app().get("active") is False, f"{s} {j.get('why')!r}, {s2}")
 
-    s, j = start("tapster.tap", "width_ms=30")
+    s, j = pulse("tapster.tap", "width_ms=30")
     jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
     a = app()
     rep.check("tap 30 ms: job PASS, measured width 30 ms +-100 us, 1 pulse",
@@ -583,7 +600,7 @@ def test_tapster_web(rep, ip, token, hidraw):
               f"{jr.get('message')}, last_width_us {a.get('last_width_us')}")
 
     t0 = time.time()
-    s, j = start("tapster.repeat", "width_ms=20&period_ms=100&count=5")
+    s, j = pulse("tapster.repeat", "width_ms=20&period_ms=100&count=5")
     jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
     dt = time.time() - t0
     a = app()
@@ -595,7 +612,7 @@ def test_tapster_web(rep, ip, token, hidraw):
               f"owner {a.get('owner')}")
 
     t0 = time.time()
-    s, j = start("tapster.repeat", "width_ms=20&period_ms=100&count=0&max_s=1")
+    s, j = pulse("tapster.repeat", "width_ms=20&period_ms=100&count=0&max_s=1")
     jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
     dt = time.time() - t0
     a = app()
@@ -604,11 +621,11 @@ def test_tapster_web(rep, ip, token, hidraw):
               and a.get("owner") == "none" and tapster_pins_safe(a.get("pins", {})),
               f"{jr.get('message')} in {dt:.2f} s")
 
-    s, j = start("tapster.repeat", "width_ms=20&period_ms=40&count=0")
+    s, j = pulse("tapster.repeat", "width_ms=20&period_ms=40&count=0")
     time.sleep(0.3)
     a = app()
     running = s == 200 and a.get("owner") == "web" and a.get("active") is True
-    s2, j2 = start("tapster.tap", "width_ms=30")
+    s2, j2 = pulse("tapster.tap", "width_ms=30")
     rep.check("endless train running, owned by web; a second start -> 409 (one job)",
               running and s2 == 409, f"owner {a.get('owner')}, second start {s2}")
     if hidraw:
@@ -636,7 +653,7 @@ def test_tapster_web(rep, ip, token, hidraw):
             st = h.cmd(0x20, train)                       # HID endless train: 10 ms every 40 ms
             time.sleep(0.2)
             a = app()
-            s, _ = start("tapster.tap", "width_ms=30")
+            s, _ = pulse("tapster.tap", "width_ms=30")
             rep.check("HID train running: owner hid, web tap -> 409",
                       st == TP_OK and a.get("owner") == "hid" and s == 409, f"HID PULSE {st}, owner {a.get('owner')}, web {s}")
             st = h.cmd(0x21, b"\x00")
@@ -735,6 +752,10 @@ def test_actions(rep, ip, token):
     rep.check("unknown action -> 404", s == 404, str(s))
     s, _, b = req(ip, "POST", "/api/action/probe.wait", headers=T)
     rep.check("missing parameter -> 400", s == 400, str(s))
+    s, _, b = req(ip, "POST", "/api/action/probe.wait?ms=0000000000000000005", headers=T)
+    rep.check("parameter too long for the app's buffer -> 400 (not truncated to ms=0)", s == 400, f"{s} {b[:60]!r}")
+    s, _, b = req(ip, "GET", "/api/source?kb=000000000000000000001")
+    rep.check("GET /api/source with kb too long -> 400", s == 400, f"{s} {b[:60]!r}")
 
     # long job: busy, progress, cancel
     s, _, b = req(ip, "POST", "/api/action/probe.wait?ms=5000", headers=T)

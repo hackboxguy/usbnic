@@ -54,7 +54,12 @@ static size_t fill_source(usbnic_req_t *r, uint8_t *buffer, size_t count, uint32
 static void get_source(usbnic_req_t *r) {
     char v[12];
     uint32_t kb = 1024;
-    if (usbnic_req_param(r, "kb", v, sizeof v)) kb = (uint32_t)strtoul(v, NULL, 10);
+    int pr = usbnic_req_param(r, "kb", v, sizeof v);
+    if (pr < 0) {
+        usbnic_resp_printf(r, 400, "application/json", "{\"ok\":false,\"why\":\"kb too long\"}");
+        return;
+    }
+    if (pr) kb = (uint32_t)strtoul(v, NULL, 10);
     if (kb == 0) kb = 1;
     if (kb > SOURCE_MAX_KB) kb = SOURCE_MAX_KB;
     P.source_runs++;
@@ -92,7 +97,9 @@ static int sink_begin(usbnic_req_t *r, uint32_t len) {
     char v[12];
     memset(&sink, 0, sizeof sink);
     sink.work_us_per_kb = 2000;
-    if (usbnic_req_param(r, "work", v, sizeof v)) sink.work_us_per_kb = (uint32_t)strtoul(v, NULL, 10);
+    int pr = usbnic_req_param(r, "work", v, sizeof v);
+    if (pr < 0) { sink.conn = NULL; return 400; }
+    if (pr) sink.work_us_per_kb = (uint32_t)strtoul(v, NULL, 10);
     if (sink.work_us_per_kb > 100000) sink.work_us_per_kb = 100000;
     sink.conn = r;
     sink.content_len = len;
@@ -169,7 +176,9 @@ static struct {
 static int consume_start(const usbnic_job_t *job) {
     char v[12];
     memset(&C, 0, sizeof C);
-    if (usbnic_job_param(job, "work", v, sizeof v)) C.work_us_per_kb = (uint32_t)strtoul(v, NULL, 10);
+    int pr = usbnic_job_param(job, "work", v, sizeof v);
+    if (pr < 0) return 400;
+    if (pr) C.work_us_per_kb = (uint32_t)strtoul(v, NULL, 10);
     if (C.work_us_per_kb > 100000) return 400;
     C.job = job;
     C.t_start_us = port_time_us64();
@@ -227,7 +236,7 @@ static struct { bool on; uint32_t ms; uint64_t t0; } W;
 
 static int wait_start(const usbnic_job_t *job) {
     char v[12];
-    if (!usbnic_job_param(job, "ms", v, sizeof v)) return 400;
+    if (usbnic_job_param(job, "ms", v, sizeof v) <= 0) return 400;
     uint32_t ms = (uint32_t)strtoul(v, NULL, 10);
     if (ms > 600000) return 400;
     W.on = true;

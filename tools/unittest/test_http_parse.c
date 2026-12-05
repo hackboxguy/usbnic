@@ -38,6 +38,19 @@ int main(void) {
     CHECK(!http_query_param(h.query, "kb2", v, sizeof v));
     CHECK(!http_query_param("", "kb", v, sizeof v));
     CHECK(http_query_param("work=", "work", v, sizeof v)); CHECK_EQ_STR(v, "");
+    /* a value that does not fit is reported (-1, out ""), never truncated */
+    {
+        char s8[8];
+        CHECK_EQ_INT(http_query_param("a=1234567&b=2", "a", s8, sizeof s8), 1); CHECK_EQ_STR(s8, "1234567");
+        CHECK_EQ_INT(http_query_param("a=12345678&b=2", "a", s8, sizeof s8), -1); CHECK_EQ_STR(s8, "");
+        CHECK_EQ_INT(http_query_param("count=0000000000000000005", "count", s8, sizeof s8), -1);
+        CHECK_EQ_STR(s8, "");
+        CHECK_EQ_INT(http_query_param("a=12345678&b=2", "b", s8, sizeof s8), 1); CHECK_EQ_STR(s8, "2");
+        CHECK_EQ_INT(http_query_param("a=12345678", "c", s8, sizeof s8), 0);
+        char s1[1];
+        CHECK_EQ_INT(http_query_param("a=", "a", s1, sizeof s1), 1); CHECK_EQ_STR(s1, "");
+        CHECK_EQ_INT(http_query_param("a=x", "a", s1, sizeof s1), -1); CHECK_EQ_STR(s1, "");
+    }
 
     CHECK_EQ_INT(parse("POST /api/sink HTTP/1.1\r\nhost: x\r\ncontent-length: 2097152\r\nConnection: close\r\n\r\n", &h), 0);
     CHECK_EQ_INT(h.method, HTTP_M_POST);

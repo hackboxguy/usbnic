@@ -198,17 +198,21 @@ uint32_t port_slot_size(void) { return SLOT_SIZE; }
 
 static uint32_t slot_off(unsigned slot) { return layout.recorder.offset + slot * SLOT_SIZE; }
 
-bool port_slot_erase(unsigned slot) {
-    if (slot >= SLOT_COUNT) return false;
+bool port_slot_erase_range(unsigned slot, uint32_t off, uint32_t len) {
+    if (slot >= SLOT_COUNT || off % FLASH_SECTOR_SIZE || len % FLASH_SECTOR_SIZE || off > SLOT_SIZE ||
+        len > SLOT_SIZE - off)
+        return false;
     /* one 4 KB sector at a time (~50 ms each, interrupts off, USB NAKs),
      * with interrupts back on in between so USB and timers catch up */
-    for (uint32_t o = 0; o < SLOT_SIZE; o += FLASH_SECTOR_SIZE) {
+    for (uint32_t o = off; o < off + len; o += FLASH_SECTOR_SIZE) {
         uint32_t irq = save_and_disable_interrupts();
         flash_range_erase(slot_off(slot) + o, FLASH_SECTOR_SIZE);
         restore_interrupts(irq);
     }
     return true;
 }
+
+bool port_slot_erase(unsigned slot) { return port_slot_erase_range(slot, 0, SLOT_SIZE); }
 
 bool port_slot_write(unsigned slot, uint32_t off, const void *data, size_t len) {
     if (slot >= SLOT_COUNT || off % FLASH_PAGE_SIZE || len % FLASH_PAGE_SIZE || off + len > SLOT_SIZE)

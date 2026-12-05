@@ -63,7 +63,9 @@ void usbnic_http_static(const usbnic_file_t *files, size_t n);
 /* request */
 const char *usbnic_req_path(const usbnic_req_t *r);
 const char *usbnic_req_query(const usbnic_req_t *r);
-bool        usbnic_req_param(const usbnic_req_t *r, const char *name, char *out, size_t outmax);
+/* Query parameter: 1 found; 0 absent; -1 longer than outmax - 1: out is ""
+ * (a value is never truncated). Refuse the request on -1 (400). */
+int         usbnic_req_param(const usbnic_req_t *r, const char *name, char *out, size_t outmax);
 bool        usbnic_req_header(const usbnic_req_t *r, const char *name, char *out, size_t outmax);
 uint32_t    usbnic_req_peer_ip(const usbnic_req_t *r);       /* network byte order */
 void       *usbnic_req_ctx(const usbnic_req_t *r);

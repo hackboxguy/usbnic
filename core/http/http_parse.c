@@ -111,19 +111,22 @@ int http_parse_head(const char *buf, size_t head_len, http_head_t *h) {
     return 0;
 }
 
-bool http_query_param(const char *query, const char *name, char *out, size_t outmax) {
+int http_query_param(const char *query, const char *name, char *out, size_t outmax) {
     size_t nl = strlen(name);
     for (const char *p = query; *p;) {
         const char *e = strchr(p, '&');
         if (!e) e = p + strlen(p);
         if ((size_t)(e - p) > nl && p[nl] == '=' && strncmp(p, name, nl) == 0) {
             size_t n = (size_t)(e - p - nl - 1);
-            if (n >= outmax) n = outmax - 1;
+            if (n >= outmax) {
+                if (outmax) out[0] = 0;
+                return -1;                        /* too long: refused, not truncated */
+            }
             memcpy(out, p + nl + 1, n);
             out[n] = 0;
-            return true;
+            return 1;
         }
         p = *e ? e + 1 : e;
     }
-    return false;
+    return 0;
 }

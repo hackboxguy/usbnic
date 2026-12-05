@@ -282,9 +282,22 @@ static int pulse_start(const usbnic_job_t *job, bool repeat) {
     uint32_t max_s = ENDLESS_MAX_S;
     if (repeat && usbnic_job_param(job, "max_s", v, sizeof v) && !parse_uint(v, 3, 1, ENDLESS_MAX_S, &max_s))
         return 400;
-    if (tapster_core_active()) return 409;           /* the HID side owns the tip */
+    uint32_t unarmed = 0;
+    if (usbnic_job_param(job, "unarmed", v, sizeof v) && !parse_uint(v, 1, 0, 1, &unarmed)) return 400;
+    if (tapster_core_active()) {                     /* the HID side owns the tip */
+        usbnic_action_why("busy: the HID host tool is driving the tip");
+        return 409;
+    }
+    /* A pulse on a clicker that is not playing touches nothing: with a
+     * readback line, refuse unless the tip is alive, or unarmed=1 asks for
+     * the pulse anyway (scope, bench without a clicker). HID is unchanged. */
+    if (tip_cfg[0].mcu_pulse != TP_NO_PIN && !(tapster_core_alive_mask() & 1) && !unarmed) {
+        usbnic_action_why("tip not armed (readback idle): arm it, or unarmed=1");
+        return 409;
+    }
     int e = status_http(tapster_core_web_pulse(1, width * 100, period * 100, (uint8_t)count));
     if (e) return e;
+    update_busy();      /* now: the core's flash work later in this pass must see it */
     wj = WJ_PULSE;
     wj_count = (uint8_t)count;
     wj_t0_ms = port_time_ms();
@@ -298,9 +311,13 @@ static int repeat_start(const usbnic_job_t *job) { return pulse_start(job, true)
 
 static int arm_start(const usbnic_job_t *job) {
     (void)job;
-    if (tapster_core_active()) return 409;
+    if (tapster_core_active()) {
+        usbnic_action_why("busy: the tip is being driven");
+        return 409;
+    }
     int e = status_http(tapster_core_web_init(1));
     if (e) return e;
+    update_busy();
     wj = WJ_ARM;
     usbnic_action_progress(0, "arming (up to ~10 s)");
     return 0;
@@ -308,9 +325,13 @@ static int arm_start(const usbnic_job_t *job) {
 
 static int disarm_start(const usbnic_job_t *job) {
     (void)job;
-    if (tapster_core_active()) return 409;
+    if (tapster_core_active()) {
+        usbnic_action_why("busy: the tip is being driven");
+        return 409;
+    }
     int e = status_http(tapster_core_web_disarm(1));
     if (e) return e;
+    update_busy();
     wj = WJ_DISARM;
     usbnic_action_progress(0, "disarming");
     return 0;
@@ -364,7 +385,7 @@ static void web_job_task(void) {
 }
 
 static const usbnic_action_t act_tap = {
-    .id = "tapster.tap", .title = "Tap once (width_ms)", .start = tap_start, .cancel = web_cancel};
+    .id = "tapster.tap", .title = "Tap once (width_ms; unarmed=1 to pulse a tip that is not playing)", .start = tap_start, .cancel = web_cancel};
 static const usbnic_action_t act_repeat = {
     .id = "tapster.repeat", .title = "Tap repeatedly (width_ms, period_ms, count; 0 = until stopped, at most max_s, default 600)",
     .start = repeat_start, .cancel = web_cancel};

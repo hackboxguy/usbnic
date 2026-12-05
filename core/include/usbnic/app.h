@@ -149,8 +149,11 @@ typedef struct {
     usbnic_source_t *src;     /* NULL unless USBNIC_ACT_NEEDS_SOURCE */
 } usbnic_job_t;
 
-/* Parameter from job->params (no %-decoding: values are plain tokens). */
-bool usbnic_job_param(const usbnic_job_t *job, const char *name, char *out, size_t outmax);
+/* Parameter from job->params (no %-decoding: values are plain tokens).
+ * 1 found; 0 absent; -1 present but longer than outmax - 1: out is "", never
+ * a truncated value. Refuse the start (400) on -1; a validator that rejects
+ * "" does that by itself when called on any non-zero result. */
+int usbnic_job_param(const usbnic_job_t *job, const char *name, char *out, size_t outmax);
 
 typedef struct {
     const char *id;           /* "probe.consume", "jtag.play_svf": [a-z0-9._-] */
@@ -158,7 +161,7 @@ typedef struct {
     uint32_t    flags;
     /* Start the job. Must not block. Return 0 when started, or an HTTP
      * status (400 bad parameters, 409 target not ready, ...) to refuse; then
-     * no job exists. The job pointer stays valid until the job is done.
+     * no job exists (usbnic_action_why() gives the reason). The job pointer stays valid until the job is done.
      * A short action may call usbnic_action_done() before returning. */
     int  (*start)(const usbnic_job_t *job);
     /* Stop now: leave pins and the target in a safe state, release buffers.
@@ -169,6 +172,10 @@ typedef struct {
      * start(). */
     void (*cancel)(void);
 } usbnic_action_t;
+
+/* Reason for a refusal, from start() before it returns an error status: sent
+ * as "why" in the response (copied, up to 63 characters; default "refused"). */
+void usbnic_action_why(const char *why);
 
 /* Register from init(); the struct must stay valid (static const). Up to
  * USBNIC_MAX_ACTIONS (16). */

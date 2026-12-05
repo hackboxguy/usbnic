@@ -135,7 +135,7 @@ static void job_abort(const char *why) {
     usbnic_action_done(false, why);               /* no-op if cancel() already did */
 }
 
-bool usbnic_job_param(const usbnic_job_t *job, const char *name, char *out, size_t outmax) {
+int usbnic_job_param(const usbnic_job_t *job, const char *name, char *out, size_t outmax) {
     return http_query_param(job->params, name, out, outmax);
 }
 
@@ -205,8 +205,17 @@ static void started_resp(usbnic_req_t *r) {
 
 /* Start: the result shown so far is replaced, and restored if start()
  * refuses. start() may already report progress or done. */
+static char refuse_why[64];
+
+void usbnic_action_why(const char *why) {
+    copy_str(refuse_why, sizeof refuse_why, why ? why : "");
+    for (char *c = refuse_why; *c; c++)            /* goes into JSON as is */
+        if (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) *c = '\'';
+}
+
 static int job_start(const usbnic_action_t *a) {
     job_result_t prev = J.res;
+    refuse_why[0] = 0;
     memset(&J.res, 0, sizeof J.res);
     J.res.state = JOB_RUNNING;
     J.res.act = a;
@@ -216,7 +225,8 @@ static int job_start(const usbnic_action_t *a) {
     else LOG("action: job %lu %s starting (%s)", (unsigned long)J.res.id, a->id, J.params);
     int rc = a->start(&J.job);
     if (rc) {
-        LOG("action: job %lu %s refused (%d)", (unsigned long)J.res.id, a->id, rc);
+        LOG("action: job %lu %s refused (%d%s%s)", (unsigned long)J.res.id, a->id, rc,
+            refuse_why[0] ? ", " : "", refuse_why);
         J.res = prev;
         return rc;
     }
@@ -312,7 +322,8 @@ static void action_end(usbnic_req_t *r, bool complete) {
             J.params[--S.body_fill] = 0;
         int rc = job_start(a);
         if (rc) {
-            usbnic_resp_printf(r, rc, "application/json", "{\"ok\":false,\"why\":\"refused\"}");
+            usbnic_resp_printf(r, rc, "application/json", "{\"ok\":false,\"why\":\"%s\"}",
+                               refuse_why[0] ? refuse_why : "refused");
             return;
         }
         started_resp(r);

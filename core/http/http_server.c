@@ -556,7 +556,7 @@ void usbnic_http_static(const usbnic_file_t *f, size_t n) {
 
 const char *usbnic_req_path(const usbnic_req_t *r) { return r->h.path; }
 const char *usbnic_req_query(const usbnic_req_t *r) { return r->h.query; }
-bool usbnic_req_param(const usbnic_req_t *r, const char *name, char *out, size_t outmax) {
+int usbnic_req_param(const usbnic_req_t *r, const char *name, char *out, size_t outmax) {
     return http_query_param(r->h.query, name, out, outmax);
 }
 bool usbnic_req_header(const usbnic_req_t *r, const char *name, char *out, size_t outmax) {

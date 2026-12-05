@@ -56,31 +56,80 @@ void blackbox_init(void) {
  * (rp2: ~50 ms per 4 KB sector, ~1 ms per page); interrupts run in between.
  * The ring cannot move under us: LOG() is main-loop only (logring.h; a LOG
  * from an interrupt is dropped and counted) and this function does not log. */
-static void snapshot(void) {
-    if (!nslots) return;
+/* One snapshot is written over several main-loop passes (task): one erase
+ * sector, or up to STEP_US of page writes, per pass, so no pass is longer
+ * than one sector erase (rp2: 15-90 ms, interrupts off) and the app's task
+ * runs in between (tapster samples a readback line by polling). While the
+ * app is busy the write pauses. blackbox_snapshot_now() (before a reboot)
+ * writes in one go. */
+#define STEP_US 10000u
+
+static struct {
+    bool     on;
+    bb_hdr_t h;
+    uint32_t start, n, total;      /* text: logring positions, length; bytes in the slot */
+    uint32_t erased, off;          /* progress: bytes erased; next page (page 0, with the
+                                      header, goes last: a slot is valid only when whole) */
+} wr;
+
+static void wr_begin(void) {
     bb_hdr_t h = {BB_MAGIC, g_bb_session, port_time_ms(), 0};
     size_t room = slot_size - sizeof h;
     size_t n = logring_used() < room ? logring_used() : room;
     h.len = (uint32_t)n;
-    uint32_t start = logring_total() - (uint32_t)n;   /* newest n bytes */
+    wr.h = h;
+    wr.n = (uint32_t)n;
+    wr.start = logring_total() - (uint32_t)n;           /* newest n bytes */
+    wr.total = (uint32_t)(sizeof h + n);
+    wr.erased = 0;
+    wr.off = BB_PAGE;
+    wr.on = true;
     last_snap_total = logring_total();
     last_snap_ms = h.uptime_ms;
-    uint32_t total = (uint32_t)(sizeof h + n);
+}
 
-    if (!port_slot_erase(my_slot)) return;
+static bool wr_page(uint32_t off) {
     uint32_t page[BB_PAGE / 4];
-    for (uint32_t off = 0; off < total; off += BB_PAGE) {
-        uint8_t *pg = (uint8_t *)page;
-        size_t k = 0;
-        memset(pg, 0xFF, BB_PAGE);
-        if (off == 0) { memcpy(pg, &h, sizeof h); k = sizeof h; }
-        uint32_t text = off + (uint32_t)k - (uint32_t)sizeof h;   /* offset into the text */
-        size_t want = BB_PAGE - k;
-        if (text + want > n) want = n - text;
-        logring_read(start + text, (char *)pg + k, want);
-        if (!port_slot_write(my_slot, off, pg, BB_PAGE)) return;
+    uint8_t *pg = (uint8_t *)page;
+    size_t k = 0;
+    memset(pg, 0xFF, BB_PAGE);
+    if (off == 0) { memcpy(pg, &wr.h, sizeof wr.h); k = sizeof wr.h; }
+    uint32_t text = off + (uint32_t)k - (uint32_t)sizeof wr.h;
+    size_t want = BB_PAGE - k;
+    if (text + want > wr.n) want = wr.n - text;
+    size_t got = logring_read(wr.start + text, (char *)pg + k, want);
+    if (got < want) memset(pg + k + got, ' ', want - got);  /* overwritten meanwhile (rare) */
+    return port_slot_write(my_slot, off, pg, BB_PAGE);
+}
+
+/* one pass worth of work; true when the snapshot is complete or failed */
+static bool wr_step(bool all) {
+    uint32_t sector = port_flash_layout()->erase_size;
+    uint32_t need = (wr.total + sector - 1) / sector * sector;   /* only the sectors used */
+    if (wr.erased < need) {
+        uint32_t len = all ? need - wr.erased : sector;
+        if (!port_slot_erase_range(my_slot, wr.erased, len)) return wr.on = false, true;
+        wr.erased += len;
+        if (!all) return false;
     }
+    uint32_t t0 = port_time_us();
+    while (wr.off < wr.total) {
+        if (!wr_page(wr.off)) return wr.on = false, true;
+        wr.off += BB_PAGE;
+        if (!all && port_time_us() - t0 >= STEP_US) return false;
+    }
+    if (!wr_page(0)) return wr.on = false, true;      /* the header: now valid */
+    wr.on = false;
     g_bb_writes++;
+    return true;
+}
+
+/* all at once, with the newest text (one in progress starts over: the last
+ * lines before a reboot must be in it) */
+static void snapshot(void) {
+    if (!nslots) return;
+    wr_begin();
+    wr_step(true);
 }
 
 void blackbox_snapshot_now(void) { snapshot(); }
@@ -120,10 +169,17 @@ void blackbox_task(void) {
     /* never block the USB IRQ (~250 ms flash write) while the host is
        talking to us: wait for 700 ms without SETUP packets */
     /* and never while the app does time-critical work (usbnic_set_busy) */
+    if (wr.on) {                                         /* a snapshot in progress */
+        if (now - g_last_setup_ms > 700 && !usbnic_app_busy()) wr_step(false);
+        return;
+    }
     if (next_at_ms && (int32_t)(now - next_at_ms) >= 0 && now - g_last_setup_ms > 700 &&
         !usbnic_app_busy()) {
         next_at_ms = 0;
-        if (g_bb_writes < BB_MAX_WRITES) snapshot();
+        if (g_bb_writes < BB_MAX_WRITES && nslots) {
+            wr_begin();
+            wr_step(false);
+        }
     }
 }
 

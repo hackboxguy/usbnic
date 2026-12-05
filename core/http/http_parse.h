@@ -37,6 +37,8 @@ int http_parse_head(const char *buf, size_t head_len, http_head_t *h);
 
 /* Value of query parameter `name` (no %-decoding; values are numbers here).
  * Returns false if absent. */
-bool http_query_param(const char *query, const char *name, char *out, size_t outmax);
+/* 1: found, value in out; 0: not present; -1: present but longer than
+ * outmax - 1 characters: out is "" (never a truncated value). */
+int http_query_param(const char *query, const char *name, char *out, size_t outmax);
 
 #endif

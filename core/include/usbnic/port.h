@@ -113,6 +113,9 @@ const port_flash_layout_t *port_flash_layout(void);
 unsigned port_slot_count(void);
 uint32_t port_slot_size(void);
 bool     port_slot_erase(unsigned slot);
+/* erase part of a slot: off and len multiples of layout.erase_size; lets
+ * the caller spread a slot erase over main-loop passes */
+bool     port_slot_erase_range(unsigned slot, uint32_t off, uint32_t len);
 bool     port_slot_write(unsigned slot, uint32_t off, const void *data, size_t len);
 bool     port_slot_read(unsigned slot, uint32_t off, void *buf, size_t len);
 

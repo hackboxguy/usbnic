@@ -41,3 +41,9 @@ target_include_directories(test_json PRIVATE ${CORE}/include)
 usbnic_unittest(test_usb_layout test_usb_layout.c ${CORE}/usb/usb_layout.c ${CORE}/usb/ncm_function.c)
 target_include_directories(test_usb_layout BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub)
 target_include_directories(test_usb_layout PRIVATE ${CORE}/usb ${CORE}/include ${TUSB})
+
+# tapster core (apps/tapster), with the tapster project's fake HAL and clicker model
+set(TAPSTER ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/tapster)
+usbnic_unittest(test_tapster_core test_tapster_core.c ${TAPSTER}/tapster_core.c)
+target_include_directories(test_tapster_core PRIVATE ${TAPSTER})
+add_test(NAME test_tapster_core_disarm COMMAND test_tapster_core disarm)

@@ -317,7 +317,18 @@ def test_page(rep, ip, info):
 
 
 LAYOUT_PIDS = {"ncm": "4001", "ncm+tapster-hid": "4002"}
-APP_LAYOUTS = {"probe": "ncm", "wsled": "ncm"}
+APP_LAYOUTS = {"probe": "ncm", "wsled": "ncm", "tapster": "ncm+tapster-hid"}
+
+
+def usb_sysfs_dev(uid):
+    """sysfs directory of the device with this serial (Linux), or None."""
+    for d in glob.glob("/sys/bus/usb/devices/*/serial"):
+        try:
+            if open(d).read().strip() == uid:
+                return os.path.dirname(d)
+        except OSError:
+            pass
+    return None
 
 
 def check_usb_layout(rep, info):
@@ -325,13 +336,7 @@ def check_usb_layout(rep, info):
     lay, app = info["usb_layout"], info["app"]["name"]
     if app in APP_LAYOUTS:
         rep.check(f"USB layout of {app} is {APP_LAYOUTS[app]}", lay == APP_LAYOUTS[app], lay)
-    dev = None
-    for d in glob.glob("/sys/bus/usb/devices/*/serial"):
-        try:
-            if open(d).read().strip() == info["uid"]:
-                dev = os.path.dirname(d)
-        except OSError:
-            pass
+    dev = usb_sysfs_dev(info["uid"])
     if not dev:
         print("  INFO  USB device not found in sysfs (not Linux, or behind a VM): PID check skipped")
         return
@@ -458,6 +463,46 @@ def test_http_server(rep, ip, info):
                   h.get("x-frame-options") == "DENY"
                   and h.get("content-security-policy") == "frame-ancestors 'none'",
                   f"{h.get('x-frame-options')} / {h.get('content-security-policy')}")
+
+
+def tapster_pins_safe(p):
+    """No touch, no button pressed, nothing driven high (tapster /api/info app.pins)."""
+    return (p.get("pulse", {}).get("driven") is True and p["pulse"].get("out") == 0 and p["pulse"].get("level") == 0
+            and p.get("probe", {}).get("driven") is True and p["probe"].get("out") == 0 and p["probe"].get("level") == 0
+            and p.get("on") == "released" and p.get("play") == "released")
+
+
+def test_tapster(rep, ip, info):
+    """tapster (step 2): state in /api/info and the HID interface next to NCM.
+    The protocol itself is tested with the tapster host tool (plan 8)."""
+    rep.section("tapster (HID function, state in /api/info)")
+    a = info.get("app", {})
+    rep.check("pulse timer claimed, one tip, nothing driven at rest",
+              a.get("alarm_ok") is True and a.get("tips") == 1 and a.get("active") is False
+              and a.get("busy") == 0, json.dumps({k: a.get(k) for k in ("alarm_ok", "tips", "active", "busy")}))
+    rep.check("pins safe at rest (read back): pulse and probe driven low, ON and PLAY released",
+              tapster_pins_safe(a.get("pins", {})), json.dumps(a.get("pins")))
+    dev = usb_sysfs_dev(info["uid"])
+    if not dev:
+        print("  INFO  USB device not found in sysfs: HID interface check skipped")
+        return
+    base = os.path.join(dev, os.path.basename(dev) + ":1.")
+    def itf(n, f):
+        try:
+            return open(base + f"{n}/{f}").read().strip()
+        except OSError:
+            return None
+    rep.check("interface 2 is HID (class 03), bound by usbhid; NCM still on 0-1",
+              itf(2, "bInterfaceClass") == "03" and itf(0, "bInterfaceSubClass") == "0d"
+              and os.path.basename(os.path.realpath(base + "2/driver")) == "usbhid",
+              f"itf0 sub {itf(0, 'bInterfaceSubClass')} itf2 class {itf(2, 'bInterfaceClass')}")
+    hidraw = glob.glob(base + "2/*/hidraw/hidraw*") or glob.glob(base + "2/hidraw/hidraw*")
+    rep.check("hidraw node for the tapster interface", bool(hidraw),
+              os.path.basename(hidraw[0]) if hidraw else "none")
+    s, _, b = req(ip, "GET", "/api/info")
+    j = json.loads(b) if s == 200 else {}
+    rep.check("USB event latency in /api/info", "usb_evt_lat_max_us" in j and len(j.get("usb_evt_lat_hist", [])) == 4,
+              f"max {j.get('usb_evt_lat_max_us')} us, hist {j.get('usb_evt_lat_hist')}")
 
 
 def test_wsled(rep, ip, token):
@@ -864,6 +909,8 @@ def main():
                 test_actions(rep, a.ip, token)
             elif app == "wsled":
                 test_wsled(rep, a.ip, token)
+            elif app == "tapster":
+                test_tapster(rep, a.ip, info)
             else:
                 print(f"  SKIP  app tests (no tests for app '{app}')")
             mp.mark("actions")

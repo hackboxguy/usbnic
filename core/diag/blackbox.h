@@ -12,6 +12,7 @@
 void blackbox_init(void);              /* pick this boot's slot */
 void blackbox_task(void);              /* scheduled snapshots */
 void blackbox_trigger(uint32_t delay_ms);
+void blackbox_snapshot_now(void);      /* before a reboot: the log so far, now */
 unsigned blackbox_slots(void);
 /* Snapshot written n boots ago (0 = this boot): false if none. */
 bool blackbox_get(unsigned n, uint32_t *len, uint32_t *session, uint32_t *uptime_ms);

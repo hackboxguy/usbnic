@@ -35,8 +35,21 @@ typedef enum {
     USBNIC_NET_LEASED,        /* host holds its DHCP lease: the page is reachable */
 } usbnic_net_state_t;
 
+/* USB bus events, for apps that own a USB function (usbnic/usb.h). Called
+ * from the main loop (TinyUSB's device task), in the order they happen. */
+typedef enum {
+    USBNIC_USB_MOUNTED,       /* configured by the host */
+    USBNIC_USB_UNMOUNTED,     /* unplugged, bus reset or deconfigured */
+    USBNIC_USB_SUSPENDED,     /* bus suspended (host asleep, selective suspend) */
+    USBNIC_USB_RESUMED,
+} usbnic_usb_event_t;
+
 typedef struct {
     const char *name;                       /* "probe": /api/info "app.name" */
+    /* First thing after reset, before the core's own start-up (LED self-test,
+     * USB, network): put pins that drive hardware in their safe state. Only
+     * port GPIO calls here; nothing else is up yet. */
+    void (*early_init)(void);
     void (*init)(void);                     /* after the core is up: register routes, actions */
     void (*task)(void);                     /* every main-loop pass; must not block > ~1 ms */
     void (*on_net)(usbnic_net_state_t s);   /* on every change of state */
@@ -45,6 +58,7 @@ typedef struct {
     /* USB functions after the network function, NULL-terminated, or NULL
      * for none (usbnic/usb.h). Read once at boot, before USB starts. */
     const usbnic_usb_function_t *const *usb_functions;
+    void (*on_usb)(usbnic_usb_event_t e);   /* USB bus events (above) */
 } usbnic_app_t;                             /* any callback/pointer may be NULL */
 
 extern const usbnic_app_t usbnic_app;      /* defined by the app */
@@ -55,6 +69,10 @@ usbnic_net_state_t usbnic_net_state(void);
  * (flight recorder; interrupts would be off for 100-250 ms). Pending snapshots
  * are written once the app is idle again. */
 void usbnic_set_busy(bool busy);
+
+/* Reboot into the bootloader, as POST /api/bootsel does: from the next
+ * main-loop pass, the app's shutdown() runs and then the reboot. */
+void usbnic_request_bootloader(void);
 
 /* ------------------------------------------------------------- data source
  *

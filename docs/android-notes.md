@@ -20,3 +20,8 @@ The device deliberately does **not** fake Android's connectivity check to work a
 2. Plug in the dongle; wait for the LED to turn green (lease given).
 3. Open `http://<device address>/` in Chrome: the phone's Ethernet address (Settings → Network → Ethernet, `10.2xx.yyy.2`) with `.1` at the end. `.usb` and `.local` names depend on the Android version.
 4. If it fails, plug the dongle into a Linux PC afterwards and save `http://probe.usb/api/bb1.txt` (or the device address, see `ip -4 addr`). Look for `dhcp: type 1 … vendor "android-dhcp-…"`; if it is missing, the phone never managed the adapter.
+
+## Phase 2 result (probe image 0.0.0-g5378050c)
+
+Both boards (RP2040, RP2350) on the owner's Android phone, Wi-Fi and mobile data off: page, download, upload and CSRF self-test pass (per owner). The per-device `/30` with the device's own `.1` as router works there.
+

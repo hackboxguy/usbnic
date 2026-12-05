@@ -2,7 +2,7 @@
 
 A manual run on a Windows 10 (2004+) or 11 PC as a **normal user**. Do it per release, and after any change the host can see on USB (IDs, strings, descriptors, NTB profiles, addressing). The release gate is a **managed** PC (endpoint security, VPN). A home PC result doesn't count for that.
 
-Phase 2 image: `probe`, names `probe.usb` and `probe-xxxx.local` (`xxxx` = last four hex digits of the USB serial number / UID). The address is per device, a `/30` from the chip ID: the PC's adapter gets `10.2xx.yyy.2`, the device is `10.2xx.yyy.1` (shown on the page and in `Get-NetIPAddress` below). USB strings: manufacturer `usbnic`, product `usbnic probe`.
+Phase 2 image: `probe`, names `probe.usb` and `probe-xxxx.local` (`xxxx` = last four hex digits of the USB serial number / UID). The address is per device, a `/30` from the chip ID: the PC's adapter gets `10.2xx.yyy.2`, the device is `10.2xx.yyy.1` (shown on the page and in `Get-NetIPAddress` below). USB strings: manufacturer `usbnic`, product `usbnic probe`, network interface `probe network` (Windows shows the adapter as "usbnic probe network").
 
 ## Before plugging in
 
@@ -10,15 +10,17 @@ Note the OS build, the security software and the VPN client in general terms (th
 
 ## Steps
 
-Plug the device in and wait for the LED to turn green (lease given). Then run in PowerShell:
+Plug the device in and wait for the LED to turn green (lease given). **The first plug of a new or renamed device on a PC takes about 30 s** before the lease (Windows' one-time device setup; every later plug is immediate): wait a minute before judging the LED. Then run in PowerShell:
 
 ```powershell
 # T1/T2: enumeration and in-box driver
 Get-PnpDevice -PresentOnly | ? InstanceId -match 'VID_CAFE' | ft Status,Class,FriendlyName,InstanceId
-Get-NetAdapter | ? InterfaceDescription -match 'NCM|USB' | fl Name,InterfaceDescription,DriverFileName,Status
+Get-NetAdapter | ? DriverFileName -eq 'UsbNcm.sys' | fl Name,InterfaceDescription,DriverFileName,Status
 
-# T4/T5: address, default route unchanged
-$a = (Get-NetAdapter | ? InterfaceDescription -match 'NCM').Name
+# T4/T5: address, default route unchanged (the adapter is found by its driver)
+$a = @(Get-NetAdapter | ? DriverFileName -eq 'UsbNcm.sys')
+if ($a.Count -ne 1) { throw "expected one UsbNcm adapter, found $($a.Count): is the device plugged in and green? (unplug other USB-NCM devices)" }
+$a = $a[0].Name
 Get-NetIPAddress -InterfaceAlias $a -AddressFamily IPv4
 Get-NetRoute -DestinationPrefix 0.0.0.0/0 | ft ifAlias,NextHop,RouteMetric
 

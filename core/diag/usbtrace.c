@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "usbnic/port.h"
+#include "usbnic/usb.h"
 #include "device/dcd.h"
 
 #include "blackbox.h"
@@ -41,7 +42,16 @@ static void tr_put(uint8_t kind, const uint8_t *b, uint32_t x) {
 }
 
 void __real_dcd_event_handler(dcd_event_t const *event, bool in_isr);
-void __wrap_dcd_event_handler(dcd_event_t const *event, bool in_isr) {
+/* Interrupt time of the last completed IN transfer per endpoint number
+ * (usbnic/usb.h usbnic_usb_in_done_us). Written in the ISR; the reader is the
+ * class's transfer-complete callback, before it queues the next transfer. */
+static volatile uint64_t in_done_us[16];
+
+uint64_t usbnic_usb_in_done_us(uint8_t ep_addr) { return in_done_us[ep_addr & 0x0F]; }
+
+void USBNIC_RAMFUNC(__wrap_dcd_event_handler)(dcd_event_t const *event, bool in_isr) {
+    if (event->event_id == DCD_EVENT_XFER_COMPLETE && (event->xfer_complete.ep_addr & 0x80))
+        in_done_us[event->xfer_complete.ep_addr & 0x0F] = port_time_us64();
     switch (event->event_id) {
     case DCD_EVENT_SETUP_RECEIVED:
         memcpy(last_setup, &event->setup_received, 8);

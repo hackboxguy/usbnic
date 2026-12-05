@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>usbnic tapster</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/usbnic.css">
+</head>
+<body>
+<header>
+  <h1>tapster</h1>
+  <span id="badge" class="badge">connecting…</span>
+</header>
+
+<main>
+  <section>
+    <h2>Touch tip</h2>
+    <p class="hint">The tip is driven over the tapster HID interface by the tapster host tool
+      (<code>tapsterctl</code>); this page shows its state. Web controls come in a later step.
+      Panels miss taps shorter than about 20-26 ms; leave 80-100 ms between taps.</p>
+    <table class="kv" id="tip"></table>
+  </section>
+
+  <section>
+    <h2>How this page was reached</h2>
+    <table class="kv">
+      <tr><th>Loaded from</th><td id="loc"></td></tr>
+      <tr><th>Naming method</th><td id="method"></td></tr>
+      <tr><th>Proxy check</th><td id="proxy">pending</td></tr>
+      <tr><th>Try also</th><td id="alts"></td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>Device</h2>
+    <table class="kv" id="info"></table>
+  </section>
+
+  <section>
+    <h2>Device log <small>(/api/log)</small></h2>
+    <label class="inline"><input type="checkbox" id="logfollow" checked> auto-refresh</label>
+    <pre id="log" class="log"></pre>
+  </section>
+</main>
+<footer>No external URLs are used by this page. <button id="bootsel" class="secondary">Reboot to bootloader</button>
+  <span class="hint">(armed tips are switched off first)</span></footer>
+<script src="/usbnic.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -13,6 +13,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Functions on a tight interrupt path (an alarm callback and what it calls)
+ * are defined as USBNIC_RAMFUNC(name): the port keeps them in RAM where
+ * flash is slow. */
+#if __has_include("usbnic_port_defs.h")
+#include "usbnic_port_defs.h"
+#endif
+#ifndef USBNIC_RAMFUNC
+#define USBNIC_RAMFUNC(name) name
+#endif
+
 /* ---- start-up ---- */
 void port_init(void);                       /* clocks done by the SDK; console if enabled */
 
@@ -35,6 +45,33 @@ void        port_reboot_to_bootloader(void) __attribute__((noreturn));   /* UF2 
 uint32_t port_irq_save(void);
 void     port_irq_restore(uint32_t state);
 bool     port_in_interrupt(void);                /* running in an exception handler */
+
+/* ---- GPIO (apps that drive pins themselves) ----
+ * Pin numbers are the chip's GPIO numbers. The set-up calls are for init
+ * (the app's early_init() puts its pins in their safe state before anything
+ * slow). port_pins_write, port_pin_read and the time and interrupt calls
+ * above are safe in an interrupt handler and kept in RAM. */
+void port_pin_output(unsigned pin, bool level);           /* push-pull output at level */
+void port_pin_input(unsigned pin);                        /* input, no pulls; output latch 0 */
+void port_pins_write(uint32_t mask, uint32_t values);     /* push-pull outputs 0-31, same instant */
+/* Open-drain line (a button): low = driven low, otherwise high-impedance.
+ * Never drives high. The pin must have been set up with port_pin_input(). */
+void port_pin_open_drain(unsigned pin, bool low);
+bool port_pin_read(unsigned pin);
+/* What a pin does right now, read back from the hardware (diagnostics,
+ * safety checks): driven = output enabled by the CPU (GPIO function, output
+ * direction); out = the level it drives when driven; in = the level on the pad. */
+typedef struct { bool driven, out, in; } port_pin_state_t;
+port_pin_state_t port_pin_state(unsigned pin);
+
+/* ---- one-shot alarm (microsecond timer, interrupt callback) ----
+ * cb runs in interrupt context: define it USBNIC_RAMFUNC, keep it short,
+ * no LOG() (dropped there). One alarm per image. */
+typedef void (*port_alarm_cb_t)(void);
+bool port_alarm_init(port_alarm_cb_t cb);   /* false if no hardware alarm is free */
+void port_alarm_arm(uint64_t at_us);        /* port_time_us64() time; replaces the target;
+                                               fires at once if already past */
+void port_alarm_cancel(void);
 
 /* ---- console (optional debug UART) ---- */
 void port_console_write(const char *s, size_t len);

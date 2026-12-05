@@ -43,4 +43,10 @@ typedef struct usbnic_usb_function {
     const void *driver;                 /* const usbd_class_driver_t *, or NULL */
 } usbnic_usb_function_t;
 
+/* Time (port_time_us64) at which the USB interrupt reported the last IN
+ * transfer on endpoint ep_addr complete: for timestamps that must not
+ * depend on main-loop latency (tapster TIME_TX). Read it from the class's
+ * transfer-complete callback. 0 if none yet. */
+uint64_t usbnic_usb_in_done_us(uint8_t ep_addr);
+
 #endif /* USBNIC_USB_H */

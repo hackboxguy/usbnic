@@ -29,7 +29,7 @@
 #define USBNIC_PRODUCT        "usbnic " USBNIC_APP_NAME
 #endif
 #ifndef USBNIC_INTERFACE_STR
-#define USBNIC_INTERFACE_STR  "usbnic network"
+#define USBNIC_INTERFACE_STR  USBNIC_APP_NAME " network"   /* Windows shows "usbnic probe network" */
 #endif
 #ifndef USBNIC_HOSTNAME_PREFIX
 #define USBNIC_HOSTNAME_PREFIX USBNIC_APP_NAME      /* probe -> probe-44ea.local / .usb */

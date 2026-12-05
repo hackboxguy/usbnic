@@ -62,3 +62,18 @@ Chrome and Edge treat `http://<device address>/` and `http://<host>.local/` as n
 ## 9. Proxy
 
 A system proxy (PAC/WPAD) could send browser traffic for the device to a proxy server. The page shows a per-boot nonce that is also in `/api/info`. If the two match, the page came straight from the device. Both PCs matched.
+
+## 10. Phase 2 results (probe image 0.0.0-g5378050c)
+
+The renamed device (strings `usbnic`, `usbnic probe`, per-device `/30`, MS OS 2.0 set without the GUID property), both boards:
+
+| PC | Board | Result |
+|---|---|---|
+| home | RP2040, RP2350 | pass: page at `probe.usb`, download, upload, CSRF self-test (per owner) |
+| managed (endpoint security, a corporate VPN client) | RP2040 | pass: USB Composite Device OK, network function class Net, driver `UsbNcm.sys`, adapter Up; no default route through the dongle; `probe.usb` → the device, an unknown name → REFUSED, `probe-xxxx.local` resolves; page, download, upload, CSRF self-test pass (per owner) |
+| managed | RP2350 | pass: page, download, upload, CSRF self-test (per owner) |
+
+T-items the checklist's PowerShell block could not reach in this run (it selected the adapter by a description that no longer matched; fixed since) are recorded as "per owner: pass".
+
+**First plug takes about 30 s.** On each PC the first plug of each dongle took about 30 s from yellow to green; every replug was immediate. Windows sets the device up once when it sees new identity data: here the changed strings, `bcdDevice` and MS OS 2.0 set. Open question: whether a new `bcdDevice` alone (a new firmware major.minor, `bcdDevice` follows the version) triggers it again.
+

@@ -34,4 +34,10 @@
 #define CFG_TUD_NCM_OUT_NTB_N         2
 #define CFG_TUD_NCM_IN_NTB_N          2
 
+/* TinyUSB built-in classes an app's USB functions use (usbnic/usb.h), e.g.
+   CFG_TUD_HID: in the app's own app_tusb_config.h. */
+#if __has_include("app_tusb_config.h")
+#include "app_tusb_config.h"
+#endif
+
 #endif

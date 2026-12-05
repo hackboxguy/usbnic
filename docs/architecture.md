@@ -7,8 +7,9 @@ This describes the tree during phase 2. Phase 1 moved the prototype into the cor
 ```
 apps/probe/        probe.c (usbnic_app: test routes, actions), www/ page, app identity (app_config.h)
 apps/wsled/        wsled.c (WS2812 LEDs: actions wsled.set / wsled.off), www/ page
+apps/tapster/      tapster.c (HID function, port glue), tapster_core.c (from the tapster project), www/ page
 core/              USB-NCM device, network services, diagnostics, main loop
-  include/usbnic/  public headers: app.h (app, actions, data source), http.h, json.h, port.h
+  include/usbnic/  public headers: app.h (app, actions, data source), http.h, json.h, port.h, usb.h
   app/             core routes (/api/session, info, log, bbN, bootsel, csrf-check), actions + jobs, app glue
   ui/              shared page shell, served to every app: usbnic.js, usbnic.css
   usb/             descriptors + MS OS 2.0, patched NCM driver, NTB check, tusb_config.h
@@ -24,7 +25,7 @@ One build is one app for one board. `CMakeLists.txt` loads the board and app des
 
 **Header lookup.** Core files include `usbnic_config.h`, which includes the app's `app_config.h` and declares the device identity (`g_ids`) derived from the chip's unique ID. `usbnic_config.h` derives the host-visible names from the app name; an app overrides a `USBNIC_` name in `app_config.h` only if it must. Board specifics (`USBNIC_LED_*`) come from `boards/<board>/board.h`.
 
-**Port API** (`core/include/usbnic/port.h`, rp2: `ports/rp2/port.c`). The core and apps reach the chip only through it (and TinyUSB/lwIP): time, unique ID, random numbers, watchdog and reset reason, reboot to the bootloader, short critical sections, the optional debug UART, the flash layout table and the flight-recorder slots (erase/write/read). The second port (STM32, phase 8) will show where the boundary needs to move.
+**Port API** (`core/include/usbnic/port.h`, rp2: `ports/rp2/port.c`). The core and apps reach the chip only through it (and TinyUSB/lwIP): time, unique ID, random numbers, watchdog and reset reason, reboot to the bootloader, short critical sections, GPIO (push-pull outputs written together, open-drain lines that never drive high, inputs, the state of a pin read back), a one-shot microsecond alarm with an interrupt callback, the optional debug UART, the flash layout table and the flight-recorder slots (erase/write/read). Code on a tight interrupt path is declared `USBNIC_RAMFUNC(name)`: rp2 keeps it in RAM (`ports/rp2/usbnic_port_defs.h`), as are the alarm, pin-write, time and interrupt-mask calls. The second port (STM32, phase 8) will show where the boundary needs to move.
 
 **Flash layout.** Each port describes its flash as a fixed table (`port_flash_layout()`), so later features have their place from the start and the flight recorder never moves. rp2:
 
@@ -45,7 +46,7 @@ Bare metal, `NO_SYS=1`, single core (core 1 is reserved for apps, plan §5.5). E
 
 | Step | What |
 |---|---|
-| `tud_task()` | TinyUSB device stack: control requests, NCM transfers |
+| `tud_task()` | TinyUSB device stack: control requests, NCM transfers, the app's USB function callbacks |
 | `usbtrace_task()` | log USB events captured in the ISR (SETUP, reset, stall) |
 | `net_glue_poll()` | received frames into lwIP; queued TX frames out |
 | `ncm_profile_task()` | NTB profile fallback timer |
@@ -55,11 +56,11 @@ Bare metal, `NO_SYS=1`, single core (core 1 is reserved for apps, plan §5.5). E
 | `blackbox_task()` | flight-recorder snapshots (one slot erase + page writes, ~130 ms in total, interrupts off at most ~50 ms at a time; not while the app is busy) |
 | `app_glue_task()` | network state → the app's `on_net()`, the app's `task()`, resume paused uploads |
 
-The watchdog (2 s) is fed once per pass. `/api/info` reports `loops_per_s`, the longest pass (`loop_max_us`) and the longest time per step (`loop_part_max`).
+The watchdog (2 s) is fed once per pass. `/api/info` reports `loops_per_s`, the longest pass (`loop_max_us`) and the longest time per step (`loop_part_max`). `usb_evt_lat_max_us` and `usb_evt_lat_hist` (< 100 µs, < 1 ms, < 10 ms, more) measure how long a USB event waits from its interrupt to the end of the `tud_task()` that handled it (TinyUSB's `tud_event_hook_cb`): the bound on how late a timestamp taken in a class callback is.
 
 ## USB
 
-USB identity (plan §7.1): test VID `0xCAFE` until pid.codes IDs are granted (owner decision: kept through phase 2 and its Windows retest); one PID per descriptor layout, shared by all apps with that layout (`0x4001` for the network function alone). Manufacturer `usbnic`, product `usbnic <app>`, interface `usbnic network`, serial = chip UID, `bcdDevice` = firmware major.minor.
+USB identity (plan §7.1): test VID `0xCAFE` until pid.codes IDs are granted (owner decision: kept through phase 2 and its Windows retest); one PID per descriptor layout, shared by all apps with that layout (`0x4001` for the network function alone). Manufacturer `usbnic`, product `usbnic <app>`, interface `<app> network` (Windows names the adapter "usbnic <app> network"), serial = chip UID, `bcdDevice` = firmware major.minor.
 
 **Layout** (`core/usb/usb_layout.c`, unit-tested; app API `core/include/usbnic/usb.h`). The configuration descriptor is built at boot from a list of functions: the network function first (`core/usb/ncm_function.c`: interfaces 0–1, endpoints 1–2, strings 4–5), then the functions the app lists in `usbnic_app_t.usb_functions`. The core numbers their interfaces, endpoints and strings (from 6), and takes the product ID from the layout (the function names joined with `+`: `ncm` → `0x4001`, `ncm+tapster-hid` → `0x4002`). A function brings its descriptor writer and, if it is not a TinyUSB built-in class, its TinyUSB application driver; the driver list starts with the patched NCM driver. A layout without a product ID, or one that does not fit, is not enumerated half-built: the device falls back to the network function alone and logs why. `/api/info` → `usb_layout` shows the layout in use. The unit test checks that the network-only layout is byte-identical to the released descriptor.
 
@@ -85,7 +86,7 @@ The core HTTP server (`core/http/http_server.c`, raw lwIP TCP API; request parse
 
 ## App API
 
-`core/include/usbnic/app.h`. One app per image: the app defines `const usbnic_app_t usbnic_app` with `name` and the callbacks `init` (register routes and actions), `task` (every pass, must not block more than ~1 ms), `on_net` (`DOWN`, `USB_MOUNTED`, `LINK_UP`, `LEASED`), `shutdown` (before any reboot: leave pins and buses safe) and `info_json` (fields inside `"app":{…}` of `/api/info`). USB identity stays compile-time in `app_config.h`.
+`core/include/usbnic/app.h`. One app per image: the app defines `const usbnic_app_t usbnic_app` with `name` and the callbacks `early_init` (first thing after reset, before the LED self-test and USB: pins that drive hardware into their safe state, port calls only), `init` (register routes and actions), `task` (every pass, must not block more than ~1 ms), `on_net` (`DOWN`, `USB_MOUNTED`, `LINK_UP`, `LEASED`), `shutdown` (before any reboot: leave pins and buses safe), `info_json` (fields inside `"app":{…}` of `/api/info`), `usb_functions` (USB functions after the network function, see USB) and `on_usb` (bus events for apps with a USB function: mounted, unmounted, suspended, resumed). `usbnic_request_bootloader()` reboots into the bootloader through the same path as `POST /api/bootsel` (the app's `shutdown()` first). USB identity stays compile-time in `app_config.h`.
 
 **Handlers never block.** A GET handler, and a POST's `end(r, true)`, must set exactly one response before returning (otherwise 500). Anything longer is an **action**: registered once with an id, a title and flags (`NEEDS_SOURCE`, `WRITES_TARGET`), started by `POST /api/action/<id>` (token-guarded like every POST), answered at once (`{"ok":true,"job":N,"state":…}`), run from the app's `task()`, reporting with `usbnic_action_progress()` / `usbnic_action_done()`. One job runs at a time; a second start gets 409 with the running job's id. `GET /api/job` is cheap to poll, and the last result stays until the next job starts. `POST /api/job/cancel`, an aborted upload or the link going down call the action's `cancel()` and end the job as failed. `GET /api/actions` lists the actions and flags so a UI can ask for confirmation before `WRITES_TARGET` ones.
 
@@ -100,12 +101,14 @@ The core HTTP server (`core/http/http_server.c`, raw lwIP TCP API; request parse
 - **probe**: diagnostics and the regression reference: download/upload test routes, the data-source test action, the T9/T10 page, the results JSON.
 - **wsled**: WS2812 LEDs from the page or a script. Pixel 0 is the board's own LED (the link state still shows while the link is down); boards that define `USBNIC_WSLED_STRIP_PIN` (RP2040-Zero: GP14, 60 LEDs) also drive an external strip, written by PIO + DMA in the background. `wsled.set` takes `color`, `brightness`, `pattern` (solid, blink, breathe, rainbow, chase), `period`, `count`, validates all of them before changing anything, and frames are rendered every 20 ms. Measured on RP2040: download 486.0 KB/s with the LEDs off and with a 60-LED rainbow running (no TX spills). Not tested with a real strip yet.
 
+- **tapster**: the touch-tip driver of the owner's tapster project (plan §8, phase 2b), for latency tests on touch panels with a modified auto-clicker. The portable core (`tapster_core.c`, `tapster_proto.h`) is the tapster firmware's own code, brought in under Apache-2.0; behaviour and protocol are those of tapster firmware 0.2.0, and its host unit test runs in `make test`. The device is composite (layout `ncm+tapster-hid`, `CAFE:4002`): the network function plus tapster's vendor HID interface (interface 2, usage page `0xFF54`, 64-byte reports, 1 ms), so the tapster host tool keeps working. Pulse edges come from the port alarm, which runs entirely from RAM (its own handler on the timer registers, at the highest interrupt priority, above USB). While the tip is driven (pulse, train, held line, tip init, disarm), and for 1 s after any HID command (a clock sync is a burst of TIME commands), the app holds `usbnic_set_busy()`, so no flash write delays an edge or a sync sample. TIME_TX carries the time the USB interrupt reported the report delivered (`usbnic_usb_in_done_us()`, recorded in the core's `dcd_event_handler` wrap), not the time the main loop got to it: under network load the loop can be several ms late. Measured against the original firmware 0.2.0 on the same PC and port (tip unpowered): 50 ms pulses 50.003 ms (original 50.003–50.005), rises 1000.000 ms apart; clock-sync spread 13–34 µs idle and 14–47 µs while hosttest and a page loop load the network (original 15–38 µs idle). USB unmount releases everything, suspend stops endless trains and held lines (as the original), and before any reboot into the bootloader armed tips are switched off first. Pin map (RP2040-Zero, capability `TAPSTER`): pulse GP0, ON GP5, PLAY GP10 (open-drain), readback GP29, probe GP15; the tip is a 5 V circuit, wired through a level converter. `/api/info` → `app.pins` shows the pins as read back from the hardware (`port_pin_state()`): pulse and probe driven or not, the level the CPU drives (`out`) and the pad level (`level`; they differ when the pin is loaded externally, e.g. GP0 into an unpowered tip's level converter), each button `released` (high-impedance), `pressed` (driven low) or `DRIVEN-HIGH` (must never happen), and the readback input; hosttest checks the safe state at rest. Before a bootloader reboot the app logs the read-back pins as its last step, and the core writes the log to the flight recorder, so that line is in `/api/bb1.txt` after the next boot. Step 2 has no web controls; the page shows the tip state.
+
 ## Diagnostics
 
 - **Log ring** (8 KB): `/api/log`, streamed straight from the ring (bytes overwritten during a slow download come out as `~`).
 - **USB trace**: `dcd_event_handler` and `dcd_edpt_stall` are wrapped at link time (`--wrap`), so every SETUP, bus reset, suspend and stall is captured in the ISR and logged from the main loop.
 - **Flight recorder**: log snapshots in the port's recorder slots (rp2: last 64 KB of flash, 4 × 16 KB, one slot per boot, rotating), written page by page straight from the log ring (no staging buffer). Snapshots are written at 3, 8, 20 and 60 s after mount, and later whenever the log has grown (at most every 15 s, every 60 s after 16 writes, never while HTTP data is moving), always only after 700 ms without SETUP packets and at most 24 times per boot. Each file starts with the boot session and snapshot time. `/api/bb0.txt` … `bb3.txt` read them back (several downloads at once are fine: no shared state), so a session on a PC where the network never came up can be inspected later on another PC.
-- **Software BOOTSEL**: token-protected `POST /api/bootsel` calls the app's `shutdown()`, then reboots into the UF2 bootloader; `make flash` uses it.
+- **Software BOOTSEL**: token-protected `POST /api/bootsel` calls the app's `shutdown()`, writes the log to the flight recorder, then reboots into the UF2 bootloader; `make flash` uses it.
 
 ## Memory (`arm-none-eabi-size`, probe)
 
@@ -148,7 +151,7 @@ The peak was 28.4 KB of 32 KB on RP2350 and 16–17 KB on RP2040 in part 2: conc
 
 ## Tests
 
-- `make test`: native unit tests (`tools/unittest`), built with ASan/UBSan and `-Werror`. Each test compiles the firmware's own source file: `dns_parse.c`, `http_guard.c`, `http_parse.c`, `json.c`, `ntb_validate.c`, `usb_layout.c` + `ncm_function.c` (the released configuration descriptor as golden bytes, every output buffer size from 0 up). The parser tests include a randomised mutation loop on exact-size heap buffers, so any out-of-bounds access fails the test.
+- `make test`: native unit tests (`tools/unittest`), built with ASan/UBSan and `-Werror`. Each test compiles the firmware's own source file: `dns_parse.c`, `http_guard.c`, `http_parse.c`, `json.c`, `ntb_validate.c`, `usb_layout.c` + `ncm_function.c` (the released configuration descriptor as golden bytes, every output buffer size from 0 up), and the tapster core (`apps/tapster/tapster_core.c`) with the tapster project's fake HAL and clicker model. The parser tests include a randomised mutation loop on exact-size heap buffers, so any out-of-bounds access fails the test.
 - `tools/hosttest/hosttest.py`: Linux host regression test against an attached device (finds the device by itself; link/DHCP incl. the Android router rule as root, address and names, DNS, mDNS, page, `/api/info`, CSRF matrix, HTTP server behaviour incl. stalled connections, actions and jobs, the page shell's version line in headless Chromium if installed, download CRC and throughput, upload, lwIP heap peak per section, optional reflash).
 - `docs/windows-checklist.md`: the manual Windows run (T1–T11).
 - Two devices on one PC (phase 2): probe (RP2350) and wsled (RP2040) behind one USB 2.0 hub, both hosttests at once: all checks pass, each with its own `/30`. Behind that hub upload measured 778 KB/s (device count 762 KB/s) against ~505 KB/s on a direct root port, download 488 against 503 KB/s; full-speed transfers through a high-speed hub's transaction translator are scheduled differently. Use a direct port for comparable throughput numbers.

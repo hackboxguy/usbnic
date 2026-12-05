@@ -83,6 +83,8 @@ static void snapshot(void) {
     g_bb_writes++;
 }
 
+void blackbox_snapshot_now(void) { snapshot(); }
+
 void blackbox_trigger(uint32_t delay_ms) {
     uint32_t at = port_time_ms() + delay_ms;
     if (next_at_ms == 0 || at < next_at_ms) next_at_ms = at ? at : 1;

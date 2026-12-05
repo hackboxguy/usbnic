@@ -6,6 +6,9 @@
 #include <string.h>
 
 #include "hardware/flash.h"
+#include "hardware/gpio.h"
+#include "hardware/irq.h"
+#include "hardware/timer.h"
 #include "hardware/sync.h"
 #include "hardware/watchdog.h"
 #include "pico/binary_info.h"
@@ -32,7 +35,19 @@ void port_init(void) {
 }
 
 uint32_t port_time_us(void) { return time_us_32(); }
-uint64_t port_time_us64(void) { return time_us_64(); }
+/* The microsecond counter read in RAM (the SDK's time_us_64() is in flash,
+ * and an XIP cache miss on the alarm path costs ~10 us). */
+#define TIMER PICO_DEFAULT_TIMER_INSTANCE()
+uint64_t USBNIC_RAMFUNC(port_time_us64)(void) {
+    uint32_t hi = TIMER->timerawh, lo;
+    for (;;) {
+        lo = TIMER->timerawl;
+        uint32_t hi2 = TIMER->timerawh;
+        if (hi == hi2) break;
+        hi = hi2;
+    }
+    return ((uint64_t)hi << 32) | lo;
+}
 uint32_t port_time_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
 void port_unique_id(uint8_t id[8]) {
@@ -54,8 +69,88 @@ void port_reboot_to_bootloader(void) {
     for (;;) {}
 }
 
-uint32_t port_irq_save(void) { return save_and_disable_interrupts(); }
-void port_irq_restore(uint32_t s) { restore_interrupts(s); }
+uint32_t USBNIC_RAMFUNC(port_irq_save)(void) { return save_and_disable_interrupts(); }
+void USBNIC_RAMFUNC(port_irq_restore)(uint32_t s) { restore_interrupts(s); }
+
+/* ---- GPIO ---- */
+
+void port_pin_output(unsigned pin, bool level) {
+    gpio_init(pin);                     /* SIO, input, output latch 0 */
+    gpio_disable_pulls(pin);
+    gpio_put(pin, level);
+    gpio_set_dir(pin, GPIO_OUT);
+}
+
+void port_pin_input(unsigned pin) {
+    gpio_init(pin);
+    gpio_disable_pulls(pin);
+    gpio_put(pin, 0);                   /* an open-drain pin only ever drives low */
+}
+
+void USBNIC_RAMFUNC(port_pins_write)(uint32_t mask, uint32_t values) { gpio_put_masked(mask, values); }
+
+void port_pin_open_drain(unsigned pin, bool low) {
+    gpio_put(pin, 0);
+    gpio_set_dir(pin, low ? GPIO_OUT : GPIO_IN);
+}
+
+bool USBNIC_RAMFUNC(port_pin_read)(unsigned pin) { return gpio_get(pin); }
+
+port_pin_state_t port_pin_state(unsigned pin) {
+    port_pin_state_t s = {
+        .driven = gpio_get_function(pin) == GPIO_FUNC_SIO && gpio_get_dir(pin),
+        .out = gpio_get_out_level(pin),
+        .in = gpio_get(pin),
+    };
+    return s;
+}
+
+/* ---- one-shot alarm ----
+ * One hardware alarm of the default timer, claimed from the SDK and then
+ * driven through its registers with our own handler: the whole path (IRQ,
+ * re-arm, cancel, clock) runs from RAM. The alarm compares the low 32 bits
+ * of the counter, so a target is reached within ~71 min of arming. */
+static int alarm_num = -1;
+static port_alarm_cb_t alarm_cb;
+
+static void USBNIC_RAMFUNC(alarm_irq)(void) {
+    uint32_t bit = 1u << alarm_num;
+    hw_clear_bits(&TIMER->intf, bit);   /* a forced interrupt (target already past) */
+    TIMER->intr = bit;                  /* acknowledge */
+    alarm_cb();
+}
+
+bool port_alarm_init(port_alarm_cb_t cb) {
+    if (alarm_num >= 0) return false;
+    int a = hardware_alarm_claim_unused(false);
+    if (a < 0) return false;
+    alarm_cb = cb;
+    alarm_num = a;
+    uint irq = hardware_alarm_get_irq_num((uint)a);
+    irq_set_exclusive_handler(irq, alarm_irq);
+    /* above USB (default priority): an edge must not wait for the USB
+       handler moving network packets */
+    irq_set_priority(irq, PICO_HIGHEST_IRQ_PRIORITY);
+    hw_set_bits(&TIMER->inte, 1u << a);
+    irq_set_enabled(irq, true);
+    return true;
+}
+
+void USBNIC_RAMFUNC(port_alarm_arm)(uint64_t at_us) {
+    uint32_t bit = 1u << alarm_num;
+    TIMER->alarm[alarm_num] = (uint32_t)at_us;      /* arms it */
+    if ((int64_t)(at_us - port_time_us64()) <= 0) { /* already past: may never match */
+        TIMER->armed = bit;
+        hw_set_bits(&TIMER->intf, bit);
+    }
+}
+
+void USBNIC_RAMFUNC(port_alarm_cancel)(void) {
+    uint32_t bit = 1u << alarm_num;
+    TIMER->armed = bit;                 /* write 1 to disarm */
+    hw_clear_bits(&TIMER->intf, bit);
+    TIMER->intr = bit;
+}
 bool port_in_interrupt(void) { return __get_current_exception() != 0; }
 
 void port_console_write(const char *s, size_t len) {

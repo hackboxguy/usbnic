@@ -23,6 +23,7 @@
 
 extern uint8_t g_usb_config_index_last;
 void usbnic_usb_init(void);
+const char *usbnic_usb_layout(void);
 
 /* Identity of the image at a findable place: `strings <file.bin> | grep
  * usbnic-id:` works for every port and file format that is not compressed.
@@ -31,26 +32,57 @@ const char usbnic_id[] =
     "usbnic-id:app=" USBNIC_APP_NAME ";board=" USBNIC_BOARD_NAME ";chip=" USBNIC_CHIP_NAME
     ";version=" USBNIC_VERSION ";date=" USBNIC_SOURCE_DATE ";api=" USBNIC_STR(USBNIC_API_VERSION);
 
+/* USB event latency (stats.h): the interrupt time of the oldest event not
+ * yet handled; tud_task() handles every queued event before it returns. */
+static volatile uint32_t usb_evt_pending_since;   /* 0: none (time | 1) */
+
+void USBNIC_RAMFUNC(tud_event_hook_cb)(uint8_t rhport, uint32_t eventid, bool in_isr) {
+    (void)rhport;
+    (void)eventid;
+    if (in_isr && !usb_evt_pending_since) usb_evt_pending_since = port_time_us() | 1;
+}
+
+static void usb_evt_latency(void) {
+    uint32_t s = port_irq_save(), since = usb_evt_pending_since;
+    usb_evt_pending_since = 0;
+    port_irq_restore(s);
+    if (!since) return;
+    uint32_t lat = port_time_us() - since;
+    if (lat > g_stats.usb_evt_lat_max_us) g_stats.usb_evt_lat_max_us = lat;
+    g_stats.usb_evt_lat_hist[lat < 100 ? 0 : lat < 1000 ? 1 : lat < 10000 ? 2 : 3]++;
+}
+
+static void app_usb_event(usbnic_usb_event_t e) {
+    if (usbnic_app.on_usb) usbnic_app.on_usb(e);
+}
+
 void tud_mount_cb(void) {
     g_stats.usb_mounts++;
     g_stats.usb_config = (uint8_t)(g_usb_config_index_last + 1);
-    LOG("usb: mounted, config %u (CDC-NCM)", g_stats.usb_config);
+    LOG("usb: mounted, config %u (%s)", g_stats.usb_config, usbnic_usb_layout());
+    app_usb_event(USBNIC_USB_MOUNTED);
 }
 
 void tud_umount_cb(void) {
     LOG("usb: unmounted");
     g_stats.usb_config = 0;
     net_services_usb_reset();
+    app_usb_event(USBNIC_USB_UNMOUNTED);
 }
 
 void tud_suspend_cb(bool remote_wakeup_en) {
     (void)remote_wakeup_en;
     LOG("usb: suspend");
+    app_usb_event(USBNIC_USB_SUSPENDED);
 }
 
-void tud_resume_cb(void) { LOG("usb: resume"); }
+void tud_resume_cb(void) {
+    LOG("usb: resume");
+    app_usb_event(USBNIC_USB_RESUMED);
+}
 
 int main(void) {
+    if (usbnic_app.early_init) usbnic_app.early_init();   /* safe pin state first */
     port_init();
     logring_init();
     probe_ids_init();
@@ -79,7 +111,7 @@ int main(void) {
     for (;;) {
         uint32_t t0 = port_time_us();
 #define PROF(i, call) do { call; uint32_t _t = port_time_us(); if (_t - t0 > g_stats.loop_part_max[i]) g_stats.loop_part_max[i] = _t - t0; t0 = _t; } while (0)
-        PROF(0, tud_task());
+        PROF(0, (tud_task(), usb_evt_latency()));
         PROF(1, usbtrace_task());
         PROF(2, net_glue_poll());
         PROF(3, ncm_profile_task());
@@ -96,6 +128,8 @@ int main(void) {
         if (g_bootsel_at_ms &&
             (int32_t)(port_time_ms() - g_bootsel_at_ms) >= 0) {
             app_glue_shutdown();            /* pins and buses safe before the reboot */
+            LOG("boot: rebooting to the bootloader");
+            blackbox_snapshot_now();        /* the last lines survive as /api/bb1.txt */
             port_reboot_to_bootloader();
         }
     }

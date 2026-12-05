@@ -12,6 +12,11 @@ typedef struct {
     uint32_t http_reqs;
     uint32_t txq_max, txq_spills;   /* queue peak; frames queued after a 5 ms spin */
     uint32_t loops_per_s, loop_max_us, loop_part_max[8];
+    /* USB event latency: from the interrupt that queued the oldest pending
+     * TinyUSB event to the end of the tud_task() that handled it. Bounds how
+     * late a timestamp taken in a class callback is (tapster TIME_TX).
+     * Buckets: < 100 us, < 1 ms, < 10 ms, >= 10 ms. */
+    uint32_t usb_evt_lat_max_us, usb_evt_lat_hist[4];
     uint32_t csrf_ok, csrf_reject;
     uint32_t usb_mounts;
     uint32_t ncm_req_ok, ncm_req_stall;  /* NCM class requests on EP0 */

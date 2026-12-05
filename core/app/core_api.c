@@ -116,6 +116,10 @@ static void info_core(json_t *j) {
     json_u32(j, "txq_spills", g_stats.txq_spills);
     json_u32(j, "loops_per_s", g_stats.loops_per_s);
     json_u32(j, "loop_max_us", g_stats.loop_max_us);
+    json_u32(j, "usb_evt_lat_max_us", g_stats.usb_evt_lat_max_us);
+    json_arr(j, "usb_evt_lat_hist");            /* < 100 us, < 1 ms, < 10 ms, more */
+    for (int i = 0; i < 4; i++) json_u32(j, NULL, g_stats.usb_evt_lat_hist[i]);
+    json_arr_end(j);
     json_arr(j, "loop_part_max");
     for (int i = 0; i < 8; i++) json_u32(j, NULL, g_stats.loop_part_max[i]);
     json_arr_end(j);
@@ -225,6 +229,13 @@ static void csrf_end(usbnic_req_t *r, bool complete) {
     if (complete) usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true}");
 }
 
+void usbnic_request_bootloader(void) {
+    if (!g_bootsel_at_ms) {
+        LOG("app: bootloader requested");
+        g_bootsel_at_ms = port_time_ms() | 1;     /* 0 means none */
+    }
+}
+
 static void bootsel_end(usbnic_req_t *r, bool complete) {
     if (!complete) return;
     LOG("http: bootsel accepted, rebooting to UF2 bootloader");
@@ -237,6 +248,8 @@ static void reset_max_end(usbnic_req_t *r, bool complete) {
     lwip_stats.mem.max = lwip_stats.mem.used;
     g_stats.txq_max = 0;
     g_stats.loop_max_us = 0;
+    g_stats.usb_evt_lat_max_us = 0;
+    memset(g_stats.usb_evt_lat_hist, 0, sizeof g_stats.usb_evt_lat_hist);
     memset(g_stats.loop_part_max, 0, sizeof g_stats.loop_part_max);
     g_http_stats.conns_max = g_http_stats.conns;
     usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true}");

@@ -6,7 +6,7 @@ function(usbnic_port_configure target)
     target_include_directories(${target} PRIVATE ${USBNIC_ROOT}/ports/rp2)
     pico_generate_pio_header(${target} ${USBNIC_ROOT}/ports/rp2/ws2812.pio)
     target_link_libraries(${target} PRIVATE
-        pico_stdlib pico_unique_id pico_rand hardware_pio hardware_dma hardware_watchdog hardware_flash
+        pico_stdlib pico_unique_id pico_rand hardware_pio hardware_dma hardware_watchdog hardware_flash hardware_timer
         tinyusb_device pico_lwip_nosys)
     pico_enable_stdio_usb(${target} 0)
     pico_enable_stdio_uart(${target} 1)   # as the prototype (UART log is off by default)

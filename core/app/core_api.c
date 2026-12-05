@@ -231,7 +231,20 @@ static void csrf_end(usbnic_req_t *r, bool complete) {
     if (complete) usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true}");
 }
 
+/* No bootloader reboot while a firmware update writes flash or a new image
+ * is on trial (it would end the trial: the update would revert). */
+static const char *bootsel_blocked(void) {
+    if (fwupd_active()) return "a firmware update is running";
+    if (fwupd_on_trial()) return "the new firmware is on trial: wait until it is confirmed";
+    return NULL;
+}
+
 void usbnic_request_bootloader(void) {
+    const char *why = bootsel_blocked();
+    if (why) {
+        LOG("app: bootloader request ignored: %s", why);
+        return;
+    }
     if (!g_bootsel_at_ms) {
         LOG("app: bootloader requested");
         g_bootsel_at_ms = port_time_ms() | 1;     /* 0 means none */
@@ -240,6 +253,12 @@ void usbnic_request_bootloader(void) {
 
 static void bootsel_end(usbnic_req_t *r, bool complete) {
     if (!complete) return;
+    const char *why = bootsel_blocked();
+    if (why) {
+        LOG("http: bootsel refused: %s", why);
+        json_error(r, 409, why);
+        return;
+    }
     LOG("http: bootsel accepted, rebooting to UF2 bootloader");
     g_bootsel_at_ms = port_time_ms() + 300;
     usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true,\"rebooting\":\"bootsel\"}");

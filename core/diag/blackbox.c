@@ -169,6 +169,9 @@ void blackbox_task(void) {
     /* never block the USB IRQ (~250 ms flash write) while the host is
        talking to us: wait for 700 ms without SETUP packets */
     /* and never while the app does time-critical work (usbnic_set_busy) */
+    /* not between the sectors of a firmware upload: it stalls the upload,
+       and the update writes its own snapshot before the reboot */
+    if (fwupd_active()) return;
     if (wr.on) {                                         /* a snapshot in progress */
         if (now - g_last_setup_ms > 700 && !usbnic_app_busy()) wr_step(false);
         return;

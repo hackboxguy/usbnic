@@ -16,9 +16,22 @@
     <h2>Firmware</h2>
     <p id="fwver" class="mono"></p>
     <table class="kv" id="fw"></table>
-    <div class="row">
-      <button class="btn ghost" id="fwupdate" disabled>Firmware update</button>
-      <span class="hint">coming in a later phase</span>
+    <table class="kv" id="fwslots"></table>
+    <div id="fwupd" hidden>
+      <p class="hint">Update: choose a <code>.fw</code> file made for this board (the build puts it in <code>out/</code>
+        next to the UF2). The device writes it into its other slot and restarts into it on trial.
+        <b>The new firmware stays only if this PC reaches the device within 120 s of the restart</b> (this page does
+        that while it is open); otherwise the device goes back to the firmware it runs now.</p>
+      <div class="row">
+        <input type="file" id="fwfile" accept=".fw">
+        <button class="btn" id="fwinstall" disabled>Install</button>
+      </div>
+      <table class="kv" id="fwfileinfo"></table>
+      <div class="fwprog" id="fwprog" hidden>
+        <progress id="fwbar" max="100" value="0"></progress>
+        <p class="hint" id="fwstep" aria-live="polite"></p>
+        <div class="row" id="fwafter"></div>
+      </div>
     </div>
   </section>
 

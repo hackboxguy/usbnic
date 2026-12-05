@@ -18,7 +18,8 @@ void fwupd_boot(void);           /* early in main(): finish or report the last u
 void fwupd_api_init(void);
 void fwupd_task(void);           /* every main-loop pass: trial window, reboots */
 void fwupd_http_request(uint32_t peer);  /* every request that passed the Host check */
-bool fwupd_active(void);         /* upload or reboot under way: no new jobs */
+bool fwupd_active(void);         /* upload or reboot under way: no new jobs, no recorder writes */
+bool fwupd_on_trial(void);       /* the running image is on trial: no bootloader reboot */
 
 void app_glue_init(void);        /* core routes, app init(), listen */
 void app_glue_task(void);        /* app task(), net state, actions */

@@ -171,3 +171,6 @@ input[type=file] { max-width:100%; }
 /* colour swatches */
 .swatches { display:flex; flex-wrap:wrap; gap:6px; align-items:center; min-height:28px; }
 .swatch { width:24px; height:24px; border-radius:50%; border:1px solid var(--line); }
+
+/* /system: firmware update progress */
+.fwprog progress { width:100%; height:12px; accent-color:var(--accent); }

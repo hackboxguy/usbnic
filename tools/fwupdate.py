@@ -21,6 +21,8 @@ import argparse
 import http.client
 import json
 import re
+import select
+import socket
 import subprocess
 import sys
 import time
@@ -41,6 +43,59 @@ def get_json(ip, path, timeout=3):
     if s != 200:
         raise RuntimeError(f"GET {path} -> {s}")
     return json.loads(b)
+
+
+def post_stream(ip, path, headers, body, timeout=60):
+    """POST body; returns (status, response body). Reads a response the
+    device sends early (a refusal while the body is still going: it answers
+    and closes) instead of reporting the send error."""
+    s = socket.create_connection((ip, 80), timeout=timeout)
+    try:
+        head = f"POST {path} HTTP/1.1\r\nHost: {ip}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n"
+        head += "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+        s.sendall(head.encode())
+        sent, send_error = 0, None
+        while sent < len(body):
+            r, _w, _x = select.select([s], [], [], 0)
+            if r:                               # the device answered before the end
+                break
+            try:
+                sent += s.send(body[sent:sent + 16384])
+            except OSError as e:
+                send_error = e
+                break
+        data = b""
+        while True:
+            try:
+                chunk = s.recv(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            raise OSError(f"no response ({send_error or 'connection closed'}, {sent} of {len(body)} bytes sent)")
+        head, _, rest = data.partition(b"\r\n\r\n")
+        status = int(head.split(b" ", 2)[1])
+        return status, rest
+    finally:
+        s.close()
+
+
+def wait_idle(ip, limit=30):
+    """GET /api/fw, waiting while an update or its reboot is under way (a
+    failed one restarts within ~1 s, a good one after its answer)."""
+    t_end = time.monotonic() + limit
+    while True:
+        try:
+            fw = get_json(ip, "/api/fw")
+            if not fw.get("updating"):
+                return fw
+        except (OSError, RuntimeError, ValueError):
+            pass
+        if time.monotonic() > t_end:
+            raise SystemExit(f"device {ip} still busy with an update after {limit} s")
+        time.sleep(1)
 
 
 def find_devices():
@@ -102,17 +157,20 @@ def main(argv=None):
         data = f.read()
     hdr = fw_header(data)
     ip = pick_device(hdr, a.ip)
-    before = get_json(ip, "/api/fw")
+    before = wait_idle(ip)
     print(f"device {ip}: {describe(before)}")
     print(f"file: {hdr['app']} {hdr['version']} for {hdr['chip']}/{hdr['board']}, {len(data)} bytes")
+    if before.get("blocked"):
+        print(f"upload: not sent, the device says: {before['blocked']}")
+        return 0 if a.expect == "refused" else 1
     sess = get_json(ip, "/api/session")
     t0 = time.monotonic()
     try:
-        s, body = req(ip, "POST", "/api/fw/update", body=data, timeout=60,
-                      headers={sess.get("token_header", "X-Probe-Token"): sess["token"],
-                               "Origin": "http://" + ip, "Content-Type": "application/octet-stream"})
+        s, body = post_stream(ip, "/api/fw/update", body=data,
+                              headers={sess.get("token_header", "X-Usbnic-Token"): sess["token"],
+                                       "Origin": "http://" + ip, "Content-Type": "application/octet-stream"})
     except OSError as e:
-        print(f"upload: connection error {e}")
+        print(f"upload: {e}")
         return 1
     print(f"upload: {s} {body.decode(errors='replace')} ({time.monotonic() - t0:.1f} s)")
     if s != 200:

@@ -370,14 +370,16 @@ port_fw_slot_t port_fw_slot_state(int slot) {
     return PORT_FW_EMPTY;
 }
 
-void port_fw_boot_slot(int slot) {
+/* rom_reboot returns only on an error (NO_RETURN_ON_SUCCESS) */
+bool port_fw_boot_slot(int slot) {
     uint32_t off = slot ? layout.image2.offset : layout.image.offset;
     rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_FLASH_UPDATE | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 10, XIP_BASE + off, 0);
-    for (;;) {}
+    return false;
 }
 
 void port_reboot(void) {
     rom_reboot(REBOOT2_FLAG_REBOOT_TYPE_NORMAL | REBOOT2_FLAG_NO_RETURN_ON_SUCCESS, 10, 0, 0);
+    watchdog_reboot(0, 0, 10);                  /* the ROM call was refused */
     for (;;) {}
 }
 #else
@@ -386,7 +388,7 @@ uint32_t port_fw_payload_kind(int slot) { (void)slot; return 0; }
 bool port_fw_on_trial(void) { return false; }
 bool port_fw_buy(void) { return false; }
 port_fw_slot_t port_fw_slot_state(int slot) { (void)slot; return PORT_FW_EMPTY; }
-void port_fw_boot_slot(int slot) { (void)slot; port_reboot(); }
+bool port_fw_boot_slot(int slot) { (void)slot; return false; }
 void port_reboot(void) {
     watchdog_reboot(0, 0, 10);
     for (;;) {}

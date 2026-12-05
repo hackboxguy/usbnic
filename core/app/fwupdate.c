@@ -48,12 +48,14 @@
 /* ---- the update record ---- */
 
 #define REC_MAGIC 0x52574655u                       /* "UFWR" */
-enum { REC_NONE, REC_TRIAL, REC_FORWARD, REC_DONE, REC_REVERTED, REC_FAILED };
-static const char *const rec_state_name[] = {"none", "trial", "forwarding", "updated", "reverted", "failed"};
+/* numbers are stored: append only */
+enum { REC_NONE, REC_TRIAL, REC_FORWARD, REC_DONE, REC_REVERTED, REC_FAILED, REC_BOUGHT, REC_STATES };
+static const char *const rec_state_name[REC_STATES] = {"none", "trial", "forwarding", "updated", "reverted", "failed",
+                                                       "bought"};
 
 enum {
     WHY_NONE, WHY_NO_MOUNT, WHY_NO_LEASE, WHY_NO_REQUEST, WHY_ABORTED, WHY_HASH, WHY_FLASH,
-    WHY_NO_CONFIRM, WHY_FORWARD, WHY_VANISHED, WHY_BUY, WHY_NOT_TRIAL,
+    WHY_NO_CONFIRM, WHY_FORWARD, WHY_VANISHED, WHY_BUY, WHY_NOT_TRIAL, WHY_APP_BUSY,
 };
 static const char *const why_text[] = {
     "",
@@ -68,6 +70,7 @@ static const char *const why_text[] = {
     "the new image is gone from its slot",
     "buying the image failed",
     "the image is not a trial image",
+    "the app was busy for the whole trial (120 s)",
 };
 
 typedef struct {
@@ -174,8 +177,12 @@ static uint32_t slot_off(int s) {
     return s == 1 ? l->image2.offset : l->image.offset;
 }
 
-/* the slot holds no bootable image after this */
-static bool slot_kill(int s) { return port_flash_erase(slot_off(s), SECTOR); }
+/* the slot holds no bootable image after this (checked) */
+static bool slot_kill(int s) {
+    if (port_flash_erase(slot_off(s), SECTOR) && port_fw_slot_state(s) == PORT_FW_EMPTY) return true;
+    LOG("fw: erasing slot %c failed", slot_name(s));
+    return false;
+}
 
 /* ---- boot: what the last update left ---- */
 
@@ -209,18 +216,23 @@ void fwupd_boot(void) {
         }
         return;
     }
-    if (!rec_valid || (rec.state != REC_TRIAL && rec.state != REC_FORWARD)) return;
+    if (!rec_valid || (rec.state != REC_TRIAL && rec.state != REC_FORWARD && rec.state != REC_BOUGHT)) return;
     if (rec.target == running) {
         /* a normal boot starts only bought images: the update went through,
          * and a reset came before the old slot was erased (or the ROM erased
-         * it when booting the bought image) */
-        if (port_fw_slot_state(other) != PORT_FW_EMPTY) slot_kill(other);
+         * it when booting the bought image). "updated" only once the old slot
+         * is verified empty; otherwise "bought", and the next boot tries again
+         * (the ROM may pick either slot then: both rules here end on the new one). */
+        if (port_fw_slot_state(other) != PORT_FW_EMPTY && !slot_kill(other)) {
+            if (rec.state != REC_BOUGHT) rec_set(REC_BOUGHT, WHY_NONE);
+            return;
+        }
         LOG("fw: update to %s %s complete, running from slot %c", rec.app, rec.version, slot_name(running));
         rec_set(REC_DONE, WHY_NONE);
         return;
     }
     port_fw_slot_t st = port_fw_slot_state(rec.target);
-    if (st == PORT_FW_BOUGHT && (rec.state == REC_TRIAL || rec.tries < 2)) {
+    if (st == PORT_FW_BOUGHT && (rec.state != REC_FORWARD || rec.tries < 2)) {
         /* bought, then a reset before the old slot was erased: the ROM picks
          * this (old) slot on a tie. Boot the new one; the ROM erases this one
          * on that boot. A second try covers a power loss before that erase;
@@ -233,7 +245,8 @@ void fwupd_boot(void) {
             (unsigned long)r.tries);
         rec_write(&r);
         blackbox_snapshot_now();
-        port_fw_boot_slot(rec.target);
+        port_fw_boot_slot(rec.target);              /* returns only if the ROM refused the call */
+        LOG("fw: the boot call for slot %c returned: giving the update up", slot_name(rec.target));
     }
     uint32_t why = st == PORT_FW_BOUGHT ? WHY_FORWARD               /* forwarded, came back here */
                  : st == PORT_FW_TRIAL  ? (rec.why ? rec.why : WHY_NO_CONFIRM)
@@ -265,15 +278,16 @@ static void trial_task(void) {
         }
         bought = true;
         trial = false;
+        rec_set(REC_BOUGHT, WHY_NONE);              /* until the old slot is verified empty */
         LOG("fw: good start (USB, lease, request from %s) after %lu ms: image bought",
             g_ids.host_ip_str, (unsigned long)(port_time_ms() - trial_start_ms));
         int other = running ^ 1;
-        if (!slot_kill(other)) LOG("fw: erasing slot %c failed", slot_name(other));
-        rec_set(REC_DONE, WHY_NONE);
+        if (slot_kill(other)) rec_set(REC_DONE, WHY_NONE);
+        else LOG("fw: slot %c is erased at the next boot", slot_name(other));
         return;
     }
     if (port_time_ms() - trial_start_ms < TRIAL_WINDOW_MS) return;
-    uint32_t why = !mounted ? WHY_NO_MOUNT : !leased ? WHY_NO_LEASE : WHY_NO_REQUEST;
+    uint32_t why = !mounted ? WHY_NO_MOUNT : !leased ? WHY_NO_LEASE : !host_seen ? WHY_NO_REQUEST : WHY_APP_BUSY;
     LOG("fw: trial over, %s: reverting to slot %c", why_text[why], slot_name(running ^ 1));
     rec_set(REC_TRIAL, why);                        /* the old image reports it */
     trial = false;
@@ -371,19 +385,27 @@ static void sector_done(uint32_t k) {
     memset(U.sec, 0xff, SECTOR);
 }
 
-static int up_begin(usbnic_req_t *r, uint32_t len) {
-    const char *why = NULL;
-    int st = 409;
-    char buf[64];
+/* Why an update cannot start now (NULL: it can). Also shown by GET /api/fw,
+ * so the page can say so before it sends the file. */
+static const char *blocker(int *status, char *buf, size_t n) {
     uint32_t job;
     const char *act = action_running(&job);
-    if (!supported) { why = "firmware update needs the A/B layout (install UF2)"; st = 501; }
-    else if (trial) why = "the running image is on trial: wait until it is confirmed";
-    else if (U.req || updating || reboot_at_ms) why = "an update is already running";
-    else if (act) { snprintf(buf, sizeof buf, "job %lu (%s) is running", (unsigned long)job, act); why = buf; }
-    else if (usbnic_app_busy()) why = "the app is busy";
-    else if (len < FWH_SIZE + PAGE) { why = "file too short for a .fw"; st = 400; }
-    else if (len > FWH_SIZE + 4 * port_flash_layout()->image.size) { why = "file too large"; st = 413; }
+    *status = 409;
+    if (!supported) { *status = 501; return "firmware update needs the A/B layout (install UF2)"; }
+    if (trial) return "the running image is on trial: wait until it is confirmed";
+    if (U.req || updating || reboot_at_ms) return "an update is already running";
+    if (g_bootsel_at_ms) return "a reboot to the bootloader is pending";
+    if (act) { snprintf(buf, n, "job %lu (%s) is running", (unsigned long)job, act); return buf; }
+    if (usbnic_app_busy()) return "the app is busy";
+    return NULL;
+}
+
+static int up_begin(usbnic_req_t *r, uint32_t len) {
+    char buf[64];
+    int st;
+    const char *why = blocker(&st, buf, sizeof buf);
+    if (!why && len < FWH_SIZE + PAGE) { why = "file too short for a .fw"; st = 400; }
+    if (!why && len > FWH_SIZE + 4 * port_flash_layout()->image.size) { why = "file too large"; st = 413; }
     if (!why) {
         memset(&U, 0, sizeof U);
         U.sec0 = malloc(SECTOR);
@@ -544,14 +566,17 @@ static void get_fw(usbnic_req_t *r) {
     uint32_t el = port_time_ms() - trial_start_ms;
     json_u32(&j, "trial_left_s", trial && el < TRIAL_WINDOW_MS ? (TRIAL_WINDOW_MS - el) / 1000 : 0);
     json_u32(&j, "window_s", TRIAL_WINDOW_MS / 1000);
-    json_bool(&j, "updating", updating || U.req != NULL);
+    json_bool(&j, "updating", fwupd_active());
+    char bbuf[64];
+    int bst;
+    json_str(&j, "blocked", blocker(&bst, bbuf, sizeof bbuf));   /* why an upload would be refused, or null */
     json_u32(&j, "bytes", U.req ? U.pos : 0);
     json_u32(&j, "size", U.req ? U.len : 0);
     if (rec_valid) {
         char t[2] = {slot_name(rec.target), 0}, f[2] = {slot_name(rec.from), 0};
         json_obj(&j, "last");
         json_u32(&j, "seq", rec.seq);
-        json_str(&j, "state", rec.state <= REC_FAILED ? rec_state_name[rec.state] : "?");
+        json_str(&j, "state", rec.state < REC_STATES ? rec_state_name[rec.state] : "?");
         json_str(&j, "why", rec.why < sizeof why_text / sizeof why_text[0] ? why_text[rec.why] : "?");
         json_str(&j, "from", f);
         json_str(&j, "to", t);
@@ -573,6 +598,7 @@ static void get_fw(usbnic_req_t *r) {
 /* ---- core hooks ---- */
 
 bool fwupd_active(void) { return updating || U.req != NULL || reboot_at_ms; }
+bool fwupd_on_trial(void) { return trial; }
 
 void fwupd_api_init(void) {
     usbnic_http_get("/api/fw", get_fw);
@@ -586,7 +612,8 @@ void fwupd_task(void) {
         else LOG("fw: rebooting");
         if (!U.shut) app_glue_shutdown();           /* trial revert: pins safe first */
         blackbox_snapshot_now();
-        if (reboot_slot >= 0) port_fw_boot_slot(reboot_slot);
+        if (reboot_slot >= 0 && !port_fw_boot_slot(reboot_slot))
+            LOG("fw: the boot call for slot %c returned: plain reboot (the update reverts)", slot_name(reboot_slot));
         port_reboot();
     }
 }

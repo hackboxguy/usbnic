@@ -147,7 +147,7 @@ port_fw_slot_t port_fw_slot_state(int slot);
 /* Reset into the image in slot: on trial if it is a trial image (RP2350:
  * FLASH_UPDATE boot; for a bought image the ROM erases the other slot's
  * first sector). */
-void port_fw_boot_slot(int slot) __attribute__((noreturn));
+bool port_fw_boot_slot(int slot);           /* returns (false) only if the reset was refused */
 void port_reboot(void) __attribute__((noreturn));   /* plain reset, normal boot */
 
 #endif /* USBNIC_PORT_H */

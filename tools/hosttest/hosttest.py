@@ -313,8 +313,8 @@ def test_page(rep, ip, info):
     rep.check("/system CSP: default-src 'self', connect-src * (the CSRF self-test's cross-origin request)",
               "default-src 'self'" in csp and "connect-src *" in csp and "frame-ancestors 'none'" in csp, csp)
     sysp = sb.decode(errors="replace")
-    ctl = ('id="bootsel"', 'id="csrf_run"', 'id="log"', 'id="fwupdate"', 'id="counters"')
-    rep.check("/system has the system controls (bootloader, CSRF self-test, log, update row, counters)",
+    ctl = ('id="bootsel"', 'id="csrf_run"', 'id="log"', 'id="fwfile"', 'id="fwinstall"', 'id="fwslots"', 'id="counters"')
+    rep.check("/system has the system controls (bootloader, CSRF self-test, log, firmware update, counters)",
               all(c in sysp for c in ctl), ", ".join(c for c in ctl if c not in sysp) or "all")
     rep.check("/ (the app's page) has none of them", not any(c in page for c in ctl),
               ", ".join(c for c in ctl if c in page) or "none")

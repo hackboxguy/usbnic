@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 6, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 7, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -364,6 +364,31 @@ Each phase ends with explicit acceptance checks. Nothing moves on until the prev
 - New `apps/wsled`: set colour/brightness/pattern of a WS2812 strip from the page (token-protected POST), status in `/api/info`. Its functions are registered as actions, as the first user of the action list.
 - **Accept:** `probe` hosttest passes (updated for the new names and addresses), including a rebinding test: GET with a foreign `Host` is rejected. A `wsled` hosttest passes. Both apps build for both rp2 boards from one tree. Core `.bss` ≤ budget. Two devices attached to one Linux PC both work. Android: the owner's phone gets a lease and loads the page, or the reason it cannot is documented with recorder evidence. **The Windows T1–T11 checklist passes again on the managed work PC**, because the USB IDs, strings and addressing changed.
 
+### Phase 2b: `tapster` app (rp2), scheduled right after phase 2
+Owner request (2026-12-05). The owner's separate `tapster` project drives a modified auto-clicker tip to put precisely timed touches on a real touchscreen; today it is a vendor-HID dongle driven by a host tool. The usbnic app adds a web UI and HTTP API for the same hardware, so a managed PC or a phone can trigger touches with no driver or tool installed. It needs only the action list, not the streaming channel.
+
+- **Functions, all registered as actions:**
+  - `tapster.arm`: bring the tip to its playing state (the clicker's ON, then PLAY buttons), verified on the tip's readback line. The job fails with a clear message when the readback never toggles.
+  - `tapster.tap`: one touch pulse, parameter `width_ms`.
+  - `tapster.repeat`: a pulse train, parameters `width_ms`, `period_ms`, `count` (0 = until cancelled). Cancel releases the tip at once.
+  - `tapster.disarm`: switch the tip off.
+  - Page: width and period inputs, tap and start/stop buttons, tip state (off / armed / pulsing, readback alive), pulses done, and the last pulse's measured width.
+- **Timing:** edges are fired from a hardware one-shot timer interrupt with the handler in RAM, never from the main loop (§5.5). The start request only schedules; the device times the pulse. The app calls `usbnic_set_busy(true)` while a pulse or train is active and while arming, so no flash write lengthens a touch. Arming is timed in the app's task: its button presses are 300 ms, and the core must not hold the main loop for more than ~100 ms then.
+- **Port API addition:** a one-shot timer with an interrupt callback (`port_alarm_arm/cancel`). Pins go through the port's GPIO calls, shared with `multitool` later.
+- **Safety rules (from the tapster project's bench work), acceptance items each:**
+  - Boot: pulse line low and both button lines released before clocks and USB start. This needs an early-init hook in the app API, called before `port_init()` work that takes time.
+  - Button lines are open-drain only: pressed = driven low, released = high-impedance, never driven high (the clicker's physical buttons are still fitted).
+  - Maximum press time (default 10 s, configurable down), enforced on the device.
+  - Unlike other apps, a job here is cancelled and the tip released on USB link down, suspend and before a reboot into the bootloader (decision on link policy, `app.h`).
+  - The clicker's buttons toggle. The app reads the readback line before and after every press and never presses blind; after a firmware-only reset the tip may still be playing.
+  - The tip is a 5 V circuit; the board's pins are not 5 V tolerant. The wiring (level shifter or the planned carrier board) is documented with the pin map: pulse GP0, ON GP5, PLAY GP10, readback GP29, probe output GP15 on the RP2040-Zero.
+  - Limits shown on the page: taps under about 20-26 ms are missed by some panels; 80-100 ms between taps.
+- **Out of scope for this phase:** host-correlated latency measurement. It needs clock sync at tens of microseconds, which the HID firmware has and a network link does not (expect 0.1-1 ms). Sequences and edge capture are not in the HID firmware yet either.
+- **Open decisions (owner):**
+  1. *Source and licence.* tapster is GPL-2.0-or-later, usbnic is Apache-2.0 (§7.3). Either the owner relicenses or dual-licenses tapster's portable core for use here, or the app is built in the tapster repository against usbnic as a submodule (then usbnic gains out-of-tree apps, `make APP_DIR=`), or the app is written fresh from the description above.
+  2. *HID next to the network function.* Web UI only (the standard one-function layout, recommended first), or network plus the existing vendor HID interface so the host tool keeps working on the same image. The second is a new USB layout: own PID, own run on the managed PC, and core work for a second USB function.
+- **Accept:** hosttest for the app with a loopback wire from the pulse pin to a spare input (pulse width within 100 µs of the request, train period exact, cancel releases within 1 ms). The safety items above, each tested. The owner's bench test with a real tip on a panel: 100 of 100 taps registered at a width the panel accepts. Throughput and `probe` hosttest unchanged.
+
 ### Phase 3: streaming channel
 - Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_listen()` for raw TCP services, including the HTTP-prefix rejection (§6).
 - Probe app gets a live log and a throughput test over WS.
@@ -458,6 +483,8 @@ Android companion app for field debugging and flashing (uses the same HTTP API a
 | 14 | Firmware update from the page | phase 6, after `multitool`. RP2350 first (boot ROM image slots), then RP2040 with a small boot stage |
 | 12 | Handheld mode | phase 7, after `multitool`. Candidates: LilyGo T-Display RP2040, Waveshare RP2350-GEEK, optionally on an owner-designed carrier board. All app functions are registered as actions from phase 2 on, so the menu needs no app changes |
 | 13 | Android hosts | best-effort support, fixed in phase 2 (§7.4) |
+| 15 | `tapster` app | web UI for one-shot and repeated touch pulses on the owner's auto-clicker tip, phase 2b. Source/licence and HID coexistence still open (§8) |
+| 16 | USB strings | manufacturer `usbnic`, product `usbnic <app>`, interface `usbnic network`; VID/PID stays `0xCAFE:4001` through phase 2 |
 | 10 | Tiers | full tier only; lite is a spike. Blue Pill and ESP32 are out (§2, §3) |
 
 Still open: HTTP server option A or B (§5.4), which the spike at the start of phase 2 closes.
@@ -523,3 +550,8 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 **Revision 6 (2026-12-05)**, owner decision.
 
 - §8: new phase 6, firmware update from the web UI. Handheld mode is now phase 7, second port phase 8, `can` phase 9. §10 decision 14, §11 risk.
+
+**Revision 7 (2026-12-05)**, owner request and decisions.
+
+- §8: new phase 2b, the `tapster` app (touch pulses from the web UI), with the safety rules taken from the tapster project. §10 decision 15; two points in it are open.
+- §10 decision 16: USB strings accepted; the test VID/PID stays through phase 2.

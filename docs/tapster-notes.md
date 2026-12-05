@@ -43,10 +43,39 @@ With the tip powered and armed, a high pulse line reads `out` 1, `level` 0. This
 fault: the converter's body diode feeds the clicker's input transistor, which clamps the line near
 0.7 V, so the pad sits at about 1.3–1.5 V (to be confirmed with a meter).
 
+## Image 5b2d483 (not-armed refusal, stepped recorder writes)
+
+Same bench, tip powered.
+
+| Item | Result |
+|---|---|
+| Reflash through `POST /api/bootsel` with the tip armed | after boot: not armed, not alive. `/api/bb1.txt` ends with "tapster: before reboot (read back): pulse driven 0, on released, play released, probe driven 0" and "boot: rebooting to the bootloader": the tip was switched off before the bootloader |
+| `tapster.tap` on a tip that is not playing | 409 "tip not armed (readback idle): arm it, or unarmed=1"; no touch |
+| `tapster.arm` | "armed (readback toggling)"; no stray touches |
+| `tapster.tap` 50 ms | one touch, 50.004 ms |
+| `tapster.repeat` 100 × 50 ms / 200 ms | 100 of 100 touches |
+| endless train, cancel | no touches after cancel |
+| endless train, `max_s=5` | stopped by itself at 5.2 s |
+| `tapster.disarm` | "disarmed (tip stopped)" |
+| Main loop, 138 s after boot with the planned recorder writes (5) | longest pass 36.2 ms (recorder 36.2 ms), USB event latency max 34.2 ms; before the change: 156.8 ms and 86 ms |
+| Alive on an armed, idle tip | 1 on 70 of 70 one-second samples |
+
+The hosttest run on the armed tip with this image did not complete: a hosttest defect (a helper
+shadowed by a variable) crashed it after it had started a HID endless train, which kept tapping
+until it was aborted by hand. Fixed in the next round: the name clash, a lint step in `make test`
+that catches it, every pulse test released in `try`/`finally`, and a release (job cancel, HID ABORT,
+check) at the end of every run, also on Ctrl-C and SIGTERM. On an armed tip, hosttest now taps
+only with `--live-tip`, after printing what it will do.
+
 ## Still open
 
 - Unplug during a train with the tip powered.
 - The composite device on the managed work PC (step 4).
-- Loop time on the bench: before the recorder change, `/api/info` showed a 156 ms main-loop pass
-  (the flight-recorder write) and an 86 ms USB event latency. To be measured again with the
-  stepped recorder write.
+- A clean hosttest run on the bench with the fixed hosttest.
+
+### Bench hosttest after the fix
+
+With the fixed script on the bench (image 0.0.0-g5b2d4834, tip powered and armed):
+
+- Default run: the pulse tests are skipped with a message, no touch, 89/89, ends with the tip released.
+- `--live-tip`: prints its plan, then taps on purpose; 98/98 (tap 30.003 ms, 5 x 20.003 ms, endless train stopped by its limit at 1.04 s, busy answers in both directions, HID abort), ends with the tip released.

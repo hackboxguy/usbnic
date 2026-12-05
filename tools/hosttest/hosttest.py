@@ -527,7 +527,7 @@ class TapsterHid:
                 self.events += [rep[k:k + 8] for k in range(0, len(rep) - 7, 8) if rep[k]]
 
 
-TP_OK, TP_BUSY = 0, 3
+TP_OK, TP_UNSUPPORTED, TP_BUSY = 0, 2, 3
 TP_CMD_PULSE, TP_CMD_ABORT = 0x20, 0x21
 TP_CMD_GET_STATUS, TP_CMD_SET_EVENTS, TP_CMD_SET_HOST_TIMEOUT = 0x02, 0x04, 0x06
 TP_EV_SAFETY, TP_SAFETY_USB, TP_SAFETY_HOST_TIMEOUT = 0xC4, 2, 4
@@ -581,6 +581,21 @@ def release_device(ip, token, hidraw=None, quiet=False):
         print(f"  WARN  tip NOT released: owner {a.get('owner')} active {a.get('active')} "
               f"pulse out {p.get('out')}: run 'tapsterctl abort' or unplug the dongle")
     return ok
+
+
+def hid_timeout_off(hidraw):
+    """SET_HOST_TIMEOUT 0 (run-until-abort, the old behaviour). A tool killed
+    earlier leaves its timeout set on purpose, and that would end the endless
+    HID trains of these tests early. Returns (status, timeout now in force);
+    (UNSUPPORTED, 0) on firmware without the keep-alive."""
+    h = TapsterHid(hidraw)
+    try:
+        st = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (0).to_bytes(2, "little"))
+        if st == TP_UNSUPPORTED:                                 # no keep-alive: nothing to switch off
+            return st, 0
+        return st, (int.from_bytes(h.last[3:5], "little") if st is not None else None)
+    finally:
+        h.close()
 
 
 class tip_guard:
@@ -713,6 +728,10 @@ def test_tapster_web(rep, ip, token, hidraw, live_tip=False, dev=None):
                   and app().get("active") is False, f"{s} {j.get('why')!r}, {s2}")
 
     with tip_guard(ip, token, hidraw):
+        if hidraw:
+            st, v = hid_timeout_off(hidraw)
+            rep.check("HID host keep-alive switched off before the HID trains (a killed tool may have left it on)",
+                      st in (TP_OK, TP_UNSUPPORTED) and v == 0, f"status {st}, timeout {v}")
         s, j = pulse("tapster.tap", "width_ms=30")
         jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
         a = app()
@@ -807,12 +826,13 @@ def test_tapster_keepalive(rep, ip, hidraw, dev):
     train = bytes([0x01]) + (200).to_bytes(2, "little") + (1000).to_bytes(2, "little") + bytes([0])
     try:
         h.cmd(TP_CMD_SET_EVENTS, (0x001F).to_bytes(2, "little"))       # all events (the default)
-        st = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (0xFFFF).to_bytes(2, "little"))   # out of range: reads it
-        v0 = int.from_bytes(h.last[3:5], "little") if st == 1 else None
+        st = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (0).to_bytes(2, "little"))       # explicitly off first
+        st2 = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (0xFFFF).to_bytes(2, "little"))  # out of range: reads it
+        v0 = int.from_bytes(h.last[3:5], "little") if st == TP_OK and st2 == 1 else None
         bad = [h.cmd(TP_CMD_SET_HOST_TIMEOUT, x.to_bytes(2, "little")) for x in (199, 60001)]
         st = h.cmd(TP_CMD_SET_HOST_TIMEOUT, (300).to_bytes(2, "little"))
         v = int.from_bytes(h.last[3:5], "little") if st == TP_OK else None
-        rep.check("SET_HOST_TIMEOUT: off by default (0xFFFF -> BAD_ARG with the value), 199 and 60001 -> BAD_ARG, "
+        rep.check("SET_HOST_TIMEOUT: 0 accepted (off; 0xFFFF -> BAD_ARG with the value), 199 and 60001 -> BAD_ARG, "
                   "300 accepted",
                   v0 == 0 and bad == [1, 1] and v == 300, f"query {v0}, bad {bad}, set {st}/{v}")
 

@@ -40,6 +40,8 @@ enum {
     // endless HID PULSE train or a line held by SET_LEVEL (PULSE, ON, PLAY) is aborted
     // (event SAFETY, reason HOST_TIMEOUT) when no OUT report of any kind has
     // arrived for timeout_ms; any report (e.g. GET_STATUS) is a keep-alive.
+    // The value survives the client that set it (a killed tool leaves it on):
+    // a client that wants run-until-abort must set 0 first.
     TP_CMD_SET_HOST_TIMEOUT = 0x06,
     TP_CMD_TIP_TIMING   = 0x10, // [2] tips, [3..4] press_ms, [5..6] settle_ms
     TP_CMD_TIP_INIT     = 0x11, // [2] tips                    -> event INIT_DONE

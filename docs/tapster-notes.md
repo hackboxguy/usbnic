@@ -106,15 +106,34 @@ Ctrl-C instead, the tool stopped the train and set the timeout back to 0 (no exp
 released 0.337 s after the last report with a 300 ms timeout; kept running for 1.5 s with a report
 every 100 ms.
 
-## Still open
+### With the real tip (image 79e66b6, tapster host tool 7010d11 and 000701e)
 
-- Unplug during a train with the tip powered.
-- The composite device on the managed work PC (step 4).
-- A clean hosttest run on the bench with the fixed hosttest.
+All pass, with no difference from the tapster firmware's own core.
 
-### Bench hosttest after the fix
+| Item | Result |
+|---|---|
+| `info` | protocol 0.2, `host-timeout` feature |
+| keep-alive off (`--host-timeout=0`), endless train | the old behaviour: still running after 3 s; abort stops it |
+| on (2000 ms), tool alive for 25 s | still running; 84 touches (about 83 expected at 300 ms); Ctrl-C: the tool stops the train, exit 0, timeout back to 0, no expiry counted |
+| `kill -9` of the tool during an endless train | released 1.52 s after the kill (2 s after the last keep-alive), expiry counted, no touches afterwards |
+| `kill -9` during `level pulse 1` | released 1.43 s after the kill, pulse line out 1 → 0, expiry counted |
+| held PLAY | released at the 10 s max press; the tool reports "released by the device: max press" and exits 2; the clicker kept playing |
+| regression | 50 ms widths 50.003–50.005 ms, intervals 999.999–1000.001 ms; sync × 10 spread 3.8–32.1 µs; latency 100/100, 30.21 / 34.70 / 37.65 / 38.32 ms |
+
+**Rule for HID clients:** the timeout outlives the client that set it (a killed tool leaves it on,
+by design). A client that wants run-until-abort must switch it off first (`SET_HOST_TIMEOUT 0`).
+The tapster host tool did not at first: after a killed run, a later run-until-abort train was
+released after 2 s; fixed in 000701e. hosttest switches it off before its HID trains.
+
+## Bench hosttest after the fix
 
 With the fixed script on the bench (image 0.0.0-g5b2d4834, tip powered and armed):
 
 - Default run: the pulse tests are skipped with a message, no touch, 89/89, ends with the tip released.
 - `--live-tip`: prints its plan, then taps on purpose; 98/98 (tap 30.003 ms, 5 x 20.003 ms, endless train stopped by its limit at 1.04 s, busy answers in both directions, HID abort), ends with the tip released.
+
+## Status
+
+Phase 2b is closed. Link loss with the tip powered, the managed work PC and a clean bench hosttest
+run are recorded above. Possible follow-up (the owner's call): a held-lines mask in GET_STATUS, so
+a host tool can see that the device released a held line even if the SAFETY event was lost.

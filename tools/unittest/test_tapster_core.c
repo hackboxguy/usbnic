@@ -426,6 +426,88 @@ static void test_usbnic_disarm(void)
     CHECK(presses_on == 1, "ON pressed %d times", presses_on);
 }
 
+// USBNIC: web actions: same scheduler, no HID events, one owner at a time.
+static void test_usbnic_web(void)
+{
+    printf("test_usbnic_web\n");
+    reset(C_PLAYING);
+    tapster_web_status_t ws;
+    // repeat 5 x 20 ms every 100 ms: ends on its own, measured width, no HID events
+    CHECK(tapster_core_web_pulse(1, 20000, 100000, 5) == TP_OK, "web pulse refused");
+    CHECK(tapster_core_web_mask() == 1 && tapster_core_active(), "web job not owning tip 0");
+    uint8_t a[6] = {0x01, 10, 0, 0, 0, 1};
+    send(TP_CMD_PULSE, 1, a, 6);                    // HID while the web owns the tip
+    int r = find(TP_RESPONSE(TP_CMD_PULSE), 1, 0);
+    CHECK(r >= 0 && msgs[r][2] == TP_BUSY, "HID PULSE during a web job not BUSY");
+    uint8_t ab[1] = {0};
+    send(TP_CMD_ABORT, 2, ab, 1);
+    r = find(TP_RESPONSE(TP_CMD_ABORT), 2, 0);
+    CHECK(r >= 0 && msgs[r][2] == TP_BUSY, "HID ABORT of a web job not BUSY");
+    uint8_t s0[1] = {0};
+    send(TP_CMD_GET_STATUS, 3, s0, 0);
+    r = find(TP_RESPONSE(TP_CMD_GET_STATUS), 3, 0);
+    CHECK(r >= 0 && msgs[r][3] == 1, "GET_STATUS does not show the web job as busy");
+    run_us(600000);
+    tapster_core_web_status(&ws);
+    CHECK(!ws.pulsing && ws.pulses == 5, "web train: pulsing %d pulses %d", ws.pulsing, ws.pulses);
+    CHECK(ws.last_width_us >= 19950 && ws.last_width_us <= 20100, "measured width %u", ws.last_width_us);
+    int ev = 0;
+    for (int i = 0; i < nmsgs; i++)
+        ev += msgs[i][0] == TP_EV_EDGE || msgs[i][0] == TP_EV_PULSE_DONE;
+    CHECK(ev == 0, "%d HID events from a web job", ev);
+    CHECK(!tapster_core_active() && tapster_core_web_mask() == 0, "still owned after the train");
+
+    // endless, cancelled: released at once
+    CHECK(tapster_core_web_pulse(1, 20000, 40000, 0) == TP_OK, "endless refused");
+    run_us(30000);
+    tapster_core_web_abort();
+    CHECK((out_pins & 1) == 0 && !tapster_core_active(), "web abort did not release");
+    tapster_core_web_status(&ws);
+    CHECK(!ws.pulsing, "still pulsing after abort");
+
+    // limits and arguments
+    CHECK(tapster_core_web_pulse(1, 0, 0, 1) == TP_BAD_ARG, "zero width accepted");
+    CHECK(tapster_core_web_pulse(1, 20000, 20000, 2) == TP_BAD_ARG, "period == width accepted");
+    CHECK(tapster_core_web_pulse(1, 20050, 0, 1) == TP_BAD_ARG, "width not in 100 us steps accepted");
+    uint8_t lim[2] = {0xF4, 0x01};                  // max press 500 ms
+    send(TP_CMD_SET_LIMITS, 9, lim, 2);
+    CHECK(tapster_core_web_pulse(1, 600000, 0, 1) == TP_LIMIT, "600 ms over a 500 ms max press not LIMIT");
+    uint8_t lim2[2] = {0x10, 0x27};                 // back to 10 s
+    send(TP_CMD_SET_LIMITS, 10, lim2, 2);
+    CHECK(!tapster_core_active(), "a refused web pulse left something running");
+
+    // HID owns the tip: the web side sees it busy
+    uint8_t e[6] = {0x01, 10, 0, 20, 0, 0};
+    send(TP_CMD_PULSE, 4, e, 6);
+    CHECK(tapster_core_active() && tapster_core_web_mask() == 0, "HID job not seen");
+    CHECK(tapster_core_web_pulse(1, 20000, 0, 1) == TP_BUSY, "web pulse during a HID job not BUSY");
+    send(TP_CMD_ABORT, 5, ab, 1);
+    CHECK(!tapster_core_active(), "HID abort");
+
+    // disarm: presses ON only on a playing tip, then checks it stopped
+    presses_on = 0;
+    CHECK(tapster_core_web_disarm(1) == TP_OK, "disarm refused");
+    run_us(3000000);
+    tapster_core_web_status(&ws);
+    CHECK(ws.disarm_pressed == 1 && ws.disarm_ok == 1 && clicker == C_OFF && presses_on == 1,
+          "disarm of a playing tip: pressed %d ok %d state %d presses %d", ws.disarm_pressed,
+          ws.disarm_ok, clicker, presses_on);
+    CHECK(tapster_core_web_disarm(1) == TP_OK, "second disarm refused");
+    run_us(3000000);
+    tapster_core_web_status(&ws);
+    CHECK(ws.disarm_pressed == 0 && presses_on == 1 && clicker == C_OFF,
+          "disarm of an OFF tip pressed ON (blind): presses %d state %d", presses_on, clicker);
+
+    // web arm from OFF: no INIT_DONE over HID, result in the status
+    nmsgs = 0;
+    CHECK(tapster_core_web_init(1) == TP_OK, "web init refused");
+    run_us(15000000);
+    tapster_core_web_status(&ws);
+    CHECK(!ws.init_running && ws.init_ok == 1 && ws.init_verified == 1 && clicker == C_PLAYING,
+          "web arm: ok %d verified %d state %d", ws.init_ok, ws.init_verified, clicker);
+    CHECK(find(TP_EV_INIT_DONE, 0, 0) < 0, "INIT_DONE sent over HID for a web arm");
+}
+
 int main(int argc, char **argv)
 {
     tapster_core_init(&board);
@@ -445,6 +527,7 @@ int main(int argc, char **argv)
     init_case("from OFF", C_OFF, 1, 2);
     test_tip_init_failure();
     test_usbnic_active();
+    test_usbnic_web();
     test_bootloader();      // last: it leaves the core in its reboot state, as
                             // the real device has rebooted by then
     printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);

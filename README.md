@@ -53,7 +53,7 @@ Then open `http://probe.usb/` or `http://probe-xxxx.local/` (`xxxx`: the last 4 
 |---|---|
 | `probe` | diagnostics: link, names, throughput and CSRF self-tests, flight recorder; the regression reference |
 | `wsled` | WS2812 LEDs: colour, brightness and patterns from the page or `POST /api/action/wsled.set` (the board's LED, plus a strip on GP14 of the RP2040-Zero) |
-| `tapster` | touch-tip driver for touch-panel latency tests (from the tapster project): its HID interface next to the network, for the tapster host tool; RP2040-Zero |
+| `tapster` | touch-tip driver for touch-panel latency tests (from the tapster project): taps and trains from the page or `POST /api/action/tapster.repeat`, and its HID interface next to the network for the tapster host tool; RP2040-Zero |
 
 ## Boards
 

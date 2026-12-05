@@ -3,16 +3,19 @@
 
 #include <string.h>
 
-/* One PID per descriptor layout (plan 7.1), shared by every app with that
- * layout. Test VID 0xCAFE until pid.codes grants IDs. */
-static const struct { const char *layout; uint16_t pid; } pids[] = {
-    {"ncm", 0x4001},
-    {"ncm+tapster-hid", 0x4002},
+/* Per descriptor layout (plan 7.1), shared by every app with that layout:
+ * the PID (test VID 0xCAFE until pid.codes grants IDs), bcdDevice and the
+ * bus power the configuration asks for. bcdDevice is NOT the firmware
+ * version: Windows sets a device up again (~30 s on the first plug) when it
+ * changes, so it changes only with the USB function set of the layout. */
+static const usb_layout_info_t layouts[] = {
+    {"ncm", 0x4001, 0x0100, 100},
+    {"ncm+tapster-hid", 0x4002, 0x0100, 250},   /* the tip runs from the dongle's 5 V */
 };
 
-uint16_t usb_layout_pid(const char *layout) {
-    for (unsigned i = 0; i < sizeof pids / sizeof pids[0]; i++)
-        if (strcmp(layout, pids[i].layout) == 0) return pids[i].pid;
+const usb_layout_info_t *usb_layout_info(const char *layout) {
+    for (unsigned i = 0; i < sizeof layouts / sizeof layouts[0]; i++)
+        if (strcmp(layout, layouts[i].layout) == 0) return &layouts[i];
     return 0;
 }
 
@@ -29,8 +32,7 @@ const char *usb_layout_err_str(usb_layout_err_t e) {
 }
 
 usb_layout_err_t usb_layout_build(const usbnic_usb_function_t *const *fns, unsigned n,
-                                  uint16_t max_power_ma, uint8_t *cfg, uint16_t cfg_max,
-                                  usb_layout_t *out) {
+                                  uint8_t *cfg, uint16_t cfg_max, usb_layout_t *out) {
     memset(out, 0, sizeof *out);
     if (n == 0 || n > USBNIC_USB_MAX_FUNCTIONS) return USB_LAYOUT_TOO_MANY_FUNCTIONS;
     if (cfg_max < 9) return USB_LAYOUT_NO_ROOM;
@@ -66,11 +68,14 @@ usb_layout_err_t usb_layout_build(const usbnic_usb_function_t *const *fns, unsig
     out->itf_total = (uint8_t)itf_next;
     out->str_total = (uint8_t)str_next;
     out->cfg_len = len;
-    out->pid = usb_layout_pid(out->layout);
+    const usb_layout_info_t *info = usb_layout_info(out->layout);
+    out->pid = info ? info->pid : 0;
+    out->bcd_device = info ? info->bcd_device : 0;
+    out->max_power_ma = info ? info->max_power_ma : 100;
     const uint8_t hdr[9] = {9, 0x02, (uint8_t)len, (uint8_t)(len >> 8), (uint8_t)itf_next, 1, 0, 0x80,
-                            (uint8_t)(max_power_ma / 2)};
+                            (uint8_t)(out->max_power_ma / 2)};
     memcpy(cfg, hdr, 9);
-    return out->pid ? USB_LAYOUT_OK : USB_LAYOUT_UNKNOWN;
+    return info ? USB_LAYOUT_OK : USB_LAYOUT_UNKNOWN;
 }
 
 const char *usb_layout_string(const usb_layout_t *l, unsigned i) {

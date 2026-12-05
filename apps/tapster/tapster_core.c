@@ -40,6 +40,8 @@ typedef struct {
     uint32_t period_us;
     uint64_t rise_us;   // scheduled time of the current/next rising edge
     uint64_t next_us;   // next edge
+    bool     web;       // USBNIC: started by a web action: no HID events
+    uint64_t rise_at;   // USBNIC: actual time of the last rising edge
 } job_t;
 
 enum {
@@ -89,6 +91,18 @@ static uint8_t  reboot_state; // 0 none, 1 disarming, 2 waiting
 static uint64_t reboot_t;
 static uint8_t  reboot_disarm;
 static int16_t  time_seq_inflight = -1; // TIME response in the report being sent
+
+// USBNIC: web actions (tapster.c). The command being handled comes from the
+// web side; its jobs emit no HID events and are counted here instead.
+static bool     web_cmd;
+static bool     init_web;
+static volatile uint16_t web_done;        // pulses finished by the web job
+static volatile bool     web_pulsing;     // a web pulse job is active
+static volatile uint32_t last_width_us;   // measured, any job
+// USBNIC: web disarm (press ON on a playing tip, then check it stopped)
+static uint8_t  disarm_state;             // 0 none, 1 pressing, 2 checking
+static uint8_t  disarm_mask, disarm_pressed, disarm_ok;
+static uint64_t disarm_t;
 
 // ---- Helpers ---------------------------------------------------------------
 
@@ -177,6 +191,8 @@ uint8_t tapster_core_busy_mask(void)
     for (int i = 0; i < B->ntips; i++)
         if (tips[i].job >= 0 || (tips[i].ist != I_IDLE && tips[i].ist != I_DONE))
             m |= 1u << i;
+    if (disarm_state) // USBNIC
+        m |= disarm_mask;
     return m;
 }
 
@@ -204,10 +220,16 @@ static void TP_RAMFUNC(free_job_locked)(int j)
         if (jobs[j].mask & (1u << i))
             tips[i].job = -1;
     jobs[j].active = false;
+    if (jobs[j].web) // USBNIC
+        web_pulsing = false;
 }
 
 static void TP_RAMFUNC(pulse_done_event)(const job_t *j, uint8_t mask)
 {
+    if (j->web) { // USBNIC: counted for the web action, not sent over HID
+        web_done = j->done;
+        return;
+    }
     uint8_t a[3] = {mask};
     tp_put_u16(&a[1], j->done);
     event(TP_EV_PULSE_DONE, j->seq, TP_EVMASK_PULSE_DONE, a, 3);
@@ -256,12 +278,19 @@ void TP_RAMFUNC(tapster_core_timer_fire)(void)
             job_t *jb = &jobs[due[k]];
             if (jb->active && jb->level == 1 && t64 > jb->rise_us)
                 jb->next_us = t64 + jb->width_us;
+            // USBNIC: measured width (from the actual edges), web progress
+            if (jb->level == 1)
+                jb->rise_at = t64;
+            else
+                last_width_us = (uint32_t)(t64 - jb->rise_at);
+            if (jb->web)
+                web_done = jb->done;
         }
 
         for (int k = 0; k < ndue; k++) {
             job_t *jb = &jobs[due[k]];
             for (int i = 0; i < B->ntips; i++) {
-                if (!(jb->mask & (1u << i)))
+                if (!(jb->mask & (1u << i)) || jb->web) // USBNIC: no HID events for web jobs
                     continue;
                 uint8_t a[6] = {(uint8_t)i, jb->level};
                 tp_put_u32(&a[2], t);
@@ -312,6 +341,11 @@ static uint8_t cmd_pulse(const uint8_t *m)
     jb->period_us = period;
     jb->infinite  = (count == 0);
     jb->remaining = count;
+    jb->web       = web_cmd; // USBNIC
+    if (web_cmd) {
+        web_done = 0;
+        web_pulsing = true;
+    }
     jb->rise_us   = tapster_hal_now_us() + START_DELAY_US;
     jb->next_us   = jb->rise_us;
     for (int i = 0; i < B->ntips; i++)
@@ -336,8 +370,11 @@ static void abort_tips(uint8_t mask)
             if (hit & (1u << i))
                 tips[i].job = -1;
         jb->mask &= (uint8_t)~hit;
-        if (!jb->mask)
+        if (!jb->mask) {
             jb->active = false;
+            if (jb->web) // USBNIC
+                web_pulsing = false;
+        }
     }
     rearm_locked();
     tapster_hal_irq_restore(s);
@@ -354,6 +391,12 @@ static void abort_tips(uint8_t mask)
             tapster_hal_pin_button(B->tips[i].play, false);
             tips[i].ist = I_DONE;
             tips[i].ok = false;
+        }
+        if (disarm_state && (disarm_mask & (1u << i))) { // USBNIC
+            tapster_hal_pin_button(B->tips[i].on, false);
+            disarm_mask &= (uint8_t)~(1u << i);
+            if (!disarm_mask)
+                disarm_state = 0;
         }
     }
 }
@@ -451,6 +494,7 @@ static uint8_t cmd_tip_init(const uint8_t *m)
 
     uint64_t now = tapster_hal_now_us();
     init_active = true;
+    init_web = web_cmd; // USBNIC
     init_mask = mask;
     init_seq = m[1];
     for (int i = 0; i < B->ntips; i++) {
@@ -602,9 +646,15 @@ static void handle_msg(const uint8_t *m)
     case TP_CMD_PULSE:
         st = cmd_pulse(m);
         break;
-    case TP_CMD_ABORT:
-        abort_tips(m[2] ? m[2] : (uint8_t)((1u << B->ntips) - 1));
+    case TP_CMD_ABORT: {
+        uint8_t mask = m[2] ? m[2] : (uint8_t)((1u << B->ntips) - 1);
+        if (!web_cmd && (tapster_core_web_mask() & mask)) { // USBNIC: one owner at a time
+            st = TP_BUSY;
+            break;
+        }
+        abort_tips(mask);
         break;
+    }
     case TP_CMD_SET_LEVEL:
         st = cmd_set_level(m);
         break;
@@ -658,9 +708,99 @@ void tapster_core_disarm_for_reboot(void)
 
 bool tapster_core_reboot_pending(void) { return reboot_state != 0; }
 
+// ---- USBNIC: web actions ----------------------------------------------------
+
+uint8_t tapster_core_web_mask(void)
+{
+    uint8_t m = 0;
+    for (int j = 0; j < TP_MAX_TIPS; j++)
+        if (jobs[j].active && jobs[j].web)
+            m |= jobs[j].mask;
+    if (init_active && init_web)
+        m |= init_mask;
+    if (disarm_state)
+        m |= disarm_mask;
+    return m;
+}
+
+uint8_t tapster_core_web_pulse(uint8_t mask, uint32_t width_us, uint32_t period_us, uint8_t count)
+{
+    uint8_t m[TP_MSG_SIZE] = {TP_CMD_PULSE, 0, mask};
+    if (width_us % TP_PULSE_UNIT_US || period_us % TP_PULSE_UNIT_US ||
+        width_us / TP_PULSE_UNIT_US > 0xFFFF || period_us / TP_PULSE_UNIT_US > 0xFFFF)
+        return TP_BAD_ARG;
+    tp_put_u16(&m[3], (uint16_t)(width_us / TP_PULSE_UNIT_US));
+    tp_put_u16(&m[5], (uint16_t)(period_us / TP_PULSE_UNIT_US));
+    m[7] = count;
+    web_cmd = true;
+    uint8_t st = cmd_pulse(m);
+    web_cmd = false;
+    return st;
+}
+
+uint8_t tapster_core_web_init(uint8_t mask)
+{
+    uint8_t m[TP_MSG_SIZE] = {TP_CMD_TIP_INIT, 0, mask};
+    web_cmd = true;
+    uint8_t st = cmd_tip_init(m);
+    web_cmd = false;
+    return st;
+}
+
+// Never presses blind: with a readback line, ON is pressed only on a tip
+// that is playing (alive); a tip that is not is left as it is. Without
+// one, only on a tip that TIP_INIT armed.
+uint8_t tapster_core_web_disarm(uint8_t mask)
+{
+    if (!tip_valid_mask(mask))
+        return TP_BAD_ARG;
+    if (init_active || disarm_state || (tapster_core_busy_mask() & mask))
+        return TP_BUSY;
+    uint64_t now = tapster_hal_now_us();
+    disarm_mask = mask;
+    disarm_pressed = disarm_ok = 0;
+    for (int i = 0; i < B->ntips; i++) {
+        if (!(mask & (1u << i)))
+            continue;
+        bool rb = B->tips[i].mcu_pulse != TP_NO_PIN;
+        if (B->tips[i].on != TP_NO_PIN && (rb ? tip_alive(i, now) : tips[i].armed)) {
+            tapster_hal_pin_button(B->tips[i].on, true);
+            disarm_pressed |= 1u << i;
+        }
+    }
+    disarm_state = 1;
+    disarm_t = now;
+    return TP_OK;
+}
+
+void tapster_core_web_abort(void)
+{
+    uint8_t m = tapster_core_web_mask();
+    if (m)
+        abort_tips(m);
+}
+
+void tapster_core_web_status(tapster_web_status_t *s)
+{
+    s->pulsing = web_pulsing;
+    s->pulses = web_done;
+    s->last_width_us = last_width_us;
+    s->init_running = init_active && init_web;
+    s->disarm_running = disarm_state != 0;
+    s->disarm_pressed = disarm_pressed;
+    s->disarm_ok = disarm_ok;
+    s->init_ok = s->init_verified = 0;
+    for (int i = 0; i < B->ntips; i++) {
+        if (tips[i].ok)
+            s->init_ok |= 1u << i;
+        if (tips[i].verified)
+            s->init_verified |= 1u << i;
+    }
+}
+
 bool tapster_core_active(void)
 {
-    if (tapster_core_busy_mask() || init_active || reboot_state)
+    if (tapster_core_busy_mask() || init_active || reboot_state || disarm_state)
         return true;
     for (int i = 0; i < B->ntips; i++)
         if (tips[i].manual_high)
@@ -743,7 +883,8 @@ void tapster_core_poll(void)
                     a[2] |= 1u << i;
             }
             init_active = false;
-            event(TP_EV_INIT_DONE, init_seq, TP_EVMASK_INIT_DONE, a, 3);
+            if (!init_web) // USBNIC: a web arm reads the result from tips[]
+                event(TP_EV_INIT_DONE, init_seq, TP_EVMASK_INIT_DONE, a, 3);
         }
     }
 
@@ -757,6 +898,24 @@ void tapster_core_poll(void)
             uint8_t a[2] = {(uint8_t)(1u << i), TP_SAFETY_MAX_PRESS};
             event(TP_EV_SAFETY, 0, TP_EVMASK_SAFETY, a, 2);
         }
+    }
+
+    // USBNIC: web disarm: release ON after press_ms, then check the tip stopped
+    if (disarm_state == 1 && now - disarm_t >= ms(tips[0].press_ms)) {
+        for (int i = 0; i < B->ntips; i++)
+            if (disarm_pressed & (1u << i))
+                tapster_hal_pin_button(B->tips[i].on, false);
+        disarm_state = 2;
+        disarm_t = now;
+    } else if (disarm_state == 2 && now - disarm_t >= ms(CHECK_TIME_MS)) {
+        for (int i = 0; i < B->ntips; i++) {
+            if (!(disarm_mask & (1u << i)))
+                continue;
+            tips[i].armed = false;
+            if (!tip_alive(i, now))
+                disarm_ok |= 1u << i;
+        }
+        disarm_state = 0;
     }
 
     // BOOTLOADER: release the ON presses, wait, reboot

@@ -136,6 +136,10 @@ bool port_alarm_init(port_alarm_cb_t cb) {
     return true;
 }
 
+/* A callback must tolerate a spurious call: if the target is reached
+ * between writing the alarm and the "already past" check, the alarm fires
+ * and the interrupt is forced as well, so the callback runs twice. The
+ * tapster core does (it re-reads the time and acts only on due edges). */
 void USBNIC_RAMFUNC(port_alarm_arm)(uint64_t at_us) {
     uint32_t bit = 1u << alarm_num;
     TIMER->alarm[alarm_num] = (uint32_t)at_us;      /* arms it */

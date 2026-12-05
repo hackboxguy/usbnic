@@ -47,10 +47,12 @@ int main(void) {
     const usbnic_usb_function_t *ncm_only[] = {&usbnic_ncm_function};
 
     /* network only: byte-identical, PID 0x4001 */
-    CHECK_EQ_INT(usb_layout_build(ncm_only, 1, 100, cfg, sizeof cfg, &l), USB_LAYOUT_OK);
+    CHECK_EQ_INT(usb_layout_build(ncm_only, 1, cfg, sizeof cfg, &l), USB_LAYOUT_OK);
     CHECK_EQ_INT(l.cfg_len, sizeof golden_cfg);
     CHECK(memcmp(cfg, golden_cfg, sizeof golden_cfg) == 0);
     CHECK_EQ_INT(l.pid, 0x4001);
+    CHECK_EQ_INT(l.bcd_device, 0x0100);
+    CHECK_EQ_INT(l.max_power_ma, 100);
     CHECK_EQ_STR(l.layout, "ncm");
     CHECK_EQ_INT(l.itf_total, 2);
     CHECK_EQ_INT(l.str_total, USB_LAYOUT_CORE_STRINGS);
@@ -58,9 +60,11 @@ int main(void) {
 
     /* network + tapster HID: numbered after the network function */
     const usbnic_usb_function_t *with_hid[] = {&usbnic_ncm_function, &hid_fn};
-    CHECK_EQ_INT(usb_layout_build(with_hid, 2, 100, cfg, sizeof cfg, &l), USB_LAYOUT_OK);
+    CHECK_EQ_INT(usb_layout_build(with_hid, 2, cfg, sizeof cfg, &l), USB_LAYOUT_OK);
     CHECK_EQ_STR(l.layout, "ncm+tapster-hid");
     CHECK_EQ_INT(l.pid, 0x4002);
+    CHECK_EQ_INT(l.max_power_ma, 250);
+    CHECK_EQ_INT(cfg[8], 125);                              /* bMaxPower, 2 mA units */
     CHECK_EQ_INT(l.cfg_len, 94 + 32);
     CHECK_EQ_INT(cfg[2] | cfg[3] << 8, 94 + 32);            /* wTotalLength */
     CHECK_EQ_INT(cfg[4], 3);                                /* bNumInterfaces */
@@ -76,24 +80,24 @@ int main(void) {
 
     /* errors */
     const usbnic_usb_function_t *unknown[] = {&usbnic_ncm_function, &other_fn};
-    CHECK_EQ_INT(usb_layout_build(unknown, 2, 100, cfg, sizeof cfg, &l), USB_LAYOUT_UNKNOWN);
+    CHECK_EQ_INT(usb_layout_build(unknown, 2, cfg, sizeof cfg, &l), USB_LAYOUT_UNKNOWN);
     const usbnic_usb_function_t *bad[] = {&usbnic_ncm_function, &no_desc_fn};
-    CHECK_EQ_INT(usb_layout_build(bad, 2, 100, cfg, sizeof cfg, &l), USB_LAYOUT_BAD_FUNCTION);
+    CHECK_EQ_INT(usb_layout_build(bad, 2, cfg, sizeof cfg, &l), USB_LAYOUT_BAD_FUNCTION);
     const usbnic_usb_function_t *greedy[] = {&usbnic_ncm_function, &greedy_fn};
-    CHECK_EQ_INT(usb_layout_build(greedy, 2, 100, cfg, sizeof cfg, &l), USB_LAYOUT_BAD_FUNCTION);
+    CHECK_EQ_INT(usb_layout_build(greedy, 2, cfg, sizeof cfg, &l), USB_LAYOUT_BAD_FUNCTION);
     /* 2 + 3 x 4 = 14 endpoint numbers: the most the limits allow, still <= 15 */
     const usbnic_usb_function_t *most[] = {&usbnic_ncm_function, &full_fn, &full_fn, &full_fn};
-    CHECK_EQ_INT(usb_layout_build(most, 4, 100, cfg, sizeof cfg, &l), USB_LAYOUT_UNKNOWN);
+    CHECK_EQ_INT(usb_layout_build(most, 4, cfg, sizeof cfg, &l), USB_LAYOUT_UNKNOWN);
     CHECK_EQ_INT(l.alloc[3].ep[3], 14);
     const usbnic_usb_function_t *five[] = {&usbnic_ncm_function, &hid_fn, &hid_fn, &hid_fn, &hid_fn};
-    CHECK_EQ_INT(usb_layout_build(five, 5, 100, cfg, sizeof cfg, &l), USB_LAYOUT_TOO_MANY_FUNCTIONS);
-    CHECK_EQ_INT(usb_layout_build(five, 0, 100, cfg, sizeof cfg, &l), USB_LAYOUT_TOO_MANY_FUNCTIONS);
+    CHECK_EQ_INT(usb_layout_build(five, 5, cfg, sizeof cfg, &l), USB_LAYOUT_TOO_MANY_FUNCTIONS);
+    CHECK_EQ_INT(usb_layout_build(five, 0, cfg, sizeof cfg, &l), USB_LAYOUT_TOO_MANY_FUNCTIONS);
 
     /* every buffer size: exact-size heap buffers, so ASan catches any write
      * past the end; only sizes >= the descriptor succeed */
     for (unsigned max = 0; max <= 140; max++) {
         uint8_t *b = malloc(max ? max : 1);
-        usb_layout_err_t e = usb_layout_build(with_hid, 2, 100, b, (uint16_t)max, &l);
+        usb_layout_err_t e = usb_layout_build(with_hid, 2, b, (uint16_t)max, &l);
         CHECK(max >= 126 ? e == USB_LAYOUT_OK : e == USB_LAYOUT_NO_ROOM);
         free(b);
     }

@@ -75,5 +75,5 @@ The renamed device (strings `usbnic`, `usbnic probe`, per-device `/30`, MS OS 2.
 
 T-items the checklist's PowerShell block could not reach in this run (it selected the adapter by a description that no longer matched; fixed since) are recorded as "per owner: pass".
 
-**First plug takes about 30 s.** On each PC the first plug of each dongle took about 30 s from yellow to green; every replug was immediate. Windows sets the device up once when it sees new identity data: here the changed strings, `bcdDevice` and MS OS 2.0 set. Open question: whether a new `bcdDevice` alone (a new firmware major.minor, `bcdDevice` follows the version) triggers it again.
+**First plug takes about 30 s.** On each PC the first plug of each dongle took about 30 s from yellow to green; every replug was immediate. Windows sets the device up once when it sees new identity data: here the changed strings, `bcdDevice` and MS OS 2.0 set. Open question: whether a new `bcdDevice` alone triggers it again. Since phase 2b `bcdDevice` no longer follows the firmware version: it is fixed per USB layout (`0x0100`), so a firmware update keeps the identity Windows has seen.
 

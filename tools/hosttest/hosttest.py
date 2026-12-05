@@ -21,6 +21,7 @@ import json
 import os
 import random
 import re
+import select
 import socket
 import statistics
 import struct
@@ -472,9 +473,42 @@ def tapster_pins_safe(p):
             and p.get("on") == "released" and p.get("play") == "released")
 
 
-def test_tapster(rep, ip, info):
-    """tapster (step 2): state in /api/info and the HID interface next to NCM.
-    The protocol itself is tested with the tapster host tool (plan 8)."""
+class TapsterHid:
+    """Minimal tapster protocol client on /dev/hidrawN (root): 64-byte reports
+    of 8-byte messages [op, seq, args...]; responses are op | 0x80."""
+
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self.seq = 0x40
+
+    def close(self):
+        os.close(self.fd)
+
+    def cmd(self, op, args=b"", timeout=1.0):
+        """Send one command, return its response status byte (None on timeout)."""
+        self.seq = (self.seq + 1) & 0xFF
+        m = bytes([op, self.seq]) + bytes(args)
+        os.write(self.fd, b"\x00" + m.ljust(64, b"\x00"))      # report id 0 + 64 bytes
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.05)
+            if not r:
+                continue
+            rep = os.read(self.fd, 64)
+            for k in range(0, len(rep) - 7, 8):
+                if rep[k] == (op | 0x80) and rep[k + 1] == self.seq:
+                    return rep[k + 2]
+        return None
+
+
+TP_OK, TP_BUSY = 0, 3
+
+
+def test_tapster(rep, ip, info, token=None):
+    """tapster: state in /api/info, the HID interface next to NCM, the web
+    actions (tap, repeat, stop; arm/disarm only with a tip: not run here) and
+    one owner at a time between web and HID. The full protocol is tested with
+    the tapster host tool (plan 8)."""
     rep.section("tapster (HID function, state in /api/info)")
     a = info.get("app", {})
     rep.check("pulse timer claimed, one tip, nothing driven at rest",
@@ -503,6 +537,96 @@ def test_tapster(rep, ip, info):
     j = json.loads(b) if s == 200 else {}
     rep.check("USB event latency in /api/info", "usb_evt_lat_max_us" in j and len(j.get("usb_evt_lat_hist", [])) == 4,
               f"max {j.get('usb_evt_lat_max_us')} us, hist {j.get('usb_evt_lat_hist')}")
+    if token:
+        test_tapster_web(rep, ip, token, "/dev/" + os.path.basename(hidraw[0]) if hidraw else None)
+
+
+def test_tapster_web(rep, ip, token, hidraw):
+    rep.section("tapster web actions (tip unpowered: tap/repeat only; no arm/disarm)")
+    T = {TOKEN_HEADER: token, "Content-Type": "application/x-www-form-urlencoded"}
+
+    def start(action, params=""):
+        s, _, b = req(ip, "POST", f"/api/action/{action}", headers=T, body=params.encode())
+        return s, (json.loads(b) if b.startswith(b"{") else {})
+
+    def app():
+        return get_info(ip)["app"]
+
+    s, _, b = req(ip, "GET", "/api/actions")
+    ids = {a["id"] for a in json.loads(b).get("actions", [])} if s == 200 else set()
+    rep.check("actions tapster.tap, .repeat, .arm, .disarm listed",
+              {"tapster.tap", "tapster.repeat", "tapster.arm", "tapster.disarm"} <= ids, ", ".join(sorted(ids)))
+    s, _, _ = req(ip, "POST", "/api/action/tapster.tap", body=b"width_ms=30",
+                  headers={"Content-Type": "application/x-www-form-urlencoded"})
+    rep.check("tapster.tap without token -> 403", s == 403, str(s))
+    bad = [("tapster.tap", "width_ms=abc"), ("tapster.tap", "width_ms=0"), ("tapster.tap", "width_ms=6553.6"),
+           ("tapster.tap", "width_ms=20.55"), ("tapster.repeat", "width_ms=50&period_ms=50"),
+           ("tapster.repeat", "width_ms=20&period_ms=100&count=256")]
+    got = [start(a, p)[0] for a, p in bad]
+    rep.check("bad parameters -> 400 (width, period <= width, count, 0.1 ms steps)", got == [400] * len(bad), str(got))
+
+    s, j = start("tapster.tap", "width_ms=30")
+    jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
+    a = app()
+    rep.check("tap 30 ms: job PASS, measured width 30 ms +-100 us, 1 pulse",
+              jr.get("pass") is True and abs(a.get("last_width_us", 0) - 30000) <= 100 and a.get("pulses") == 1,
+              f"{jr.get('message')}, last_width_us {a.get('last_width_us')}")
+
+    t0 = time.time()
+    s, j = start("tapster.repeat", "width_ms=20&period_ms=100&count=5")
+    jr = wait_job(ip, j.get("job"), 5) if s == 200 else {}
+    dt = time.time() - t0
+    a = app()
+    rep.check("repeat 5 x 20 ms / 100 ms: ends by itself, PASS, 5 pulses, width 20 ms +-100 us",
+              jr.get("pass") is True and a.get("pulses") == 5 and abs(a.get("last_width_us", 0) - 20000) <= 100
+              and 0.42 <= dt < 2.0, f"{jr.get('message')} in {dt:.2f} s")
+    rep.check("after the train: nobody owns the tip, pins safe",
+              a.get("owner") == "none" and a.get("active") is False and tapster_pins_safe(a.get("pins", {})),
+              f"owner {a.get('owner')}")
+
+    s, j = start("tapster.repeat", "width_ms=20&period_ms=40&count=0")
+    time.sleep(0.3)
+    a = app()
+    running = s == 200 and a.get("owner") == "web" and a.get("active") is True
+    s2, j2 = start("tapster.tap", "width_ms=30")
+    rep.check("endless train running, owned by web; a second start -> 409 (one job)",
+              running and s2 == 409, f"owner {a.get('owner')}, second start {s2}")
+    if hidraw:
+        h = TapsterHid(hidraw)
+        try:
+            pulse = bytes([0x01]) + (100).to_bytes(2, "little") + (0).to_bytes(2, "little") + bytes([1])
+            st_p = h.cmd(0x20, pulse)
+            st_a = h.cmd(0x21, b"\x00")
+            rep.check("HID PULSE and ABORT during the web train -> TP_BUSY", st_p == TP_BUSY and st_a == TP_BUSY,
+                      f"PULSE {st_p}, ABORT {st_a}")
+        finally:
+            h.close()
+    s, _, _ = req(ip, "POST", "/api/job/cancel", headers=T)
+    a = app()
+    jr = wait_job(ip, j.get("job"), 3)
+    p = a.get("pins", {}).get("pulse", {})
+    rep.check("cancel: tip released at once (next /api/info: not active, pulse out 0), job failed 'cancelled'",
+              a.get("active") is False and p.get("out") == 0 and jr.get("pass") is False
+              and "cancel" in (jr.get("message") or ""), f"active {a.get('active')} out {p.get('out')}, {jr.get('message')}")
+
+    if hidraw:
+        h = TapsterHid(hidraw)
+        try:
+            train = bytes([0x01]) + (100).to_bytes(2, "little") + (400).to_bytes(2, "little") + bytes([0])
+            st = h.cmd(0x20, train)                       # HID endless train: 10 ms every 40 ms
+            time.sleep(0.2)
+            a = app()
+            s, _ = start("tapster.tap", "width_ms=30")
+            rep.check("HID train running: owner hid, web tap -> 409",
+                      st == TP_OK and a.get("owner") == "hid" and s == 409, f"HID PULSE {st}, owner {a.get('owner')}, web {s}")
+            st = h.cmd(0x21, b"\x00")
+            time.sleep(0.1)
+            a = app()
+            rep.check("HID ABORT releases; owner none", st == TP_OK and a.get("owner") == "none"
+                      and tapster_pins_safe(a.get("pins", {})), f"ABORT {st}, owner {a.get('owner')}")
+        finally:
+            h.close()
+    print("  INFO  tapster.arm / tapster.disarm not run (they press the clicker's buttons; tip tests on the bench)")
 
 
 def test_wsled(rep, ip, token):
@@ -910,7 +1034,7 @@ def main():
             elif app == "wsled":
                 test_wsled(rep, a.ip, token)
             elif app == "tapster":
-                test_tapster(rep, a.ip, info)
+                test_tapster(rep, a.ip, info, token)
             else:
                 print(f"  SKIP  app tests (no tests for app '{app}')")
             mp.mark("actions")

@@ -66,7 +66,8 @@ port_pin_state_t port_pin_state(unsigned pin);
 
 /* ---- one-shot alarm (microsecond timer, interrupt callback) ----
  * cb runs in interrupt context: define it USBNIC_RAMFUNC, keep it short,
- * no LOG() (dropped there). One alarm per image. */
+ * no LOG() (dropped there). One alarm per image. cb may be called once more
+ * than armed (a target reached while arming): it must check what is due. */
 typedef void (*port_alarm_cb_t)(void);
 bool port_alarm_init(port_alarm_cb_t cb);   /* false if no hardware alarm is free */
 void port_alarm_arm(uint64_t at_us);        /* port_time_us64() time; replaces the target;

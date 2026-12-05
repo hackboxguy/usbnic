@@ -1,6 +1,6 @@
 # Windows checklist (T1–T11)
 
-A manual run on a Windows 10 (2004+) or 11 PC as a **normal user**. Do it per release, and after any change the host can see on USB (IDs, strings, descriptors, NTB profiles, addressing). The release gate is a **managed** PC (endpoint security, VPN). A home PC result doesn't count for that.
+A manual run on a Windows 10 (2004+) or 11 PC as a **normal user**. Do it per release, and after any change the host can see on USB (IDs, `bcdDevice`, strings, descriptors, NTB profiles, addressing). The release gate is a **managed** PC (endpoint security, VPN). A home PC result doesn't count for that.
 
 Phase 2 image: `probe`, names `probe.usb` and `probe-xxxx.local` (`xxxx` = last four hex digits of the USB serial number / UID). The address is per device, a `/30` from the chip ID: the PC's adapter gets `10.2xx.yyy.2`, the device is `10.2xx.yyy.1` (shown on the page and in `Get-NetIPAddress` below). USB strings: manufacturer `usbnic`, product `usbnic probe`, network interface `probe network` (Windows shows the adapter as "usbnic probe network").
 

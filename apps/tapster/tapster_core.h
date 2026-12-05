@@ -81,4 +81,23 @@ uint8_t tapster_core_armed_mask(void);
 void tapster_core_disarm_for_reboot(void);
 bool tapster_core_reboot_pending(void);
 
+// USBNIC: web actions (usbnic tapster.c), on the same pulse scheduler. One
+// owner at a time: tips driven by a web job are busy for HID commands
+// (PULSE, TIP_INIT, SET_LEVEL and ABORT answer TP_BUSY); the web side checks
+// tapster_core_active() before it starts. Web jobs send no HID events.
+// Return TP_OK or a TP_* status.
+uint8_t tapster_core_web_pulse(uint8_t mask, uint32_t width_us, uint32_t period_us, uint8_t count);
+uint8_t tapster_core_web_init(uint8_t mask);     // TIP_INIT
+uint8_t tapster_core_web_disarm(uint8_t mask);   // ON on a playing tip, then check
+void    tapster_core_web_abort(void);            // stop whatever the web started, now
+uint8_t tapster_core_web_mask(void);             // tips owned by the web side
+typedef struct {
+    bool     pulsing, init_running, disarm_running;
+    uint16_t pulses;           // finished by the current/last web pulse job
+    uint32_t last_width_us;    // last measured pulse width, any job
+    uint8_t  init_ok, init_verified;          // after TIP_INIT (masks)
+    uint8_t  disarm_pressed, disarm_ok;       // ON pressed; stopped after it
+} tapster_web_status_t;
+void tapster_core_web_status(tapster_web_status_t *s);
+
 #endif // TAPSTER_CORE_H

@@ -20,7 +20,7 @@ typedef struct {
     usbnic_usb_alloc_t alloc[USBNIC_USB_MAX_FUNCTIONS];
     uint8_t  itf_total, str_total;                       /* str_total: highest index + 1 */
     uint16_t cfg_len;
-    uint16_t pid;                                        /* from the layout table */
+    uint16_t pid, bcd_device, max_power_ma;              /* from the layout table */
     char     layout[64];                                 /* "ncm+tapster-hid" */
 } usb_layout_t;
 
@@ -33,18 +33,21 @@ typedef enum {
     USB_LAYOUT_UNKNOWN,           /* no product ID for this combination of functions */
 } usb_layout_err_t;
 
-/* Build the configuration descriptor (configuration 1, bus powered,
- * max_power_ma) for fns[0..n-1] into cfg. fns[0] must be the network
+/* Build the configuration descriptor (configuration 1, bus powered, the
+ * layout's max power) for fns[0..n-1] into cfg. fns[0] must be the network
  * function. On error, *out is partly filled and cfg must not be used. */
 usb_layout_err_t usb_layout_build(const usbnic_usb_function_t *const *fns, unsigned n,
-                                  uint16_t max_power_ma, uint8_t *cfg, uint16_t cfg_max,
-                                  usb_layout_t *out);
+                                  uint8_t *cfg, uint16_t cfg_max, usb_layout_t *out);
 const char *usb_layout_err_str(usb_layout_err_t e);
 
 /* The function and string index for string descriptor index i (>= core strings). */
 const char *usb_layout_string(const usb_layout_t *l, unsigned i);
 
-/* Product ID per layout (test IDs until pid.codes; plan 7.1): 0 if unknown. */
-uint16_t usb_layout_pid(const char *layout);
+/* Per-layout USB identity (test IDs until pid.codes; plan 7.1); NULL if unknown. */
+typedef struct {
+    const char *layout;
+    uint16_t pid, bcd_device, max_power_ma;
+} usb_layout_info_t;
+const usb_layout_info_t *usb_layout_info(const char *layout);
 
 #endif

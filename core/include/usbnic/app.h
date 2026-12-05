@@ -59,6 +59,11 @@ typedef struct {
      * for none (usbnic/usb.h). Read once at boot, before USB starts. */
     const usbnic_usb_function_t *const *usb_functions;
     void (*on_usb)(usbnic_usb_event_t e);   /* USB bus events (above) */
+    /* Watchdog timeout in ms, 0 = the core's default (2000). An app that
+     * drives hardware which must not stay on if the loop hangs sets it
+     * shorter; the longest main-loop pass (a flight-recorder write, /api/info
+     * loop_max_us) is ~160 ms, so not below ~500. */
+    uint16_t watchdog_ms;
 } usbnic_app_t;                             /* any callback/pointer may be NULL */
 
 extern const usbnic_app_t usbnic_app;      /* defined by the app */

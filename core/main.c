@@ -106,7 +106,7 @@ int main(void) {
         g_ids.mac_host[0], g_ids.mac_host[1], g_ids.mac_host[2], g_ids.mac_host[3],
         g_ids.mac_host[4], g_ids.mac_host[5]);
 
-    port_watchdog_start(PROBE_WATCHDOG_MS);
+    port_watchdog_start(usbnic_app.watchdog_ms ? usbnic_app.watchdog_ms : PROBE_WATCHDOG_MS);
     uint32_t t_prev = port_time_us(), loops = 0, t_sec = t_prev;
     for (;;) {
         uint32_t t0 = port_time_us();

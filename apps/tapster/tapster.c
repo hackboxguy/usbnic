@@ -17,6 +17,8 @@
  *  - While the tip is driven, usbnic_set_busy(): no flash writes (interrupts
  *    off for 100-250 ms would lengthen a pulse).
  */
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "tusb.h"
@@ -93,6 +95,8 @@ void tapster_hal_reboot_bootloader(void) {
     else usbnic_request_bootloader();
 }
 
+/* A spurious call (port.h) is harmless: the core re-reads the time and
+ * switches only edges that are due. */
 static void TP_RAMFUNC(alarm_fire)(void) { tapster_core_timer_fire(); }
 
 /* ---- busy rule ----
@@ -204,6 +208,137 @@ void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_
     hid_send();
 }
 
+/* ---- web actions (step 3) ----
+ * tapster.tap (width_ms), tapster.repeat (width_ms, period_ms, count; 0 =
+ * until cancelled), tapster.arm, tapster.disarm. They run on the core's
+ * pulse scheduler. One owner at a time: while the HID side drives the tip a
+ * start answers 409; while a web job runs, HID commands on the tip answer
+ * TP_BUSY (tapster_core.h). A job ends by itself when its train or arm/disarm
+ * sequence ends; cancel releases the tip at once; link down cancels it
+ * (app.h link policy). */
+
+static enum { WJ_NONE, WJ_PULSE, WJ_ARM, WJ_DISARM } wj;
+static uint8_t wj_count;
+
+/* "50" or "50.5": ms in 0.1 ms steps (the core's pulse unit), into tenths */
+static bool parse_tenths(const char *s, uint32_t lo, uint32_t hi, uint32_t *out) {
+    char *end;
+    if (!*s || *s < '0' || *s > '9') return false;
+    unsigned long v = strtoul(s, &end, 10) * 10;
+    if (*end == '.' && end[1] >= '0' && end[1] <= '9' && !end[2]) v += (unsigned long)(end[1] - '0');
+    else if (*end) return false;
+    if (v < lo || v > hi) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+static int status_http(uint8_t st) {
+    return st == TP_OK ? 0 : st == TP_BUSY || st == TP_BAD_STATE ? 409 : 400;
+}
+
+#define MAX_TENTHS 65535u               /* 6553.5 ms: the protocol's 16-bit pulse fields */
+
+static int pulse_start(const usbnic_job_t *job, bool repeat) {
+    char v[16];
+    uint32_t width = 500, period = 0, count = 1;     /* 50 ms */
+    if (usbnic_job_param(job, "width_ms", v, sizeof v) && !parse_tenths(v, 1, MAX_TENTHS, &width)) return 400;
+    if (repeat) {
+        period = 2000;                               /* 200 ms */
+        count = 10;
+        if (usbnic_job_param(job, "period_ms", v, sizeof v) && !parse_tenths(v, 2, MAX_TENTHS, &period))
+            return 400;
+        if (usbnic_job_param(job, "count", v, sizeof v)) {
+            char *end;
+            unsigned long c = strtoul(v, &end, 10);
+            if (!*v || *end || c > 255) return 400;
+            count = (uint32_t)c;
+        }
+        if (period <= width) return 400;
+    }
+    if (tapster_core_active()) return 409;           /* the HID side owns the tip */
+    int e = status_http(tapster_core_web_pulse(1, width * 100, period * 100, (uint8_t)count));
+    if (e) return e;
+    wj = WJ_PULSE;
+    wj_count = (uint8_t)count;
+    usbnic_action_progress(0, count == 0 ? "until cancelled" : "pulsing");
+    return 0;
+}
+
+static int tap_start(const usbnic_job_t *job) { return pulse_start(job, false); }
+static int repeat_start(const usbnic_job_t *job) { return pulse_start(job, true); }
+
+static int arm_start(const usbnic_job_t *job) {
+    (void)job;
+    if (tapster_core_active()) return 409;
+    int e = status_http(tapster_core_web_init(1));
+    if (e) return e;
+    wj = WJ_ARM;
+    usbnic_action_progress(0, "arming (up to ~10 s)");
+    return 0;
+}
+
+static int disarm_start(const usbnic_job_t *job) {
+    (void)job;
+    if (tapster_core_active()) return 409;
+    int e = status_http(tapster_core_web_disarm(1));
+    if (e) return e;
+    wj = WJ_DISARM;
+    usbnic_action_progress(0, "disarming");
+    return 0;
+}
+
+static void web_cancel(void) {
+    tapster_core_web_abort();           /* pins released before this returns */
+    wj = WJ_NONE;
+}
+
+static void web_job_task(void) {
+    if (wj == WJ_NONE) return;
+    tapster_web_status_t ws;
+    tapster_core_web_status(&ws);
+    char msg[80];
+    switch (wj) {
+    case WJ_PULSE:
+        if (ws.pulsing) {
+            snprintf(msg, sizeof msg, "%u pulses", ws.pulses);
+            usbnic_action_progress(wj_count ? (uint8_t)(ws.pulses * 100u / wj_count) : 0, msg);
+            return;
+        }
+        snprintf(msg, sizeof msg, "%u pulse%s, last width %lu.%03lu ms", ws.pulses, ws.pulses == 1 ? "" : "s",
+                 (unsigned long)(ws.last_width_us / 1000), (unsigned long)(ws.last_width_us % 1000));
+        usbnic_action_done(ws.pulses == wj_count, msg);
+        break;
+    case WJ_ARM:
+        if (ws.init_running) return;
+        usbnic_action_done(ws.init_ok & 1, !(ws.init_ok & 1) ? "arm failed: the tip did not start playing"
+                                           : (ws.init_verified & 1) ? "armed (readback toggling)"
+                                                                    : "armed (not verified: no readback)");
+        break;
+    case WJ_DISARM:
+        if (ws.disarm_running) return;
+        usbnic_action_done(!(ws.disarm_pressed & 1) || (ws.disarm_ok & 1),
+                           !(ws.disarm_pressed & 1) ? "the tip was not playing: nothing pressed"
+                           : (ws.disarm_ok & 1)     ? "disarmed (tip stopped)"
+                                                    : "ON pressed, but the tip is still playing");
+        break;
+    default:
+        break;
+    }
+    wj = WJ_NONE;
+}
+
+static const usbnic_action_t act_tap = {
+    .id = "tapster.tap", .title = "Tap once (width_ms)", .start = tap_start, .cancel = web_cancel};
+static const usbnic_action_t act_repeat = {
+    .id = "tapster.repeat", .title = "Tap repeatedly (width_ms, period_ms, count; 0 = until stopped)",
+    .start = repeat_start, .cancel = web_cancel};
+static const usbnic_action_t act_arm = {
+    .id = "tapster.arm", .title = "Arm the tip (switch the clicker on and playing)", .start = arm_start,
+    .cancel = web_cancel};
+static const usbnic_action_t act_disarm = {
+    .id = "tapster.disarm", .title = "Disarm the tip (switch the clicker off)", .start = disarm_start,
+    .cancel = web_cancel};
+
 /* ---- app ---- */
 
 static void tapster_early_init(void) {
@@ -223,6 +358,10 @@ extern const unsigned tapster_files_count;
 
 static void tapster_init(void) {
     usbnic_http_static(tapster_files, tapster_files_count);
+    usbnic_action_register(&act_tap);
+    usbnic_action_register(&act_repeat);
+    usbnic_action_register(&act_arm);
+    usbnic_action_register(&act_disarm);
     if (!st.alarm_ok) LOG("tapster: no hardware alarm free: pulses will not run");
     LOG("tapster: tip 0 pulse GP%d on GP%d play GP%d readback GP%d, probe GP%d", USBNIC_TAPSTER_PULSE,
         USBNIC_TAPSTER_ON, USBNIC_TAPSTER_PLAY, USBNIC_TAPSTER_READBACK, USBNIC_TAPSTER_PROBE);
@@ -230,6 +369,7 @@ static void tapster_init(void) {
 
 static void tapster_task(void) {
     tapster_core_poll();
+    web_job_task();
     hid_send();
     update_busy();
 }
@@ -262,6 +402,7 @@ static const char *button_state(unsigned pin) {
  * (ON pressed on armed tips for press_ms, released, 200 ms). Bounded, in
  * case press_ms was set long; the lines are released at the end anyway. */
 static void tapster_shutdown(void) {
+    /* feeds the watchdog itself: the disarm takes press_ms + 200 ms */
     st.in_shutdown = true;
     tapster_core_disarm_for_reboot();   /* no-op if the HID command started it */
     uint32_t t0 = port_time_ms();
@@ -290,6 +431,12 @@ static void tapster_info(json_t *j) {
     json_bool(j, "alarm_ok", st.alarm_ok);
     json_u32(j, "hid_out", st.hid_out);
     json_u32(j, "hid_in", st.hid_in);
+    uint8_t web = tapster_core_web_mask();
+    json_str(j, "owner", web ? "web" : tapster_core_active() ? "hid" : "none");
+    tapster_web_status_t ws;
+    tapster_core_web_status(&ws);
+    json_u32(j, "pulses", ws.pulses);                   /* the current/last web train */
+    json_u32(j, "last_width_us", ws.last_width_us);     /* measured, any job */
     json_obj(j, "pins");                        /* tip 0 and the probe output */
     pin_push_pull(j, "pulse", USBNIC_TAPSTER_PULSE);
     json_str(j, "on", button_state(USBNIC_TAPSTER_ON));
@@ -308,4 +455,5 @@ const usbnic_app_t usbnic_app = {
     .info_json = tapster_info,
     .usb_functions = usb_functions,
     .on_usb = tapster_on_usb,
+    .watchdog_ms = 500,                 /* as the original: a hung loop must not hold a touch */
 };

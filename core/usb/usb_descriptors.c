@@ -62,13 +62,13 @@ void usbnic_usb_init(void) {
         if (n == USBNIC_USB_MAX_FUNCTIONS) { n++; break; }
         fns[n++] = *f;
     }
-    usb_layout_err_t e = usb_layout_build(fns, n, 100, cfg_desc, sizeof cfg_desc, &layout);
+    usb_layout_err_t e = usb_layout_build(fns, n, cfg_desc, sizeof cfg_desc, &layout);
     if (e != USB_LAYOUT_OK) {
         /* never enumerate a half-built device: fall back to the network
          * function alone, so the page and the log still say why */
         LOG("usb: layout with the app's functions failed (%s): network function only",
             usb_layout_err_str(e));
-        usb_layout_build(fns, 1, 100, cfg_desc, sizeof cfg_desc, &layout);
+        usb_layout_build(fns, 1, cfg_desc, sizeof cfg_desc, &layout);
     }
     LOG("usb: layout %s, PID %04x, %u interfaces, config %u bytes", layout.layout, layout.pid,
         layout.itf_total, layout.cfg_len);
@@ -100,7 +100,7 @@ static tusb_desc_device_t desc_device = {
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
     .idVendor           = USBNIC_USB_VID,
     .idProduct          = 0,                     /* from the layout */
-    .bcdDevice          = USBNIC_BCD_DEVICE,   /* firmware major.minor */
+    .bcdDevice          = 0,                   /* from the layout, not the version */
     .iManufacturer      = STRID_MANUFACTURER,
     .iProduct           = STRID_PRODUCT,
     .iSerialNumber      = STRID_SERIAL,
@@ -109,6 +109,7 @@ static tusb_desc_device_t desc_device = {
 
 uint8_t const *tud_descriptor_device_cb(void) {
     desc_device.idProduct = layout.pid;
+    desc_device.bcdDevice = layout.bcd_device;
     return (uint8_t const *)&desc_device;
 }
 

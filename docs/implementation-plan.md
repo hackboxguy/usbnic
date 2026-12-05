@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 7, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 8, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -571,3 +571,8 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - §8: new phase 2b, the `tapster` app (touch pulses from the web UI), with the safety rules taken from the tapster project. §10 decision 15: composite device with HID, code brought in under Apache-2.0, four steps.
 - §10 decision 16: USB strings accepted; the test VID/PID stays through phase 2.
 - §3: measured RAM after the diet recorded (76 KB static, 20 KB lwIP heap); the phase 8 acceptance is ≥ 40 KB free for an app.
+
+**Revision 8 (2026-12-05)**
+
+- Phase 2 closed. Linux acceptance on both chips, two devices at once behind one hub. The owner's runs of the final image (renamed device, per-device `/30`, MS OS 2.0 set without the GUID property) on the home PC, the managed PC and an Android phone, with both boards: page, download, upload and CSRF self-test pass. On Windows the first plug of each device takes about 30 s until the lease (one-time device setup); every replug is immediate. On the phone the page opens with Wi-Fi and mobile data off, as before (§7.4).
+- Phase 2b in progress: step 1 (apps may add USB functions) is in; step 2 (HID parity) is being tested. `wsled` is frozen at its first version at the owner's request; it has not driven a real strip.

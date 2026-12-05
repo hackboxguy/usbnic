@@ -13,8 +13,8 @@
 #include "lwip/init.h"
 #include "lwip/pbuf.h"
 #include "netif/ethernet.h"
-#include "pico/stdlib.h"
 #include "tusb.h"
+#include "usbnic/port.h"
 #include "class/cdc/cdc.h"
 #include "class/net/ncm.h"
 #include "class/net/net_device.h"
@@ -80,7 +80,7 @@ static err_t linkoutput_fn(struct netif *netif, struct pbuf *p) {
      * frame of a long download went through the queue at 290 KB/s, because
      * TCP kept it from ever emptying (phase 2: one /api/info poll per second
      * during a download was enough). */
-    uint32_t t0 = time_us_32();
+    uint32_t t0 = port_time_us();
     for (;;) {
         txq_drain();
         if (txq_count == 0 && tud_network_can_xmit(p->tot_len)) {
@@ -88,7 +88,7 @@ static err_t linkoutput_fn(struct netif *netif, struct pbuf *p) {
             g_stats.tx_pkts++;
             return ERR_OK;
         }
-        if (time_us_32() - t0 >= 5000) break;
+        if (port_time_us() - t0 >= 5000) break;
         tud_task();
     }
     g_stats.txq_spills++;
@@ -203,7 +203,7 @@ void ncm_profile_init(void) {
  * the parameter block. If it doesn't within 2.5 s, re-enumerate with the
  * next profile. */
 void ncm_profile_task(void) {
-    uint32_t now = to_ms_since_boot(get_absolute_time());
+    uint32_t now = port_time_ms();
     if (reconnect_at_ms && (int32_t)(now - reconnect_at_ms) >= 0) {
         reconnect_at_ms = 0;
         LOG("ncm: reconnecting with profile %s", g_ncm_profile_name);
@@ -242,7 +242,7 @@ void probe_ncm_req_cb(uint8_t req, uint16_t wValue, uint16_t wLength, bool ok) {
         if (names[i].r == req) n = names[i].n;
     if (req < 0xF0) { if (ok) g_stats.ncm_req_ok++; else g_stats.ncm_req_stall++; }
     if (req == 0x80) {
-        ntbp_at_ms = to_ms_since_boot(get_absolute_time());
+        ntbp_at_ms = port_time_ms();
         ntbp_waiting = true;
     } else if (req == 0xF1 && wValue == 1 && ntbp_waiting) {
         ntbp_waiting = false;

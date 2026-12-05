@@ -10,7 +10,7 @@ void core_api_init(void);        /* core routes; before the app's init() */
 void core_api_listen(void);      /* after the app's init(): start the server */
 void action_api_init(void);
 void action_task(void);          /* every main-loop pass, after the app's task() */
-void action_net_down(void);      /* link went down: abort the running job */
+void action_abort_job(const char *why);  /* cancel() the running job, end it as failed */
 
 void app_glue_init(void);        /* core routes, app init(), listen */
 void app_glue_task(void);        /* app task(), net state, actions */

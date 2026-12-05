@@ -2,11 +2,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "hardware/watchdog.h"
 #include "lwip/apps/mdns.h"
 #include "lwip/ip4_addr.h"
-#include "pico/rand.h"
-#include "pico/unique_id.h"
+#include "usbnic/port.h"
 
 #include "dhserver.h"
 #include "dns_own.h"
@@ -21,11 +19,9 @@ extern uint8_t tud_network_mac_address[6];
 probe_ids_t g_ids;
 
 void probe_ids_init(void) {
-    pico_unique_board_id_t id;
-    pico_get_unique_board_id(&id);
-    memcpy(g_ids.uid, id.id, 8);
+    port_unique_id(g_ids.uid);
     for (int i = 0; i < 8; i++) sprintf(&g_ids.uid_str[2 * i], "%02X", g_ids.uid[i]);
-    snprintf(g_ids.hostname, sizeof g_ids.hostname, PROBE_HOSTNAME_PREFIX "-%02x%02x",
+    snprintf(g_ids.hostname, sizeof g_ids.hostname, USBNIC_HOSTNAME_PREFIX "-%02x%02x",
              g_ids.uid[6], g_ids.uid[7]);
 
     /* MACs from the UID. Device (lwIP netif): locally administered 02:...
@@ -43,7 +39,7 @@ void probe_ids_init(void) {
     memcpy(g_ids.mac_host, mac, 6);
     memcpy(tud_network_mac_address, mac, 6);
 
-#if PROBE_FIXED_IP
+#if USBNIC_FIXED_IP
     IP4_ADDR((ip4_addr_t *)&g_ids.ip_dev, 192, 168, 7, 1);
     IP4_ADDR((ip4_addr_t *)&g_ids.ip_host, 192, 168, 7, 2);
     IP4_ADDR((ip4_addr_t *)&g_ids.netmask, 255, 255, 255, 0);
@@ -56,12 +52,12 @@ void probe_ids_init(void) {
     ip4addr_ntoa_r((ip4_addr_t *)&g_ids.ip_dev, g_ids.ip_str, sizeof g_ids.ip_str);
     ip4addr_ntoa_r((ip4_addr_t *)&g_ids.ip_host, g_ids.host_ip_str, sizeof g_ids.host_ip_str);
 
-    g_ids.nonce = get_rand_32();
+    g_ids.nonce = port_random32();
     snprintf(g_ids.nonce_str, sizeof g_ids.nonce_str, "%08lx", (unsigned long)g_ids.nonce);
     for (int i = 0; i < 4; i++)
-        snprintf(&g_ids.token[8 * i], 9, "%08lx", (unsigned long)get_rand_32());
+        snprintf(&g_ids.token[8 * i], 9, "%08lx", (unsigned long)port_random32());
 
-    g_ids.reset_reason = watchdog_enable_caused_reboot() ? "watchdog" : "power-on/run";
+    g_ids.reset_reason = port_reset_reason();
 }
 
 /* ---- DHCP: one entry, the host address; a router only for Android ---- */

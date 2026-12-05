@@ -7,17 +7,20 @@
  *   GET  /api/bbN.txt       flight-recorder slot N boots ago (from flash)
  *   POST /api/csrf-check    200 once the guard passed (the page's CSRF self-test)
  *   POST /api/bootsel       app shutdown(), then reboot into the UF2 bootloader
+ *   POST /api/diag/reset-max  restart the high-water marks in /api/info (tests
+ *                           measure the peak of one section at a time)
  *   actions and jobs: action.c
  *
  * The server checks Host on every request and token + Origin on every POST.
  */
+#include <malloc.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lwip/ip4_addr.h"
 #include "lwip/stats.h"
-#include "pico/stdlib.h"
 #include "tusb.h"
 
 #include "blackbox.h"
@@ -26,6 +29,7 @@
 #include "net_glue.h"
 #include "stats.h"
 #include "usbnic/app.h"
+#include "usbnic/port.h"
 #include "usbnic_config.h"
 #include "usbnic_version.h"
 #include "usbtrace.h"
@@ -50,8 +54,8 @@ static void get_session(usbnic_req_t *r) {
     usbnic_resp_printf(r, 200, "application/json",
         "{\"api\":%d,\"app\":\"%s\",\"token\":\"%s\",\"token_header\":\"%s\",\"host\":\"%s\","
         "\"alias\":\"%s\",\"ip\":\"%s\",\"variant\":\"%s\",\"nonce\":\"%s\",\"seen_from\":\"%s\"}",
-        USBNIC_API_VERSION, usbnic_app.name, g_ids.token, PROBE_TOKEN_HEADER, g_ids.hostname,
-        PROBE_DNS_ALIAS, g_ids.ip_str, PROBE_VARIANT_STR, g_ids.nonce_str, peer);
+        USBNIC_API_VERSION, usbnic_app.name, g_ids.token, USBNIC_TOKEN_HEADER, g_ids.hostname,
+        USBNIC_DNS_ALIAS, g_ids.ip_str, PROBE_VARIANT_STR, g_ids.nonce_str, peer);
 }
 
 /* ---- GET /api/info ---- */
@@ -69,7 +73,7 @@ static void info_core(json_t *j) {
     json_str(j, "host_ip", g_ids.host_ip_str);
     json_str(j, "nonce", g_ids.nonce_str);
     json_str(j, "reset_reason", g_ids.reset_reason);
-    json_u32(j, "uptime_s", to_ms_since_boot(get_absolute_time()) / 1000);
+    json_u32(j, "uptime_s", port_time_ms() / 1000);
     json_str(j, "net_state", net_state_name[usbnic_net_state()]);
     json_u32(j, "usb_config", g_stats.usb_config);
     json_bool(j, "mounted", tud_mounted());
@@ -101,6 +105,9 @@ static void info_core(json_t *j) {
     json_u32(j, "lwip_mem_used", lwip_stats.mem.used);
     json_u32(j, "lwip_mem_max", lwip_stats.mem.max);
     json_u32(j, "lwip_mem_avail", lwip_stats.mem.avail);
+    struct mallinfo mi = mallinfo();
+    json_u32(j, "heap_used", (uint32_t)mi.uordblks);     /* C heap (malloc) in use */
+    json_u32(j, "heap_arena", (uint32_t)mi.arena);       /* C heap taken from RAM: its high-water mark */
     json_u32(j, "csrf_ok", g_stats.csrf_ok);
     json_u32(j, "csrf_reject", g_stats.csrf_reject);
     json_u32(j, "txq_max", g_stats.txq_max);
@@ -118,6 +125,7 @@ static void info_core(json_t *j) {
     json_u32(j, "http_refused", g_http_stats.refused);
     json_u32(j, "http_host_reject", g_http_stats.host_reject);
     json_u32(j, "http_stalled", g_http_stats.stalled);
+    json_u32(j, "http_mem_waits", g_http_stats.mem_waits);
     json_bool(j, "app_busy", usbnic_app_busy());
 }
 
@@ -144,40 +152,68 @@ static void get_info(usbnic_req_t *r) {
 
 /* ---- GET /api/log, /api/bbN.txt ---- */
 
-static void get_log(usbnic_req_t *r) {
-    char *b = malloc(LOGRING_SIZE);
-    if (!b) { json_error(r, 503, "memory"); return; }
-    usbnic_resp_owned(r, 200, "text/plain; charset=utf-8", b, (uint32_t)logring_copy(b, LOGRING_SIZE));
+/* /api/log streams the ring without a copy: the request context holds the
+ * absolute log position where the response starts. Bytes overwritten while
+ * the download runs (a busy log, a slow client) are sent as '~'. */
+static size_t fill_log(usbnic_req_t *r, uint8_t *dst, size_t max, uint32_t off) {
+    uint32_t start = (uint32_t)(uintptr_t)usbnic_req_ctx(r);
+    size_t n = logring_read(start + off, (char *)dst, max);
+    if (n < max) memset(dst + n, '~', max - n);
+    return max;
 }
 
-/* flight-recorder slots are copied out of flash (bb0 may be rewritten while
- * sent), after a first line saying which boot and when the snapshot was taken */
-static struct { const char *data; char line[72]; uint32_t line_len; } bb_out;
+static void get_log(usbnic_req_t *r) {
+    uint32_t n = (uint32_t)logring_used();
+    usbnic_req_set_ctx(r, (void *)(uintptr_t)(logring_total() - n));
+    usbnic_resp_stream(r, 200, "text/plain; charset=utf-8", n, fill_log);
+}
+
+/* Flight-recorder slots are read from flash through the port, after a first
+ * line saying which boot and when the snapshot was taken. No shared state:
+ * the request context holds the slot number and boot session, and every
+ * fill reads the slot again, so concurrent downloads cannot mix. If the slot
+ * no longer holds that boot's snapshot (bb0 rewritten meanwhile), the rest
+ * is sent as spaces. */
+static int bb_line(char *line, size_t max, uint32_t sess, uint32_t up) {
+    return snprintf(line, max, "# flight recorder: boot session %lu, snapshot at %lu.%03lu s\n",
+                    (unsigned long)sess, (unsigned long)(up / 1000), (unsigned long)(up % 1000));
+}
+
+#define BB_CTX(n, sess) ((void *)(uintptr_t)(((sess) << 3) | (n)))
 
 static size_t fill_bb(usbnic_req_t *r, uint8_t *dst, size_t max, uint32_t off) {
-    (void)r;
-    size_t n = 0;
-    if (off < bb_out.line_len) {
-        n = bb_out.line_len - off < max ? bb_out.line_len - off : max;
-        memcpy(dst, bb_out.line + off, n);
+    uintptr_t ctx = (uintptr_t)usbnic_req_ctx(r);
+    unsigned n = (unsigned)(ctx & 7);
+    uint32_t want = (uint32_t)(ctx >> 3), len, sess, up;
+    char line[72];
+    if (!blackbox_get(n, &len, &sess, &up) || sess != want) {
+        memset(dst, ' ', max);                       /* slot changed under us */
+        return max;
     }
-    if (n < max) memcpy(dst + n, bb_out.data + (off + n - bb_out.line_len), max - n);
+    uint32_t ll = (uint32_t)bb_line(line, sizeof line, sess, up);
+    size_t k = 0;
+    if (off < ll) {
+        k = ll - off < max ? ll - off : max;
+        memcpy(dst, line + off, k);
+    }
+    uint32_t doff = off + (uint32_t)k - ll;          /* offset into the log text */
+    size_t have = doff < len ? len - doff : 0;
+    if (have > max - k) have = max - k;
+    if (!blackbox_read(n, sess, doff, dst + k, have)) have = 0;
+    memset(dst + k + have, ' ', max - k - have);
     return max;
 }
 
 static void get_bb(usbnic_req_t *r) {
     const char *p = usbnic_req_path(r);       /* /api/bbN.txt */
-    const char *d;
-    int l;
-    uint32_t sess, up;
-    if (!(p[7] >= '0' && p[7] <= '3' && strcmp(p + 8, ".txt") == 0)) { json_error(r, 404, "not found"); return; }
-    if (!blackbox_get((unsigned)(p[7] - '0'), &d, &l, &sess, &up)) { json_error(r, 404, "empty slot"); return; }
-    /* one bb download at a time is enough for a diagnostic file */
-    bb_out.data = d;
-    bb_out.line_len = (uint32_t)snprintf(bb_out.line, sizeof bb_out.line,
-        "# flight recorder: boot session %lu, snapshot at %lu.%03lu s\n",
-        (unsigned long)sess, (unsigned long)(up / 1000), (unsigned long)(up % 1000));
-    usbnic_resp_stream(r, 200, "text/plain; charset=utf-8", bb_out.line_len + (uint32_t)l, fill_bb);
+    uint32_t len, sess, up;
+    char line[72];
+    if (!(p[7] >= '0' && p[7] <= '7' && strcmp(p + 8, ".txt") == 0)) { json_error(r, 404, "not found"); return; }
+    unsigned n = (unsigned)(p[7] - '0');
+    if (!blackbox_get(n, &len, &sess, &up)) { json_error(r, 404, "empty slot"); return; }
+    usbnic_req_set_ctx(r, BB_CTX(n, sess));
+    usbnic_resp_stream(r, 200, "text/plain; charset=utf-8",
+                       (uint32_t)bb_line(line, sizeof line, sess, up) + len, fill_bb);
 }
 
 /* ---- POST /api/csrf-check, /api/bootsel: the guard has already passed ---- */
@@ -189,10 +225,21 @@ static void csrf_end(usbnic_req_t *r, bool complete) {
 static void bootsel_end(usbnic_req_t *r, bool complete) {
     if (!complete) return;
     LOG("http: bootsel accepted, rebooting to UF2 bootloader");
-    g_bootsel_at_ms = to_ms_since_boot(get_absolute_time()) + 300;
+    g_bootsel_at_ms = port_time_ms() + 300;
     usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true,\"rebooting\":\"bootsel\"}");
 }
 
+static void reset_max_end(usbnic_req_t *r, bool complete) {
+    if (!complete) return;
+    lwip_stats.mem.max = lwip_stats.mem.used;
+    g_stats.txq_max = 0;
+    g_stats.loop_max_us = 0;
+    memset(g_stats.loop_part_max, 0, sizeof g_stats.loop_part_max);
+    g_http_stats.conns_max = g_http_stats.conns;
+    usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true}");
+}
+
+static const usbnic_post_ops_t reset_max_ops = {NULL, NULL, reset_max_end};
 static const usbnic_post_ops_t csrf_ops = {NULL, NULL, csrf_end};
 static const usbnic_post_ops_t bootsel_ops = {NULL, NULL, bootsel_end};
 
@@ -202,8 +249,8 @@ static http_guard_t guard;
 
 void core_api_init(void) {
     guard = (http_guard_t){
-        .ip = g_ids.ip_str, .hostname = g_ids.hostname, .alias = PROBE_DNS_ALIAS,
-        .token_header = PROBE_TOKEN_HEADER, .token = g_ids.token,
+        .ip = g_ids.ip_str, .hostname = g_ids.hostname, .alias = USBNIC_DNS_ALIAS,
+        .token_header = USBNIC_TOKEN_HEADER, .token = g_ids.token,
     };
     usbnic_http_get("/api/session", get_session);
     usbnic_http_get("/api/info", get_info);
@@ -211,6 +258,7 @@ void core_api_init(void) {
     usbnic_http_get("/api/bb*", get_bb);
     usbnic_http_post("/api/csrf-check", &csrf_ops, 1024);
     usbnic_http_post("/api/bootsel", &bootsel_ops, 1024);
+    usbnic_http_post("/api/diag/reset-max", &reset_max_ops, 1024);
     action_api_init();
 }
 

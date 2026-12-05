@@ -12,6 +12,7 @@
  *  - USBNIC: the NTB structure check moved to ntb_validate.c (unit-tested,
  *    with bounds fixes listed there).
  *  - USBNIC: ncm_data_alt_active() for the app API's network state.
+ *  - USBNIC: IN busy-time measurement uses the port clock (usbnic/port.h).
  */
 /*
  * The MIT License (MIT)
@@ -71,7 +72,7 @@
 
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
-#include "hardware/timer.h"   // PROBE
+#include "usbnic/port.h"      // PROBE
 
 #include "class/cdc/cdc.h"
 #include "class/net/ncm.h"
@@ -404,7 +405,7 @@ static void xmit_start_if_possible(uint8_t rhport) {
   }
 
   // Kick off an endpoint transfer
-  g_ncm_in_t0 = time_us_32();   // PROBE: IN busy-time measurement
+  g_ncm_in_t0 = port_time_us();   // PROBE: IN busy-time measurement
   usbd_edpt_xfer(0, ncm_interface.ep_in, ncm_interface.xmit_tinyusb_ntb->data, ncm_interface.xmit_tinyusb_ntb->nth.wBlockLength);
 } // xmit_start_if_possible
 
@@ -832,7 +833,7 @@ bool netd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_
     // - free the transmitted NTB buffer
     // - insert ZLPs when necessary
     // - if there is another transmit NTB waiting, try to start transmission
-    g_ncm_in_busy_us += time_us_32() - g_ncm_in_t0;   // PROBE
+    g_ncm_in_busy_us += port_time_us() - g_ncm_in_t0;   // PROBE
     g_ncm_in_xfers++;
     g_ncm_in_bytes += xferred_bytes;
     xmit_put_ntb_into_free_list(ncm_interface.xmit_tinyusb_ntb);

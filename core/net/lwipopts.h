@@ -8,13 +8,13 @@
 #define SYS_LIGHTWEIGHT_PROT         0
 #define MEM_LIBC_MALLOC              0
 #define MEM_ALIGNMENT                4
-#define MEM_SIZE                     (32 * 1024)
+#define MEM_SIZE                     (20 * 1024)
 #define MEMP_NUM_TCP_SEG             32
 #define MEMP_NUM_TCP_PCB             8
 #define MEMP_NUM_TCP_PCB_LISTEN      2
 #define MEMP_NUM_UDP_PCB             6
 #define MEMP_NUM_SYS_TIMEOUT         (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 8)
-#define PBUF_POOL_SIZE               16
+#define PBUF_POOL_SIZE               8
 #define LWIP_ARP                     1
 #define LWIP_ETHERNET                1
 #define LWIP_ICMP                    1

@@ -12,15 +12,52 @@
 #define PROBE_WATCHDOG_MS    2000
 #define PROBE_DHCP_LEASE_S   (24 * 60 * 60)
 
-/* Phase 1 keeps the prototype's fixed 192.168.7.1/24; the UID-derived /30
- * (plan section 7.2) is the #else branch in net_services.c. */
-#define PROBE_FIXED_IP       1
+/* ---- host-visible identity (plan 7.1, 7.2); an app may override any of
+ * these in its app_config.h ---- */
+
+/* Test VID/PID until the pid.codes PID is granted (owner decision 2026-12-05:
+ * kept through phase 2 and its Windows retest). One PID for the NCM layout,
+ * shared by all apps. */
+#ifndef USBNIC_USB_VID
+#define USBNIC_USB_VID        0xCAFE
+#endif
+#ifndef USBNIC_USB_PID
+#define USBNIC_USB_PID        0x4001
+#endif
+#ifndef USBNIC_MANUFACTURER
+#define USBNIC_MANUFACTURER   "usbnic"
+#endif
+#ifndef USBNIC_PRODUCT
+#define USBNIC_PRODUCT        "usbnic " USBNIC_APP_NAME
+#endif
+#ifndef USBNIC_INTERFACE_STR
+#define USBNIC_INTERFACE_STR  "usbnic network"
+#endif
+#ifndef USBNIC_HOSTNAME_PREFIX
+#define USBNIC_HOSTNAME_PREFIX USBNIC_APP_NAME      /* probe -> probe-44ea.local / .usb */
+#endif
+#ifndef USBNIC_DNS_ALIAS
+#define USBNIC_DNS_ALIAS      USBNIC_APP_NAME ".usb"
+#endif
+#define USBNIC_TOKEN_HEADER   "X-Usbnic-Token"     /* CSRF token header (all apps) */
+#define PROBE_VARIANT_STR     "NCM"
+#ifndef USBNIC_LED_LEVEL
+#define USBNIC_LED_LEVEL      24                   /* WS2812 brightness 0..255, keep it dim */
+#endif
+
+/* Addressing: by default a /30 derived from the unique ID, so several
+ * devices can share a PC: 10.<200 + uid[6] % 50>.<uid[7]>.1, host .2.
+ * USBNIC_FIXED_IP=1 (make exp ... EXP_DEFS=USBNIC_FIXED_IP=1) gives the
+ * prototype's 192.168.7.1/24, for the first bring-up of a new port. */
+#ifndef USBNIC_FIXED_IP
+#define USBNIC_FIXED_IP       0
+#endif
 
 /* Identity derived from the flash unique ID (filled by probe_ids_init). */
 typedef struct {
     uint8_t  uid[8];
     char     uid_str[17];
-    char     hostname[16];               /* <prefix>-xxxx */
+    char     hostname[32];               /* <prefix>-xxxx */
     uint8_t  mac_host[6];                /* MAC the host's adapter uses */
     uint8_t  mac_dev[6];                 /* MAC of the lwIP netif */
     uint32_t ip_dev;                     /* network byte order */

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "lwip/pbuf.h"
+#include "lwip/stats.h"
 #include "lwip/tcp.h"
 
 #include "http_parse.h"
@@ -22,6 +23,12 @@
                                       progress for ~20 s (not while the app paused it) */
 #define HTTP_HDR_MAX      400      /* response head; see start_response() */
 #define HTTP_CHUNK        TCP_MSS
+/* Response data is copied into the lwIP heap (MEM_SIZE) until acknowledged,
+ * up to TCP_SND_BUF per connection. Several downloads at once would fill
+ * the heap and leave nothing for DHCP, DNS, mDNS or ARP replies, so the
+ * server stops queueing while less than this would remain free. */
+#define HTTP_MEM_RESERVE  4096
+#define HTTP_MEM_SEG_OVH  128      /* pbuf + headers per copied write */
 #define HTTP_DRAIN_MAX    (64 * 1024)  /* unread body still read after an error response */
 
 typedef enum { S_FREE, S_HEAD, S_BODY, S_HANDLER, S_SEND, S_DRAIN } conn_state_t;
@@ -55,6 +62,7 @@ struct usbnic_req {
     const uint8_t *body;
     uint32_t body_len, body_off;
     bool owned;
+    bool mem_wait;                 /* send_more() held back for heap; on_sent of any conn retries */
     usbnic_fill_fn fill;
 };
 
@@ -178,12 +186,32 @@ static bool start_response(usbnic_req_t *c, int status, const char *ctype, uint3
     return false;
 }
 
+#if !MEM_STATS || MEM_LIBC_MALLOC
+#error "the HTTP heap reserve reads lwip_stats.mem"
+#endif
+/* bytes a copied write may take now without eating into the reserve */
+static u16_t heap_room(void) {
+    int32_t room = (int32_t)MEM_SIZE - (int32_t)lwip_stats.mem.used - HTTP_MEM_RESERVE - HTTP_MEM_SEG_OVH;
+    return room <= 0 ? 0 : room > 0xFFFF ? 0xFFFF : (u16_t)room;
+}
+
 /* queue as much as lwIP takes; true when everything is queued */
 static bool send_more(usbnic_req_t *c) {
     struct tcp_pcb *pcb = c->pcb;
+    c->mem_wait = false;
     for (;;) {
         u16_t space = tcp_sndbuf(pcb);
         if (space == 0 || tcp_sndqueuelen(pcb) >= TCP_SND_QUEUELEN - 1) break;
+        bool copy = c->hdr_off < c->hdr_len || c->fill || c->owned;
+        if (copy) {
+            u16_t room = heap_room();
+            if (room < space) space = room;
+            if (space < 256 && space < c->hdr_len - c->hdr_off + c->body_len - c->body_off) {
+                if (!c->mem_wait) g_http_stats.mem_waits++;
+                c->mem_wait = true;
+                break;
+            }
+        }
         if (c->hdr_off < c->hdr_len) {
             u16_t n = (u16_t)(c->hdr_len - c->hdr_off);
             if (n > space) n = space;
@@ -328,14 +356,20 @@ static void handle_head(usbnic_req_t *c) {
     if (!ok) { error_resp(c, 403, why); return; }
     c->route = r;
     if (r->ops->begin) {
+        /* a response set inside begin() is a refusal: the body will not be
+         * read, so its head must already say "Connection: close" */
+        bool ka = c->keep_alive;
+        c->keep_alive = false;
         int s = r->ops->begin(c, c->h.content_len);
         if (s) {
-            /* begin() may have set its own JSON (e.g. 409 with the running
-             * job); either way the body is not read */
-            if (c->resp_set) c->keep_alive = false;
-            else error_resp(c, s, s == 503 ? "busy" : "refused");
+            if (!c->resp_set) error_resp(c, s, s == 503 ? "busy" : "refused");
             return;
         }
+        if (c->resp_set) {                  /* response without a refusal: a bug in the app */
+            LOG("http: POST %s: begin() set a response but returned 0", c->h.path);
+            return;
+        }
+        c->keep_alive = ka;
     }
     c->st = S_BODY;
     c->body_left = c->h.content_len;
@@ -413,7 +447,12 @@ static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len) {
     usbnic_req_t *c = arg;
     if (!c) return ERR_OK;
     c->idle = 0;
-    return kick(c);
+    err_t e = kick(c);
+    /* memory came free: retry connections that held back for the heap
+     * reserve (their pcbs are independent of this one) */
+    for (int i = 0; i < HTTP_MAX_CONN; i++)
+        if (&conns[i] != c && conns[i].pcb && conns[i].mem_wait) kick(&conns[i]);
+    return e;
 }
 
 static err_t on_poll(void *arg, struct tcp_pcb *pcb) {

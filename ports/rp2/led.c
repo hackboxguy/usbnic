@@ -31,7 +31,7 @@ void led_init(void) {
     uint offset = pio_add_program(led_pio, &ws2812_program);
     led_sm = pio_claim_unused_sm(led_pio, true);
     ws2812_program_init(led_pio, led_sm, offset, PICO_DEFAULT_WS2812_PIN, 800000);
-    const uint8_t L = PROBE_LED_LEVEL;
+    const uint8_t L = USBNIC_LED_LEVEL;
     led_put(L, 0, 0); sleep_ms(300);
     led_put(0, L, 0); sleep_ms(300);
     led_put(0, 0, L); sleep_ms(300);
@@ -39,7 +39,7 @@ void led_init(void) {
 }
 
 void led_task(void) {
-    const uint8_t L = PROBE_LED_LEVEL;
+    const uint8_t L = USBNIC_LED_LEVEL;
     uint32_t now = to_ms_since_boot(get_absolute_time());
 
     if (!tud_mounted()) {

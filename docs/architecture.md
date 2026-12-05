@@ -1,29 +1,42 @@
 # usbnic architecture
 
-This describes the tree during phase 2. Phase 1 moved the prototype into the core / port / app layout; phase 2 so far added the own HTTP server and the app API (`core/include/usbnic/app.h`). The port API (`port.h`) follows in part 3; until then some core files still call pico-sdk directly (listed below).
+This describes the tree during phase 2. Phase 1 moved the prototype into the core / port / app layout; phase 2 added the own HTTP server, the app API (`core/include/usbnic/app.h`), the port API (`core/include/usbnic/port.h`), the RAM diet and the final names and addressing.
 
 ## Layers
 
 ```
 apps/probe/        probe.c (usbnic_app: test routes, actions), www/ page, app identity (app_config.h)
 core/              USB-NCM device, network services, diagnostics, main loop
-  include/usbnic/  public headers for apps: app.h (app, actions, data source), http.h, json.h
+  include/usbnic/  public headers: app.h (app, actions, data source), http.h, json.h, port.h
   app/             core routes (/api/session, info, log, bbN, bootsel, csrf-check), actions + jobs, app glue
   ui/              shared page shell, served to every app: usbnic.js, usbnic.css
   usb/             descriptors + MS OS 2.0, patched NCM driver, NTB check, tusb_config.h
   net/             netif glue, DHCP/DNS/mDNS setup, own-name DNS, lwipopts.h
   http/            HTTP server, request parser, token/Host/Origin guard, JSON writer
   diag/            log ring, stats, USB trace, flight recorder
-ports/rp2/         pico-sdk: WS2812 LED (PIO), libraries, flashing (flash.sh)
+ports/rp2/         port.c (port API on pico-sdk, flash layout), WS2812 LED (PIO), flashing (flash.sh)
 boards/<board>/    board.cmake (port, chip, RAM/flash, capabilities), board.h
 third_party/       pico-sdk, TinyUSB, lwIP (pinned submodules)
 ```
 
 One build is one app for one board. `CMakeLists.txt` loads the board and app descriptions, rejects combinations whose requirements don't match, then lets the port set up its SDK and calls, in order, `usbnic_port_configure`, `usbnic_core_configure` and `usbnic_app_configure` on the single `usbnic` executable target.
 
-**Header lookup.** Core files include `usbnic_config.h`, which includes the app's `app_config.h` (USB IDs, strings, hostname prefix, DNS alias, token header name) and declares the device identity (`g_ids`) derived from the chip's unique ID. Board specifics (`USBNIC_LED_*`) come from `boards/<board>/board.h`.
+**Header lookup.** Core files include `usbnic_config.h`, which includes the app's `app_config.h` and declares the device identity (`g_ids`) derived from the chip's unique ID. `usbnic_config.h` derives the host-visible names from the app name; an app overrides a `USBNIC_` name in `app_config.h` only if it must. Board specifics (`USBNIC_LED_*`) come from `boards/<board>/board.h`.
 
-**Still pico-sdk specific in core** (to move behind the port API in phase 2): `main.c` (watchdog, `reset_usb_boot`), `net_services.c` (unique ID, RNG, watchdog reset reason), `logring.c` (time, optional UART), `blackbox.c` (flash slots via `XIP_BASE`), `usbtrace.c` (critical sections), `ncm_device.c` (`time_us_32` for the profile timer and IN busy time).
+**Port API** (`core/include/usbnic/port.h`, rp2: `ports/rp2/port.c`). The core and apps reach the chip only through it (and TinyUSB/lwIP): time, unique ID, random numbers, watchdog and reset reason, reboot to the bootloader, short critical sections, the optional debug UART, the flash layout table and the flight-recorder slots (erase/write/read). The second port (STM32, phase 8) will show where the boundary needs to move.
+
+**Flash layout.** Each port describes its flash as a fixed table (`port_flash_layout()`), so later features have their place from the start and the flight recorder never moves. rp2:
+
+| Region | 2 MB flash (RP2040-Zero) | 4 MB flash (RP2350 stick) | Use |
+|---|---|---|---|
+| image | 0 – 960 KB | 0 – 1984 KB | the running firmware (checked at link time) |
+| image2 | 960 – 1920 KB | 1984 – 3968 KB | second image slot (phase 6: firmware update from the web UI) |
+| jobstore | 64 KB before the recorder | same | stored files / jobs (phase 7) |
+| recorder | last 64 KB (4 × 16 KB) | same | flight recorder, where phase 1 put it |
+
+**Identity in the image.** Every image carries `usbnic-id:app=…;board=…;chip=…;version=…;date=…;api=…` as a plain string (`strings file.bin | grep usbnic-id:`; it is also the first log line of every boot). On rp2 the same is in picotool binary info (`picotool info -a file.uf2`: program name `usbnic-<app>`, version, build date, build attributes `app=`, `board=`, `chip=`). The pico-sdk's own build date (`__DATE__`) is switched off, so an image depends only on the source.
+
+**Version.** From git (`git describe --tags`, else `0.0.0-g<hash>[-dirty]`); in a source archive without git metadata from `VERSION`, which `git archive` and GitHub's source downloads fill in (`export-subst`), or from `-DUSBNIC_VERSION_OVERRIDE=` / `make USBNIC_VERSION=`. `bcdDevice` is the version's major.minor in BCD.
 
 ## Main loop
 
@@ -38,14 +51,16 @@ Bare metal, `NO_SYS=1`, single core (core 1 is reserved for apps, plan §5.5). E
 | `sys_check_timeouts()` | lwIP timers (TCP, DHCP server, mDNS) |
 | `net_services_task()` | lease watch, DHCP/DNS logging |
 | `led_task()` | status LED |
-| `blackbox_task()` | flight-recorder snapshots (flash write, interrupts off 100–250 ms; not while the app is busy) |
+| `blackbox_task()` | flight-recorder snapshots (one slot erase + page writes, ~130 ms in total, interrupts off at most ~50 ms at a time; not while the app is busy) |
 | `app_glue_task()` | network state → the app's `on_net()`, the app's `task()`, resume paused uploads |
 
 The watchdog (2 s) is fed once per pass. `/api/info` reports `loops_per_s`, the longest pass (`loop_max_us`) and the longest time per step (`loop_part_max`).
 
 ## USB
 
-One configuration, an IAD with CDC-NCM: notification EP 0x81 (64 B, interrupt), data EP 0x02 OUT / 0x82 IN (64 B bulk). `bcdUSB` 2.01 with a BOS descriptor whose MS OS 2.0 set gives the function the compatible ID `WINNCM`, so Windows 10 2004+ and 11 bind the in-box `UsbNcm.sys` without a driver package.
+USB identity (plan §7.1): test VID/PID `0xCAFE:0x4001` until the pid.codes PID is granted (owner decision: kept through phase 2 and its Windows retest), one PID for the NCM layout shared by all apps. Manufacturer `usbnic`, product `usbnic <app>`, interface `usbnic network`, serial = chip UID, `bcdDevice` = firmware major.minor.
+
+One configuration, an IAD with CDC-NCM: notification EP 0x81 (64 B, interrupt), data EP 0x02 OUT / 0x82 IN (64 B bulk). `bcdUSB` 2.01 with a BOS descriptor whose MS OS 2.0 set gives the function the compatible ID `WINNCM`, so Windows 10 2004+ and 11 bind the in-box `UsbNcm.sys` without a driver package. The prototype's `DeviceInterfaceGUIDs` property (TinyUSB's example GUID) is gone; UsbNcm does not need it.
 
 `core/usb/ncm_device.c` is TinyUSB 0.18.0's NCM driver with the fixes Windows needs (markers `PROBE` and `USBNIC`): it answers every NCM 1.0 class request instead of stalling, honours `SetNtbInputSize`, re-sends the "connected" notification on every `SetInterface(alt 1)`, and cycles NTB parameter profiles: if the host does not select alt 1 within 2.5 s of `GetNtbParameters`, the device re-enumerates with the next profile (P0 3020 B / divisor 4 / 6 datagrams, then P1 3200 B / divisor 4). It is registered as an application driver; the SDK's copy stays compiled out (`CFG_TUD_NCM 0`).
 
@@ -53,16 +68,17 @@ Received NTBs are checked by `ncm_ntb_validate()` (`core/usb/ntb_validate.c`) be
 
 ## Network
 
-- Device `192.168.7.1/24`, host `192.168.7.2` (phase 1, as the prototype; plan §7.2 changes this to a UID-derived /30 in phase 2).
+- **Addressing** (plan §7.2): a `/30` derived from the chip UID, device `10.<200 + uid[6] % 50>.<uid[7]>.1`, host `.2`, so several devices can share a PC. A build with `USBNIC_FIXED_IP=1` (via `make exp`) uses the prototype's `192.168.7.1/24` for bringing up a new port. `tools/flash.sh` and `hosttest.py` find a device from the PC's own addresses (the host holds `.2` of such a `/30`).
+- **Names**: hostname `<app>-<4 hex of UID>` (`.local` via mDNS, `.usb` via the own DNS), alias `<app>.usb`. With two devices of the same app attached, only the `<app>-xxxx` names are unambiguous.
 - **MAC addresses**: both derived from the chip UID. The device side (lwIP) is locally administered (`02:…`). The host side (`iMACAddress`) has the locally-administered bit clear (`00:…`), so Linux names the adapter `eth*` instead of `usb*`; Android only manages `eth*` adapters on some versions and vendor images ([android-notes.md](android-notes.md)).
 - **DHCP** (`dhserver.c` from TinyUSB): one lease. The router option (default route) is sent **only** when the DHCP vendor class (option 60) starts with `android-dhcp`; Windows, Linux and every other client get none, so their default route is never touched. An lwIP IPv4 input hook (`usbnic_ip4_input_hook()` in `net_services.c`) logs each request's vendor class and sets the router per request. `hosttest.py` (as root) checks the rule with simulated DISCOVERs.
-- **DNS** (`dns_own.c`, parser in `dns_parse.c`): answers A for `<host>.usb`, `<host>.local` and the app alias (`probe.usb`). Other names get **REFUSED** (never NXDOMAIN, never forwarded), so the host moves on to its real DNS and caches nothing negative.
+- **DNS** (`dns_own.c`, parser in `dns_parse.c`): answers A for `<host>.usb`, `<host>.local` and the app alias (`<app>.usb`). Other names get **REFUSED** (never NXDOMAIN, never forwarded), so the host moves on to its real DNS and caches nothing negative.
 - **mDNS** (lwIP): `<host>.local`.
 - **TX path**: if both IN NTBs are busy, spin in `tud_task()` for up to 5 ms (draining queued frames first, in order), then queue (24 slots). A frame is dropped only if the queue is full or USB goes away; dropping on a timeout cost a TCP retransmission (~3 s) each time. Until phase 2 the spin ran only while the queue was empty, so a single 5 ms hiccup during a long download sent every later frame through the queue, drained only from the main loop at ~300 KB/s instead of 500 KB/s (triggered by the page polling `/api/info`). `/api/info` → `txq_spills` counts frames that had to be queued.
 
 ## HTTP and security
 
-The core HTTP server (`core/http/http_server.c`, raw lwIP TCP API; request parser `http_parse.c`, unit-tested) serves the page and the API. Static files are embedded at build time (`usbnic_embed_files()`) and sent from flash without copying. **Every** request, GET included, must carry an allowed `Host` (the device IP, `<host>.local`, `<host>.usb`, the alias; optional `:port`); otherwise 403, which defeats DNS rebinding. Every state-changing request is a POST that must also carry the per-boot 128-bit token (`X-Probe-Token`, which the page reads from `GET /api/session`) **and**, if present, an `Origin` of `http://<allowed host>`. POST bodies are streamed with TCP window back-pressure, never buffered. Other methods get 405. No response carries CORS headers, so a cross-origin request with the token header fails at the preflight. The verdict is `http_csrf_verdict()` in `core/http/http_guard.c` (unit-tested).
+The core HTTP server (`core/http/http_server.c`, raw lwIP TCP API; request parser `http_parse.c`, unit-tested) serves the page and the API. Static files are embedded at build time (`usbnic_embed_files()`) and sent from flash without copying. **Every** request, GET included, must carry an allowed `Host` (the device IP, `<host>.local`, `<host>.usb`, the alias; optional `:port`); otherwise 403, which defeats DNS rebinding. Every state-changing request is a POST that must also carry the per-boot 128-bit token (header `X-Usbnic-Token`; the page reads the token and the header name from `GET /api/session`) **and**, if present, an `Origin` of `http://<allowed host>`. POST bodies are streamed with TCP window back-pressure, never buffered. Response data is copied into the lwIP heap until acknowledged; the server stops queueing while less than 4 KB of the heap would stay free (`HTTP_MEM_RESERVE`), so concurrent downloads cannot starve DHCP, DNS, mDNS or ARP replies (`/api/info` → `http_mem_waits`). Other methods get 405. No response carries CORS headers, so a cross-origin request with the token header fails at the preflight. The verdict is `http_csrf_verdict()` in `core/http/http_guard.c` (unit-tested).
 
 ## App API
 
@@ -70,30 +86,60 @@ The core HTTP server (`core/http/http_server.c`, raw lwIP TCP API; request parse
 
 **Handlers never block.** A GET handler, and a POST's `end(r, true)`, must set exactly one response before returning (otherwise 500). Anything longer is an **action**: registered once with an id, a title and flags (`NEEDS_SOURCE`, `WRITES_TARGET`), started by `POST /api/action/<id>` (token-guarded like every POST), answered at once (`{"ok":true,"job":N,"state":…}`), run from the app's `task()`, reporting with `usbnic_action_progress()` / `usbnic_action_done()`. One job runs at a time; a second start gets 409 with the running job's id. `GET /api/job` is cheap to poll, and the last result stays until the next job starts. `POST /api/job/cancel`, an aborted upload or the link going down call the action's `cancel()` and end the job as failed. `GET /api/actions` lists the actions and flags so a UI can ask for confirmation before `WRITES_TARGET` ones.
 
-**Data source.** An action reads bulk data through `usbnic_source_read()` / `_size()` / `_state()` (`MORE`, `END`, `FAILED`), never from HTTP. Today the source is the body of the starting POST, streamed through a 4 KB ring: when the ring is full the TCP window stays closed, so the upload runs at the speed the action reads (probe's `probe.consume` test: ~485 KB/s at no work, paced by `work=4000` to ~260 KB/s). A stored file (phase 7) will implement the same calls.
+**Data source.** An action reads bulk data through `usbnic_source_read()` / `_size()` / `_state()` (`MORE`, `END`, `FAILED`), never from HTTP. Today the source is the body of the starting POST, streamed through a 4 KB ring: when the ring is full the TCP window stays closed, so the upload runs at the speed the action reads (probe's `probe.consume` test: ~490 KB/s at no work, paced by `work=4000` to ~245 KB/s). A stored file (phase 7) will implement the same calls.
 
-**API version.** `/api/session` and `/api/info` carry `"api": 1` (`USBNIC_API_VERSION`) and the app name, for the page, scripts and a companion app.
+**API version.** `/api/session` and `/api/info` carry `"api": 1` (`USBNIC_API_VERSION`) and the app name, for the page, scripts and a companion app. Jobs are cancelled when the USB link goes down, until phase 7 (handheld) revisits this; the rule lives in `jobs_on_net()` in `core/app/app_glue.c`.
 
 **Page shell.** `core/ui/usbnic.js` and `usbnic.css` are embedded into every app (`usbnic_app_www()`; an app file of the same name overrides). The shell loads `/api/session`, shows the firmware identity in the page header (app, `fw_build`, board, chip, build date, API version), the device table, proxy check, log, the actions and the running job, and a reboot-to-bootloader button. The app's own script adds its sections (`usbnic.start({rows})`, `usbnic.api()` adds the token to POSTs).
 
 ## Diagnostics
 
-- **Log ring** (16 KB): `/api/log`.
+- **Log ring** (8 KB): `/api/log`, streamed straight from the ring (bytes overwritten during a slow download come out as `~`).
 - **USB trace**: `dcd_event_handler` and `dcd_edpt_stall` are wrapped at link time (`--wrap`), so every SETUP, bus reset, suspend and stall is captured in the ISR and logged from the main loop.
-- **Flight recorder**: log snapshots in the last 64 KB of flash, one 16 KB slot per boot, rotating. Snapshots are written at 3, 8, 20 and 60 s after mount, and later whenever the log has grown (at most every 15 s, every 60 s after 16 writes, never while HTTP data is moving), always only after 700 ms without SETUP packets and at most 24 times per boot. Each file starts with the boot session and snapshot time. `/api/bb0.txt` … `bb3.txt` read them back, so a session on a PC where the network never came up can be inspected later on another PC.
+- **Flight recorder**: log snapshots in the port's recorder slots (rp2: last 64 KB of flash, 4 × 16 KB, one slot per boot, rotating), written page by page straight from the log ring (no staging buffer). Snapshots are written at 3, 8, 20 and 60 s after mount, and later whenever the log has grown (at most every 15 s, every 60 s after 16 writes, never while HTTP data is moving), always only after 700 ms without SETUP packets and at most 24 times per boot. Each file starts with the boot session and snapshot time. `/api/bb0.txt` … `bb3.txt` read them back (several downloads at once are fine: no shared state), so a session on a PC where the network never came up can be inspected later on another PC.
 - **Software BOOTSEL**: token-protected `POST /api/bootsel` calls the app's `shutdown()`, then reboots into the UF2 bootloader; `make flash` uses it.
 
-## Memory (phase 1, `arm-none-eabi-size`)
+## Memory (`arm-none-eabi-size`, probe)
 
-| Image | text | bss |
-|---|---|---|
-| probe / rp2040-zero | 148 468 | 114 944 |
-| probe / rp2350-nologo-usb | 141 572 | 114 568 |
+| Step | rp2040-zero text | bss | rp2350-nologo-usb text | bss |
+|---|---|---|---|---|
+| phase 1 (prototype layout, lwIP httpd) | 148 468 | 114 944 | 141 572 | 114 568 |
+| phase 2 part 1 (own HTTP server) | 146 108 | 123 816 | 138 508 | 123 440 |
+| phase 2 part 2 (app API, shell, actions) | 163 300 | 125 284 | 155 852 | 124 908 |
+| phase 2 part 3 (port API, RAM diet) | 164 716 | 76 096 | 157 268 | 75 720 |
 
-Within 0.3 % of the prototype. The phase 2 RAM diet targets a core of ≤ 64 KB (plan §3).
+Part 1 added 5 × 1 KB request heads and a 1.5 KB fill buffer to bss; part 2 added mostly code (JSON writer, actions, the page shell embedded in flash). The part 3 RAM diet, with throughput unchanged (download ~503 KB/s, upload ~505 KB/s on RP2350):
+
+| User | before | now | plan §3 target | note |
+|---|---|---|---|---|
+| lwIP heap (`MEM_SIZE`) | 32 KB | 20 KB | 16 KB | one connection needs `TCP_SND_BUF` = 8 MSS (6 MSS: download 412 KB/s) plus the 4 KB reserve; 16 KB gave 484 KB/s |
+| pbuf pool | 16 × 1.5 KB | 8 × 1.5 KB | 8 | |
+| log ring | 16 KB | 8 KB | 8 KB | |
+| recorder staging buffer | 16 KB | 0 | 0 | written page by page from the ring |
+| NTB buffers | 12.5 KB | 12.5 KB | 13 KB | |
+| HTTP connections | 8.3 KB | 8.3 KB | — | 5 × (1 KB request head, 400 B response head, state) |
+| rest (TinyUSB, lwIP pools, USB trace, stats, SDK) | ~14 KB | ~14 KB | ~13 KB | |
+| **static total** | **~124 KB** | **~74 KB** | **≤ 64 KB** | |
+
+On top of the static RAM: the C heap (`malloc`: the job's 4 KB upload ring, the 3 KB `/api/info` buffer, small response bodies), peak 12 KB in hosttest (`/api/info` → `heap_arena`), and the stack. On a 128 KB part this leaves ~40 KB for an app instead of the plan's 48 KB; the remaining levers (`MEM_SIZE` 16 KB at ~485 KB/s, fewer connections) are per-board settings for the STM32 port.
+
+**Link-time budget** (`cmake/check_budget.cmake`, after every link): static RAM (`.data` + `.bss`) must stay within `USBNIC_CORE_RAM_KB` (80, `core/core.cmake`) + the app's `USBNIC_APP_RAM_KB` (default 8, `app.cmake`), and the image within the port's image slot. Each build prints both, e.g. `static RAM 76096 of 90112 B (84 %), image 164716 of 983040 B (16 %)`.
+
+**lwIP heap peak per hosttest section** (RP2350, 20 KB heap; hosttest restarts the high-water mark with `POST /api/diag/reset-max` and fails if fewer than 2 KB stay free):
+
+| Section | peak |
+|---|---|
+| link, page, DNS, mDNS, CSRF | 3.7 KB |
+| HTTP server (incl. 3 concurrent recorder downloads, connection limit) | 17.6 KB |
+| stalled connections | 16.0 KB |
+| actions and jobs | 3.7 KB |
+| page shell in Chromium (parallel requests) | 14.5 KB |
+| throughput (one download at a time) | 13.0 KB |
+
+The peak was 28.4 KB of 32 KB on RP2350 and 16–17 KB on RP2040 in part 2: concurrent downloads, each holding up to `TCP_SND_BUF` (11.7 KB) of copied data, and the faster chip fills its send buffers sooner. `malloc` is newlib's heap, not lwIP's (`MEM_LIBC_MALLOC 0`), so the large one-shot buffers never counted there.
 
 ## Tests
 
 - `make test`: native unit tests (`tools/unittest`), built with ASan/UBSan and `-Werror`. Each test compiles the firmware's own source file: `dns_parse.c`, `http_guard.c`, `http_parse.c`, `json.c`, `ntb_validate.c`. Each includes a randomised mutation loop on exact-size heap buffers, so any out-of-bounds read fails the test.
-- `tools/hosttest/hosttest.py`: Linux host regression test against an attached device (link/DHCP incl. the Android router rule as root, DNS, mDNS, page, `/api/info`, CSRF matrix, HTTP server behaviour incl. stalled connections, actions and jobs, the page shell's version line in headless Chromium if installed, download CRC and throughput, upload, optional reflash).
+- `tools/hosttest/hosttest.py`: Linux host regression test against an attached device (finds the device by itself; link/DHCP incl. the Android router rule as root, address and names, DNS, mDNS, page, `/api/info`, CSRF matrix, HTTP server behaviour incl. stalled connections, actions and jobs, the page shell's version line in headless Chromium if installed, download CRC and throughput, upload, lwIP heap peak per section, optional reflash).
 - `docs/windows-checklist.md`: the manual Windows run (T1–T11).

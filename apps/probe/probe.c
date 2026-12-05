@@ -17,7 +17,7 @@
 #include <string.h>
 
 #include "lwip/timeouts.h"
-#include "pico/stdlib.h"
+#include "usbnic/port.h"
 
 #include "logring.h"
 #include "stats.h"
@@ -47,7 +47,7 @@ static size_t fill_source(usbnic_req_t *r, uint8_t *buffer, size_t count, uint32
         buffer[i + 2] = (uint8_t)(v >> 16); buffer[i + 3] = (uint8_t)(v >> 24);
     }
     for (; i < count; i++, o++) buffer[i] = (uint8_t)(mix32(o >> 2) >> (8 * (o & 3)));
-    g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
+    g_stats.last_http_ms = port_time_ms();
     return count;
 }
 
@@ -67,11 +67,19 @@ static void get_source(usbnic_req_t *r) {
 static struct {
     usbnic_req_t *conn;
     uint32_t content_len, bytes, work_us_per_kb;
-    uint64_t t_start_us, t_credit_us;
+    uint64_t t_start_us;
     bool timer_on;
 } sink;
 
 static struct { uint32_t bytes, ms, kBps, work; } sink_last;
+
+/* Simulated work of work_us_per_kb per KB: bytes that may be taken now,
+ * from the total since the start (a per-read credit rounded each small read
+ * down and ran ~12 % fast on RP2350, where reads are a few bytes each). */
+static uint64_t paced_allowance(uint64_t t_start_us, uint32_t work_us_per_kb, uint32_t done) {
+    uint64_t total = (port_time_us64() - t_start_us) * 1024u / work_us_per_kb;
+    return total > done ? total - done : 0;
+}
 
 static void sink_timer(void *arg) {
     (void)arg;
@@ -88,7 +96,7 @@ static int sink_begin(usbnic_req_t *r, uint32_t len) {
     if (sink.work_us_per_kb > 100000) sink.work_us_per_kb = 100000;
     sink.conn = r;
     sink.content_len = len;
-    sink.t_start_us = sink.t_credit_us = time_us_64();
+    sink.t_start_us = port_time_us64();
     P.sink_runs++;
     LOG("http: POST /api/sink %lu bytes, work %lu us/KB", (unsigned long)len,
         (unsigned long)sink.work_us_per_kb);
@@ -99,13 +107,11 @@ static int sink_begin(usbnic_req_t *r, uint32_t len) {
  * window closed for the rest until the timer resumes the request */
 static size_t sink_data(usbnic_req_t *r, const void *p, size_t len) {
     (void)r; (void)p;
-    g_stats.last_http_ms = to_ms_since_boot(get_absolute_time());
+    g_stats.last_http_ms = port_time_ms();
     size_t n = len;
     if (sink.work_us_per_kb) {
-        uint64_t now = time_us_64();
-        uint64_t allowed = (now - sink.t_credit_us) * 1024u / sink.work_us_per_kb;
+        uint64_t allowed = paced_allowance(sink.t_start_us, sink.work_us_per_kb, sink.bytes);
         if (allowed < n) n = (size_t)allowed;
-        sink.t_credit_us += (uint64_t)n * sink.work_us_per_kb / 1024u;
         if (n < len && !sink.timer_on) {
             sink.timer_on = true;
             sys_timeout(1, sink_timer, NULL);
@@ -116,7 +122,7 @@ static size_t sink_data(usbnic_req_t *r, const void *p, size_t len) {
 }
 
 static void sink_end(usbnic_req_t *r, bool complete) {
-    uint32_t ms = (uint32_t)((time_us_64() - sink.t_start_us) / 1000);
+    uint32_t ms = (uint32_t)((port_time_us64() - sink.t_start_us) / 1000);
     if (sink.timer_on) { sys_untimeout(sink_timer, NULL); sink.timer_on = false; }
     sink.conn = NULL;
     if (!complete) {
@@ -157,7 +163,7 @@ static uint32_t crc32_nibble(uint32_t crc, const uint8_t *p, size_t n) {
 static struct {
     const usbnic_job_t *job;
     uint32_t crc, bytes, work_us_per_kb;
-    uint64_t t_start_us, t_credit_us;
+    uint64_t t_start_us;
 } C;
 
 static int consume_start(const usbnic_job_t *job) {
@@ -166,7 +172,7 @@ static int consume_start(const usbnic_job_t *job) {
     if (usbnic_job_param(job, "work", v, sizeof v)) C.work_us_per_kb = (uint32_t)strtoul(v, NULL, 10);
     if (C.work_us_per_kb > 100000) return 400;
     C.job = job;
-    C.t_start_us = C.t_credit_us = time_us_64();
+    C.t_start_us = port_time_us64();
     P.consume_runs++;
     usbnic_action_progress(0, "receiving");
     return 0;
@@ -179,14 +185,13 @@ static void consume_task(void) {
     for (int i = 0; i < 8; i++) {             /* <= 4 KB per pass, then let the loop run */
         size_t max = sizeof buf;
         if (C.work_us_per_kb) {               /* simulated work: 1 KB per work_us_per_kb */
-            uint64_t allowed = (time_us_64() - C.t_credit_us) * 1024u / C.work_us_per_kb;
+            uint64_t allowed = paced_allowance(C.t_start_us, C.work_us_per_kb, C.bytes);
             if (allowed < max) max = (size_t)allowed;
         }
         size_t n = max ? usbnic_source_read(s, buf, max) : 0;
         if (!n) break;
         C.crc = crc32_nibble(C.crc, buf, n);
         C.bytes += (uint32_t)n;
-        C.t_credit_us += (uint64_t)n * C.work_us_per_kb / 1024u;
     }
     uint32_t size = usbnic_source_size(s);
     if (size) usbnic_action_progress((uint8_t)((uint64_t)C.bytes * 100 / size), "receiving");
@@ -197,7 +202,7 @@ static void consume_task(void) {
         C.job = NULL;
         return;
     case USBNIC_SRC_END: {
-        uint32_t ms = (uint32_t)((time_us_64() - C.t_start_us) / 1000);
+        uint32_t ms = (uint32_t)((port_time_us64() - C.t_start_us) / 1000);
         char msg[80];
         snprintf(msg, sizeof msg, "%lu bytes crc32 %08lx in %lu ms = %lu KB/s", (unsigned long)C.bytes,
                  (unsigned long)C.crc, (unsigned long)ms,
@@ -227,7 +232,7 @@ static int wait_start(const usbnic_job_t *job) {
     if (ms > 600000) return 400;
     W.on = true;
     W.ms = ms;
-    W.t0 = time_us_64();
+    W.t0 = port_time_us64();
     P.wait_runs++;
     if (ms == 0) { W.on = false; usbnic_action_done(true, "waited 0 ms"); }
     return 0;
@@ -235,7 +240,7 @@ static int wait_start(const usbnic_job_t *job) {
 
 static void wait_task(void) {
     if (!W.on) return;
-    uint32_t el = (uint32_t)((time_us_64() - W.t0) / 1000);
+    uint32_t el = (uint32_t)((port_time_us64() - W.t0) / 1000);
     if (el < W.ms) { usbnic_action_progress((uint8_t)((uint64_t)el * 100 / W.ms), "waiting"); return; }
     W.on = false;
     char msg[40];

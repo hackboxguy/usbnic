@@ -30,6 +30,7 @@
 #include "class/net/ncm.h"
 #include "class/net/net_device.h"
 #include "usbnic_config.h"
+#include "usbnic_version.h"
 
 /* MAC the host-side adapter uses (filled from the UID in probe_ids_init). */
 uint8_t tud_network_mac_address[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
@@ -51,9 +52,9 @@ static tusb_desc_device_t const desc_device = {
     .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
     .bDeviceProtocol    = MISC_PROTOCOL_IAD,
     .bMaxPacketSize0    = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor           = PROBE_USB_VID,
-    .idProduct          = PROBE_USB_PID_NCM,
-    .bcdDevice          = 0x0100,
+    .idVendor           = USBNIC_USB_VID,
+    .idProduct          = USBNIC_USB_PID,
+    .bcdDevice          = USBNIC_BCD_DEVICE,   /* firmware major.minor */
     .iManufacturer      = STRID_MANUFACTURER,
     .iProduct           = STRID_PRODUCT,
     .iSerialNumber      = STRID_SERIAL,
@@ -86,7 +87,7 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
 /* ---- BOS + MS OS 2.0: compatible ID WINNCM so Windows 10 binds UsbNcm ---- */
 
 #define BOS_TOTAL_LEN     (TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
-#define MS_OS_20_DESC_LEN 0xB2
+#define MS_OS_20_DESC_LEN 0x2E   /* set header + config subset + function subset + WINNCM */
 #define VENDOR_REQ_MS_OS_20 1
 
 static uint8_t const desc_bos[] = {
@@ -110,18 +111,8 @@ static uint8_t const desc_ms_os_20[] = {
     U16_TO_U8S_LE(0x0014), U16_TO_U8S_LE(MS_OS_20_FEATURE_COMPATBLE_ID),
     'W', 'I', 'N', 'N', 'C', 'M', 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    /* registry property DeviceInterfaceGUIDs */
-    U16_TO_U8S_LE(MS_OS_20_DESC_LEN - 0x0A - 0x08 - 0x08 - 0x14),
-    U16_TO_U8S_LE(MS_OS_20_FEATURE_REG_PROPERTY),
-    U16_TO_U8S_LE(0x0007), U16_TO_U8S_LE(0x002A),
-    'D', 0, 'e', 0, 'v', 0, 'i', 0, 'c', 0, 'e', 0, 'I', 0, 'n', 0, 't', 0, 'e', 0,
-    'r', 0, 'f', 0, 'a', 0, 'c', 0, 'e', 0, 'G', 0, 'U', 0, 'I', 0, 'D', 0, 's', 0, 0, 0,
-    U16_TO_U8S_LE(0x0050),
-    /* {12345678-0D08-43FD-8B3E-127CA8AFFF9D} (from the TinyUSB example) */
-    '{', 0, '1', 0, '2', 0, '3', 0, '4', 0, '5', 0, '6', 0, '7', 0, '8', 0, '-', 0,
-    '0', 0, 'D', 0, '0', 0, '8', 0, '-', 0, '4', 0, '3', 0, 'F', 0, 'D', 0, '-', 0,
-    '8', 0, 'B', 0, '3', 0, 'E', 0, '-', 0, '1', 0, '2', 0, '7', 0, 'C', 0, 'A', 0,
-    '8', 0, 'A', 0, 'F', 0, 'F', 0, 'F', 0, '9', 0, 'D', 0, '}', 0, 0, 0, 0, 0,
+    /* no DeviceInterfaceGUIDs property: UsbNcm does not need one (the
+     * prototype carried the TinyUSB example GUID; removed in phase 2) */
 };
 TU_VERIFY_STATIC(sizeof(desc_ms_os_20) == MS_OS_20_DESC_LEN, "Incorrect size");
 
@@ -158,10 +149,10 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
             desc_str[1 + n++] = hex[tud_network_mac_address[i] & 0xF];
         }
         break;
-    case STRID_MANUFACTURER: s = PROBE_MANUFACTURER; break;
-    case STRID_PRODUCT:      s = PROBE_PRODUCT; break;
+    case STRID_MANUFACTURER: s = USBNIC_MANUFACTURER; break;
+    case STRID_PRODUCT:      s = USBNIC_PRODUCT; break;
     case STRID_SERIAL:       s = g_ids.uid_str; break;
-    case STRID_INTERFACE:    s = PROBE_INTERFACE_STR; break;
+    case STRID_INTERFACE:    s = USBNIC_INTERFACE_STR; break;
     default:
         return NULL;
     }

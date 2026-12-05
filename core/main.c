@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* usbnic core main loop: CDC-NCM USB network, DHCP, own-name DNS, mDNS,
  * HTTP (app), status LED, flight recorder, watchdog. */
-#include "hardware/watchdog.h"
 #include "lwip/init.h"
 #include "lwip/timeouts.h"
-#include "pico/bootrom.h"
-#include "pico/stdlib.h"
 #include "tusb.h"
+#include "usbnic/port.h"
 
 #include "blackbox.h"
 #include "core_api.h"
@@ -18,8 +16,19 @@
 #include "stats.h"
 #include "usbtrace.h"
 #include "usbnic_version.h"
+#include "usbnic/app.h"
+
+#define USBNIC_STR2(x) #x
+#define USBNIC_STR(x) USBNIC_STR2(x)
 
 extern uint8_t g_usb_config_index_last;
+
+/* Identity of the image at a findable place: `strings <file.bin> | grep
+ * usbnic-id:` works for every port and file format that is not compressed.
+ * rp2 also has it as picotool binary info (ports/rp2/port.c). */
+const char usbnic_id[] =
+    "usbnic-id:app=" USBNIC_APP_NAME ";board=" USBNIC_BOARD_NAME ";chip=" USBNIC_CHIP_NAME
+    ";version=" USBNIC_VERSION ";date=" USBNIC_SOURCE_DATE ";api=" USBNIC_STR(USBNIC_API_VERSION);
 
 void tud_mount_cb(void) {
     g_stats.usb_mounts++;
@@ -41,11 +50,12 @@ void tud_suspend_cb(bool remote_wakeup_en) {
 void tud_resume_cb(void) { LOG("usb: resume"); }
 
 int main(void) {
+    port_init();
     logring_init();
     probe_ids_init();
     blackbox_init();
     LOG("boot: session %lu, reset reason %s, fw %s %s", (unsigned long)g_bb_session,
-        g_ids.reset_reason, PROBE_VARIANT_STR, USBNIC_VERSION);
+        g_ids.reset_reason, PROBE_VARIANT_STR, usbnic_id);   /* keeps usbnic_id in the image */
     led_init();                         /* 0.9 s R/G/B self-test */
 
     ncm_profile_init();
@@ -62,11 +72,11 @@ int main(void) {
         g_ids.mac_host[0], g_ids.mac_host[1], g_ids.mac_host[2], g_ids.mac_host[3],
         g_ids.mac_host[4], g_ids.mac_host[5]);
 
-    watchdog_enable(PROBE_WATCHDOG_MS, true);
-    uint32_t t_prev = time_us_32(), loops = 0, t_sec = t_prev;
+    port_watchdog_start(PROBE_WATCHDOG_MS);
+    uint32_t t_prev = port_time_us(), loops = 0, t_sec = t_prev;
     for (;;) {
-        uint32_t t0 = time_us_32();
-#define PROF(i, call) do { call; uint32_t _t = time_us_32(); if (_t - t0 > g_stats.loop_part_max[i]) g_stats.loop_part_max[i] = _t - t0; t0 = _t; } while (0)
+        uint32_t t0 = port_time_us();
+#define PROF(i, call) do { call; uint32_t _t = port_time_us(); if (_t - t0 > g_stats.loop_part_max[i]) g_stats.loop_part_max[i] = _t - t0; t0 = _t; } while (0)
         PROF(0, tud_task());
         PROF(1, usbtrace_task());
         PROF(2, net_glue_poll());
@@ -76,15 +86,15 @@ int main(void) {
         PROF(6, led_task());
         PROF(7, blackbox_task());
         app_glue_task();                    /* the app's task(), net state, actions */
-        watchdog_update();
+        port_watchdog_feed();
         loops++;
         if (t0 - t_sec >= 1000000) { g_stats.loops_per_s = loops; loops = 0; t_sec = t0; }
         if (t0 - t_prev > g_stats.loop_max_us) g_stats.loop_max_us = t0 - t_prev;
         t_prev = t0;
         if (g_bootsel_at_ms &&
-            (int32_t)(to_ms_since_boot(get_absolute_time()) - g_bootsel_at_ms) >= 0) {
+            (int32_t)(port_time_ms() - g_bootsel_at_ms) >= 0) {
             app_glue_shutdown();            /* pins and buses safe before the reboot */
-            reset_usb_boot(0, 0);
+            port_reboot_to_bootloader();
         }
     }
 }

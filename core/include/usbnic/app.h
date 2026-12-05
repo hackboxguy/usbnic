@@ -3,8 +3,9 @@
  *
  * One app per image. The app defines `const usbnic_app_t usbnic_app` and the
  * core calls it; everything the app registers (routes, actions) is done from
- * init(). Identity that the host sees on USB (strings, hostname prefix) is
- * compile-time, in the app's app_config.h.
+ * init(). Identity that the host sees (USB product string, hostname prefix,
+ * <app>.usb alias) is compile-time and derived from the app name in
+ * core/usbnic_config.h; the app's app_config.h may override it.
  *
  * Threading: everything here runs in the single main loop (plan 5.5). No
  * function in this header may be called from an interrupt handler.
@@ -102,6 +103,12 @@ usbnic_source_state_t usbnic_source_state(const usbnic_source_t *s);
  *   POST /api/job/cancel        cancel the running job (200 even if none).
  *
  * One job runs at a time.
+ *
+ * Link policy (until phase 7, handheld mode): when the USB link goes down
+ * (unplug, suspend, host driver stops), the running job is cancelled. A job
+ * fed by an upload cannot continue anyway. Phase 7 runs jobs without any
+ * host and revisits this per action; the rule lives in one place,
+ * jobs_on_net() in core/app/app_glue.c.
  */
 
 /* flags */

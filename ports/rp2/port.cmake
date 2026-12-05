@@ -2,7 +2,7 @@
 #
 # rp2 port sources: WS2812 status LED (PIO) and pico-sdk libraries.
 function(usbnic_port_configure target)
-    target_sources(${target} PRIVATE ${USBNIC_ROOT}/ports/rp2/led.c)
+    target_sources(${target} PRIVATE ${USBNIC_ROOT}/ports/rp2/led.c ${USBNIC_ROOT}/ports/rp2/port.c)
     target_include_directories(${target} PRIVATE ${USBNIC_ROOT}/ports/rp2)
     pico_generate_pio_header(${target} ${USBNIC_ROOT}/ports/rp2/ws2812.pio)
     target_link_libraries(${target} PRIVATE

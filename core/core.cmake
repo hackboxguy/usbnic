@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The shared USB-network core: CDC-NCM (patched driver), netif glue, DHCP,
-# own-name DNS, mDNS, diagnostics. Phase 1 still calls pico-sdk directly in
-# several files; the port API (plan section 5.2) moves that behind ports/.
+# own-name DNS, mDNS, diagnostics, HTTP and the app API. Chip-specific calls
+# go through the port API (core/include/usbnic/port.h, ports/<port>/).
 set(USBNIC_CORE_DIR ${CMAKE_CURRENT_LIST_DIR})
+# Static RAM budget of the core (.data + .bss, everything except the app's own
+# variables), checked at link time with the app's USBNIC_APP_RAM_KB
+# (cmake/check_budget.cmake). Plan section 3 aims at 64 KB for 128 KB parts;
+# the measured core is ~74 KB (architecture.md, memory table).
+set(USBNIC_CORE_RAM_KB 80)
 set(USBNIC_TINYUSB_NET ${USBNIC_ROOT}/third_party/tinyusb/lib/networking)
 
 function(usbnic_core_configure target)

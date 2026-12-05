@@ -82,7 +82,7 @@ typedef size_t (*usbnic_fill_fn)(usbnic_req_t *r, uint8_t *dst, size_t max, uint
 void usbnic_resp_stream(usbnic_req_t *r, int status, const char *ctype, uint32_t len, usbnic_fill_fn fill);
 
 /* counters for /api/info */
-typedef struct { uint32_t conns, conns_max, refused, reqs, host_reject, stalled; } usbnic_http_stats_t;
+typedef struct { uint32_t conns, conns_max, refused, reqs, host_reject, stalled, mem_waits; } usbnic_http_stats_t;
 extern usbnic_http_stats_t g_http_stats;
 
 #endif /* USBNIC_HTTP_H */

@@ -75,6 +75,8 @@ Hard-won lessons that the core must keep (each cost a debugging round):
 | everything else (stacks, TinyUSB, stats, RAM-resident code) | ~13 KB | ~13 KB |
 | **Core total** | **~114 KB** | **≤ 64 KB**, leaving ≥ 48 KB for the app on a 128 KB part |
 
+**Measured after the phase 2 diet (2026-12-05):** static RAM 76 KB on both rp2 chips (limit in the link-time check: 80 KB core + 8 KB app), plus a C heap peak of 12 KB. `MEM_SIZE` is 20 KB, not 16: with a smaller TCP send buffer the download fell to 412 KB/s. On a 128 KB part that leaves about 40 KB for the app, not 48. Accepted; the 64 KB figure above was the estimate. Further cuts for the STM32 port are per-board settings (phase 8).
+
 The targets are starting values. The RAM diet happens in phase 2 on rp2, where the throughput numbers can be re-measured after each cut. rp2 boards may keep larger values through per-board configuration.
 
 Board-specific caveats recorded up front:
@@ -440,7 +442,7 @@ A battery-powered field tool: the PC is only needed to prepare jobs. Target boar
 ### Phase 8: second port + lite tier
 - Port to the **STM32F411 Black Pill** (128 KB RAM; the F401 is out, see §3). It depends on the phase 2 RAM diet. Port-defined flight-recorder slots, `dfu-util` flashing. Revise the port API from what this port shows.
 - Then a **SAMD21 (XIAO)** lite feasibility spike: lwIP/NTB/page sizes for 32 KB. No lite machinery is added to the core before the spike says it fits.
-- **Accept:** probe hosttest passes on the F411 Black Pill, with ≥ 48 KB RAM free for an app. SAMD21 either passes a reduced hosttest or is documented as not feasible, with numbers.
+- **Accept:** probe hosttest passes on the F411 Black Pill, with ≥ 40 KB RAM free for an app. SAMD21 either passes a reduced hosttest or is documented as not feasible, with numbers.
 
 ### Phase 9: `can` app
 - Target boards with a real CAN controller: STM32G4 (FDCAN) or F411 Black Pill + transceiver (bxCAN). For rp2: an external MCP2515/MCP251xFD over SPI. PIO-based `can2040` is GPL-3.0 and therefore excluded (see §7).
@@ -555,3 +557,4 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 
 - §8: new phase 2b, the `tapster` app (touch pulses from the web UI), with the safety rules taken from the tapster project. §10 decision 15; two points in it are open.
 - §10 decision 16: USB strings accepted; the test VID/PID stays through phase 2.
+- §3: measured RAM after the diet recorded (76 KB static, 20 KB lwIP heap); the phase 8 acceptance is ≥ 40 KB free for an app.

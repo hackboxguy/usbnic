@@ -26,7 +26,7 @@ The "network connected" notification must be sent again on every `SetInterface(a
 
 Windows sends DNS queries to every adapter that has a DNS server, including this one. The managed PC sent about 860 foreign lookups in five minutes: general internet names, `wpad.*`, directory-service SRV records and internal company names. The device:
 
-- answers A for `<host>.usb`, `<host>.local` and `probe.usb`;
+- answers A for `<host>.usb`, `<host>.local` and `<app>.usb`;
 - answers **REFUSED** for everything else. NXDOMAIN would be cached as "does not exist" and could shadow a real name; REFUSED makes Windows ask its other DNS servers. The device never forwards and never recurses;
 - answers `<host>.local` over unicast DNS too. Windows asks unicast DNS first, and an error answer there delayed the mDNS fallback by several seconds.
 
@@ -44,6 +44,7 @@ Bulk IN (device to host) is the limit: about 8.6 packets of 64 B per ms on full 
 
 - **Never drop a TX frame on a timeout.** Dropping after 50 ms cost a TCP retransmission (~3 s) per drop. A 256 KB download took 3.3 s and failed on the managed PC. The TX path now spins in `tud_task()` for up to 5 ms, then queues (24 slots). Draining only from the main loop halved throughput, so the bounded spin stays.
 - **USB IRQ code in RAM** on RP2040 (`PICO_RP2040_USB_FAST_IRQ=1`). Flash-cache misses in the IRQ path halved bulk-IN speed.
+- **Keep spinning while frames are queued.** Until phase 2 the TX path spun only while its queue was empty. One 5 ms hiccup during a long download (the page polling `/api/info` once a second was enough) put a frame into the queue, and from then on every frame went through the queue, drained only from the main loop at ~300 KB/s. TCP kept the queue from ever emptying, so the rest of the download stayed slow. The spin now drains the queue first (order kept), then sends, for up to 5 ms, and only then queues. `/api/info` → `txq_spills` counts frames that still had to be queued.
 
 Measured with 4 MB transfers in the browser page:
 
@@ -56,7 +57,7 @@ Measured with 4 MB transfers in the browser page:
 
 ## 8. Browser security
 
-Chrome and Edge treat `http://192.168.7.1/` and `http://<host>.local/` as non-secure origins. Protection is the per-boot token plus the Host/Origin checks (architecture.md, "HTTP and security"). In the CSRF self-test on both PCs, a simple cross-origin POST was rejected by the device (403), and a cross-origin POST with the token header failed at the preflight. The device never saw it.
+Chrome and Edge treat `http://<device address>/` and `http://<host>.local/` as non-secure origins. Protection is the per-boot token plus the Host/Origin checks (architecture.md, "HTTP and security"). In the CSRF self-test on both PCs, a simple cross-origin POST was rejected by the device (403), and a cross-origin POST with the token header failed at the preflight. The device never saw it.
 
 ## 9. Proxy
 

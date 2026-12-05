@@ -34,7 +34,7 @@ all: check-submodules
 	echo "$$combos" | while read app board; do \
 	    echo "=== $$app / $$board"; \
 	    $(CMAKE) -S . -B build/$$app-$$board -G "$(GENERATOR)" \
-	        -DUSBNIC_APP=$$app -DUSBNIC_BOARD=$$board -DUSBNIC_EXTRA_DEFS= -DUSBNIC_EXP_TAG= \
+	        -DUSBNIC_APP=$$app -DUSBNIC_BOARD=$$board -DUSBNIC_EXTRA_DEFS= -DUSBNIC_EXP_TAG= -DUSBNIC_VERSION_OVERRIDE=$(USBNIC_VERSION) \
 	        $(CMAKE_EXTRA) >build/.cfg-$$app-$$board.log 2>&1 \
 	        || { cat build/.cfg-$$app-$$board.log; exit 1; }; \
 	    grep "usbnic: app=" build/.cfg-$$app-$$board.log; \
@@ -58,12 +58,12 @@ exp: check-submodules
 	    { echo "usage: make exp APP=<app> BOARD=<board> EXP_TAG=<tag> EXP_DEFS='NAME=1;...'" >&2; exit 1; }
 	$(CMAKE) -S . -B build/exp-$(EXP_TAG)-$(APP)-$(BOARD) -G "$(GENERATOR)" \
 	    -DUSBNIC_APP=$(APP) -DUSBNIC_BOARD=$(BOARD) "-DUSBNIC_EXTRA_DEFS=$(EXP_DEFS)" \
-	    -DUSBNIC_EXP_TAG=$(EXP_TAG) $(CMAKE_EXTRA) >/dev/null
+	    -DUSBNIC_EXP_TAG=$(EXP_TAG) -DUSBNIC_VERSION_OVERRIDE= $(CMAKE_EXTRA) >/dev/null
 	$(CMAKE) --build build/exp-$(EXP_TAG)-$(APP)-$(BOARD)
 
 # make flash [APP=probe] [BOARD=...] [UF2=file]: software BOOTSEL + copy
 flash:
-	APP=$(or $(APP),probe) BOARD=$(BOARD) tools/flash.sh $(UF2)
+	APP=$(APP) BOARD=$(BOARD) tools/flash.sh $(UF2)
 
 check-submodules:
 	@mkdir -p build

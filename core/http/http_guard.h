@@ -9,10 +9,10 @@
 #include <stddef.h>
 
 typedef struct {
-    const char *ip;            /* "192.168.7.1" */
+    const char *ip;            /* "10.218.234.1" */
     const char *hostname;      /* "<prefix>-xxxx": allows .local and .usb */
-    const char *alias;         /* e.g. "probe.usb" */
-    const char *token_header;  /* e.g. "X-Probe-Token" */
+    const char *alias;         /* e.g. "probe.usb" (<app>.usb) */
+    const char *token_header;  /* "X-Usbnic-Token" */
     const char *token;         /* per-boot token */
 } http_guard_t;
 

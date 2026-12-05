@@ -6,7 +6,7 @@ A usbnic device plugs into a PC and appears as a **USB network adapter** (CDC-NC
 
 Each **app** turns a dongle into a specific tool (diagnostics, JTAG, CAN, I2C/SPI bridges, LED control, …). All apps share one core and build for several **boards**.
 
-> **Status: phase 2 in progress.** The `probe` diagnostics app builds for both reference boards. It is the prototype that passed driverless tests on managed Windows 11 PCs and Linux, now on the usbnic core with its own HTTP server and the app API (actions, jobs, data sources). The USB IDs (`CAFE:4001`, a test VID) and names are still the prototype's; phase 2 replaces them. See [docs/implementation-plan.md](docs/implementation-plan.md) and [docs/architecture.md](docs/architecture.md).
+> **Status: phase 2 in progress.** The `probe` diagnostics app builds for both reference boards. It is the prototype that passed driverless tests on managed Windows 11 PCs and Linux, now on the usbnic core with its own HTTP server, the app API (actions, jobs, data sources) and the port API. Names and addressing are final; the USB IDs are still a test VID (`CAFE:4001`) until a pid.codes PID is granted. The renamed device has not yet been retested on managed Windows PCs. See [docs/implementation-plan.md](docs/implementation-plan.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
 
@@ -27,21 +27,23 @@ make                               # all supported app x board combinations -> o
 | `make flash` | flash the attached board (see below) |
 | `make clean` | removes `build/` and `out/` |
 
-Images are written to `out/usbnic-<app>-<board>-<version>.uf2`.
+Images are written to `out/usbnic-<app>-<board>-<version>.uf2`. Each build also checks the RAM and flash budget and prints it.
+
+**Version.** The version comes from git (`git describe --tags`). A source archive has no git metadata: `git archive` and GitHub's source downloads fill in the `VERSION` file automatically. For any other copy, pass the version in: `make USBNIC_VERSION=1.2.3` (and set `SOURCE_DATE_EPOCH` for the build date). Without either, the image says `0.0.0-unknown` and 1970, and the build warns; never release such an image. `picotool info -a <file.uf2>` or `strings <file.bin> | grep usbnic-id:` shows what an image is.
 
 Requirements (Linux): `arm-none-eabi-gcc` with newlib, CMake ≥ 3.13, Ninja (optional) or make, a host C/C++ compiler and git. The first build fetches and compiles `picotool` once (pico-sdk pins its version) into `build/_picotool`. To use another pico-sdk checkout: `make PICO_SDK_PATH=/path/to/pico-sdk`.
 
 ## Flash and test (Linux)
 
 ```sh
-make flash                                   # newest image for the attached board
+make flash                                   # newest image for the attached device's board and app
 make flash UF2=out/usbnic-probe-rp2040-zero-<version>.uf2
 tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, throughput
 ```
 
-`make flash` asks running usbnic firmware to reboot into its bootloader (token-protected `POST /api/bootsel`). Otherwise hold BOOT and tap RESET. It picks the image for the chip the bootloader reports and refuses a UF2 built for the other chip. Mounting the bootloader drive uses `sudo`.
+`make flash` finds a running usbnic device, reads its board and app, and asks it to reboot into its bootloader (token-protected `POST /api/bootsel`). It refuses an image built for another board (`FORCE=1` overrides). A board without running usbnic firmware: hold BOOT and tap RESET; the image is then chosen by the chip the bootloader reports. Mounting the bootloader drive uses `sudo`.
 
-Then open `http://192.168.7.1/`, `http://probe.usb/` or `http://fpga-probe-xxxx.local/`. Windows: see [docs/windows-checklist.md](docs/windows-checklist.md) and [docs/windows-notes.md](docs/windows-notes.md).
+Then open `http://probe.usb/` or `http://probe-xxxx.local/` (`xxxx`: the last 4 hex digits of the chip ID). Each device has its own address, a `/30` derived from its chip ID (`10.2xx.yyy.1`; the PC gets `.2`), so several devices can be plugged in at once; with two of the same app, use the `<app>-xxxx` names. Windows: see [docs/windows-checklist.md](docs/windows-checklist.md) and [docs/windows-notes.md](docs/windows-notes.md).
 
 **Android** (USB-C phones): the page works, but only with **Wi-Fi and mobile data switched off**. Android otherwise keeps its own network as the default and does not send browser traffic to the dongle. See [docs/android-notes.md](docs/android-notes.md).
 
@@ -66,7 +68,7 @@ cmake/             board/app matching, version stamp, combination list
 third_party/       pinned submodules: pico-sdk 2.3.1, TinyUSB 0.18.0, lwIP 2.2.1
 tools/hosttest/    Linux host regression test against an attached device
 tools/unittest/    native unit tests
-tools/flash.sh     flashing front-end (software BOOTSEL)
+tools/flash.sh     flashing front-end (finds the device, software BOOTSEL, board check)
 docs/              implementation plan and design notes
 ```
 

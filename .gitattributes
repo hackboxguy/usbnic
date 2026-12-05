@@ -1,0 +1,2 @@
+# git archive (and GitHub source downloads) fill in VERSION: see cmake/version.cmake
+VERSION export-subst

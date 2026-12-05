@@ -32,7 +32,7 @@ static void dns_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     if (q.qend < 0) {
         rcode = DNS_RCODE_FORMERR;
         LOG("dns: malformed query from %s", ipaddr_ntoa(addr));
-    } else if (dns_is_own_name(q.name, g_ids.hostname, PROBE_DNS_ALIAS)) {
+    } else if (dns_is_own_name(q.name, g_ids.hostname, USBNIC_DNS_ALIAS)) {
         g_stats.dns_q_own++;
         rcode = DNS_RCODE_OK;
         if (q.qtype == DNS_T_A && q.qclass == DNS_C_IN) ancount = 1;   /* else NODATA */

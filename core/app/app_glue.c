@@ -21,6 +21,12 @@ void usbnic_set_busy(bool b) {
 
 bool usbnic_app_busy(void) { return busy; }
 
+/* The one place for the job/link policy (usbnic/app.h): until phase 7,
+ * leaving LINK_UP or above cancels the running job. */
+static void jobs_on_net(usbnic_net_state_t from, usbnic_net_state_t to) {
+    if (from >= USBNIC_NET_LINK_UP && to < USBNIC_NET_LINK_UP) action_abort_job("USB link down");
+}
+
 static usbnic_net_state_t compute(void) {
     if (!tud_mounted() || tud_suspended()) return USBNIC_NET_DOWN;
     if (!ncm_data_alt_active()) return USBNIC_NET_USB_MOUNTED;
@@ -39,7 +45,7 @@ void app_glue_task(void) {
     usbnic_net_state_t s = compute();
     if (s != net_state) {
         LOG("app: net %s -> %s", names[net_state], names[s]);
-        if (s < USBNIC_NET_LINK_UP && net_state >= USBNIC_NET_LINK_UP) action_net_down();
+        jobs_on_net(net_state, s);
         net_state = s;
         if (usbnic_app.on_net) usbnic_app.on_net(s);
     }
@@ -48,6 +54,6 @@ void app_glue_task(void) {
 }
 
 void app_glue_shutdown(void) {
-    action_net_down();
+    action_abort_job("rebooting");
     if (usbnic_app.shutdown) usbnic_app.shutdown();
 }

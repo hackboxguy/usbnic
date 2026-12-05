@@ -4,71 +4,86 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "hardware/flash.h"
-#include "hardware/sync.h"
-#include "pico/stdlib.h"
 #include "tusb.h"
+#include "usbnic/port.h"
 
 #include "logring.h"
 #include "stats.h"
 #include "core_api.h"
 #include "usbtrace.h"
 
-#define BB_SLOTS      4
-#define BB_SLOT_SIZE  (16 * 1024)
-#define BB_OFFSET     (PICO_FLASH_SIZE_BYTES - BB_SLOTS * BB_SLOT_SIZE)
 #define BB_MAGIC      0x58425250u          /* "PRBX" */
 #define BB_MAX_WRITES 24                   /* per boot, bounds flash wear */
+#define BB_PAGE       256u                 /* write unit; a multiple of the port's write_size */
 
 typedef struct {
     uint32_t magic, session, uptime_ms, len;
 } bb_hdr_t;
 
 uint32_t g_bb_session, g_bb_writes;
+static unsigned nslots;
+static uint32_t slot_size;
 static unsigned my_slot;
 static uint32_t next_at_ms;                /* 0 = nothing scheduled */
 static bool was_mounted;
 static uint32_t mount_ms;
 static uint8_t plan_idx;
 static uint32_t last_snap_ms;
-static unsigned long last_snap_total;
-static uint8_t buf[BB_SLOT_SIZE] __attribute__((aligned(4)));
+static uint32_t last_snap_total;
 
-static const bb_hdr_t *slot_hdr(unsigned s) {
-    return (const bb_hdr_t *)(XIP_BASE + BB_OFFSET + s * BB_SLOT_SIZE);
+unsigned blackbox_slots(void) { return nslots; }
+
+static bool slot_hdr(unsigned s, bb_hdr_t *h) {
+    return port_slot_read(s, 0, h, sizeof *h) && h->magic == BB_MAGIC &&
+           h->session != 0xFFFFFFFFu && h->len <= slot_size - sizeof *h;
 }
 
 void blackbox_init(void) {
+    nslots = port_slot_count();
+    if (nslots > 8) nslots = 8;            /* /api/bb0..7.txt */
+    slot_size = port_slot_size();
+    _Static_assert(BB_PAGE % 4 == 0, "page");
     uint32_t max = 0;
-    for (unsigned s = 0; s < BB_SLOTS; s++) {
-        const bb_hdr_t *h = slot_hdr(s);
-        if (h->magic == BB_MAGIC && h->session > max && h->session != 0xFFFFFFFFu) max = h->session;
-    }
+    bb_hdr_t h;
+    for (unsigned s = 0; s < nslots; s++)
+        if (slot_hdr(s, &h) && h.session > max) max = h.session;
     g_bb_session = max + 1;
-    my_slot = g_bb_session % BB_SLOTS;
+    my_slot = nslots ? g_bb_session % nslots : 0;
 }
 
+/* The snapshot is written page by page straight from the log ring (no
+ * staging buffer). Erase and each page write block interrupts briefly
+ * (rp2: ~50 ms per 4 KB sector, ~1 ms per page); nothing is logged while
+ * this runs, so the ring does not move under us. */
 static void snapshot(void) {
-    bb_hdr_t h = {BB_MAGIC, g_bb_session, to_ms_since_boot(get_absolute_time()), 0};
-    size_t room = BB_SLOT_SIZE - sizeof h;
-    h.len = (uint32_t)logring_copy((char *)buf + sizeof h, room);
-    memcpy(buf, &h, sizeof h);
+    if (!nslots) return;
+    bb_hdr_t h = {BB_MAGIC, g_bb_session, port_time_ms(), 0};
+    size_t room = slot_size - sizeof h;
+    size_t n = logring_used() < room ? logring_used() : room;
+    h.len = (uint32_t)n;
+    uint32_t start = logring_total() - (uint32_t)n;   /* newest n bytes */
     last_snap_total = logring_total();
     last_snap_ms = h.uptime_ms;
-    size_t prog = (sizeof h + h.len + FLASH_PAGE_SIZE - 1) & ~(size_t)(FLASH_PAGE_SIZE - 1);
-    if (prog > BB_SLOT_SIZE) prog = BB_SLOT_SIZE;
-    memset(buf + sizeof h + h.len, 0xFF, prog - sizeof h - h.len);
+    uint32_t total = (uint32_t)(sizeof h + n);
 
-    uint32_t off = BB_OFFSET + my_slot * BB_SLOT_SIZE;
-    uint32_t irq = save_and_disable_interrupts();    /* ~100 ms; USB NAKs meanwhile */
-    flash_range_erase(off, BB_SLOT_SIZE);
-    flash_range_program(off, buf, prog);
-    restore_interrupts(irq);
+    if (!port_slot_erase(my_slot)) return;
+    uint32_t page[BB_PAGE / 4];
+    for (uint32_t off = 0; off < total; off += BB_PAGE) {
+        uint8_t *pg = (uint8_t *)page;
+        size_t k = 0;
+        memset(pg, 0xFF, BB_PAGE);
+        if (off == 0) { memcpy(pg, &h, sizeof h); k = sizeof h; }
+        uint32_t text = off + (uint32_t)k - (uint32_t)sizeof h;   /* offset into the text */
+        size_t want = BB_PAGE - k;
+        if (text + want > n) want = n - text;
+        logring_read(start + text, (char *)pg + k, want);
+        if (!port_slot_write(my_slot, off, pg, BB_PAGE)) return;
+    }
     g_bb_writes++;
 }
 
 void blackbox_trigger(uint32_t delay_ms) {
-    uint32_t at = to_ms_since_boot(get_absolute_time()) + delay_ms;
+    uint32_t at = port_time_ms() + delay_ms;
     if (next_at_ms == 0 || at < next_at_ms) next_at_ms = at ? at : 1;
 }
 
@@ -86,7 +101,7 @@ static const uint32_t plan_ms[] = {3000, 8000, 20000, 60000};
 #define BB_FAST_WRITES       16
 
 void blackbox_task(void) {
-    uint32_t now = to_ms_since_boot(get_absolute_time());
+    uint32_t now = port_time_ms();
     bool m = tud_mounted();
     if (m && !was_mounted) { mount_ms = now; plan_idx = 0; }
     was_mounted = m;
@@ -109,14 +124,21 @@ void blackbox_task(void) {
     }
 }
 
-bool blackbox_get(unsigned n, const char **data, int *len, uint32_t *session, uint32_t *uptime_ms) {
-    if (n >= BB_SLOTS || n >= g_bb_session) return false;
+bool blackbox_get(unsigned n, uint32_t *len, uint32_t *session, uint32_t *uptime_ms) {
+    if (n >= nslots || n >= g_bb_session) return false;
     uint32_t want = g_bb_session - n;
-    const bb_hdr_t *h = slot_hdr(want % BB_SLOTS);
-    if (h->magic != BB_MAGIC || h->session != want || h->len > BB_SLOT_SIZE - sizeof *h) return false;
-    *data = (const char *)(h + 1);
-    *len = (int)h->len;
-    *session = h->session;
-    *uptime_ms = h->uptime_ms;
+    bb_hdr_t h;
+    if (!slot_hdr(want % nslots, &h) || h.session != want) return false;
+    *len = h.len;
+    *session = h.session;
+    *uptime_ms = h.uptime_ms;
     return true;
+}
+
+bool blackbox_read(unsigned n, uint32_t session, uint32_t off, void *buf, size_t len) {
+    bb_hdr_t h;
+    if (n >= nslots || !slot_hdr(session % nslots, &h) || h.session != session ||
+        off > h.len || len > h.len - off)
+        return false;
+    return port_slot_read(session % nslots, (uint32_t)sizeof h + off, buf, len);
 }

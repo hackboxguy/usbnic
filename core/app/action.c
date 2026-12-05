@@ -361,4 +361,4 @@ void action_task(void) {
     if (J.res.state == JOB_DONE && J.job.src && !upload.req && upload.ring) source_release();
 }
 
-void action_net_down(void) { job_abort("USB link down"); }
+void action_abort_job(const char *why) { job_abort(why); }

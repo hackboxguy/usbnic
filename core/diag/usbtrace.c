@@ -5,8 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "hardware/sync.h"
-#include "pico/stdlib.h"
+#include "usbnic/port.h"
 #include "device/dcd.h"
 
 #include "blackbox.h"
@@ -27,10 +26,10 @@ volatile uint32_t g_last_setup_ms;
 static uint8_t last_setup[8];
 
 static void tr_put(uint8_t kind, const uint8_t *b, uint32_t x) {
-    uint32_t irq = save_and_disable_interrupts();
+    uint32_t irq = port_irq_save();
     if (tr_w - tr_r < TR_N) {
         tr_ent_t *e = &tr[tr_w % TR_N];
-        e->t_ms = to_ms_since_boot(get_absolute_time());
+        e->t_ms = port_time_ms();
         e->kind = kind;
         if (b) memcpy(e->b, b, 8); else memset(e->b, 0, 8);
         e->x = x;
@@ -38,7 +37,7 @@ static void tr_put(uint8_t kind, const uint8_t *b, uint32_t x) {
     } else {
         tr_lost++;
     }
-    restore_interrupts(irq);
+    port_irq_restore(irq);
 }
 
 void __real_dcd_event_handler(dcd_event_t const *event, bool in_isr);
@@ -46,7 +45,7 @@ void __wrap_dcd_event_handler(dcd_event_t const *event, bool in_isr) {
     switch (event->event_id) {
     case DCD_EVENT_SETUP_RECEIVED:
         memcpy(last_setup, &event->setup_received, 8);
-        g_last_setup_ms = to_ms_since_boot(get_absolute_time());
+        g_last_setup_ms = port_time_ms();
         tr_put(DCD_EVENT_SETUP_RECEIVED, last_setup, 0);
         break;
     case DCD_EVENT_BUS_RESET:

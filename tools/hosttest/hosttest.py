@@ -28,6 +28,10 @@ import sys
 import time
 import zlib
 
+# from GET /api/session (main() fills them in; these are older firmware's)
+TOKEN_HEADER = "X-Probe-Token"
+ALIAS = "probe.usb"
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -47,6 +51,10 @@ class Report:
     def failed(self):
         return [r for r in self.results if not r["pass"]]
 
+
+# lwIP heap the device must keep free at any time (one DHCP/DNS/mDNS reply
+# plus ARP); the server holds back response data below its own reserve
+MEM_MARGIN = 2048
 
 # ---------------------------------------------------------------- HTTP
 
@@ -69,6 +77,38 @@ def req(ip, method, path, headers=None, body=None, timeout=10):
     hdrs = {k.lower(): v for k, v in r.getheaders()}
     c.close()
     return r.status, hdrs, data
+
+
+def find_devices():
+    """Device addresses of usbnic links on this PC: the host side holds .2 of
+    a UID-derived 10.200-249.x.0/30, or 192.168.7.2/24 (fixed-address build)."""
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True).stdout
+    found = []
+    for m in re.finditer(r"inet (\d+)\.(\d+)\.(\d+)\.(\d+)/(\d+)", out):
+        a, b, c, d, n = map(int, m.groups())
+        if (a == 10 and 200 <= b < 250 and d == 2 and n == 30) or (a, b, c, d, n) == (192, 168, 7, 2, 24):
+            found.append(f"{a}.{b}.{c}.1")
+    return found
+
+
+class MemPeaks:
+    """lwIP heap peak per test section: read lwip_mem_max, then restart it
+    (POST /api/diag/reset-max; firmware without it gives one peak for all)."""
+    def __init__(self, ip, token):
+        self.ip, self.token, self.peaks = ip, token, []
+        self.ok = bool(token)
+        self.reset()
+
+    def reset(self):
+        if self.ok:
+            s, _, _ = req(self.ip, "POST", "/api/diag/reset-max", headers={TOKEN_HEADER: self.token})
+            self.ok = s == 200
+
+    def mark(self, name):
+        i = get_info(self.ip)
+        self.peaks.append({"section": name, "lwip_mem_max": i.get("lwip_mem_max"),
+                           "heap_arena": i.get("heap_arena"), "txq_max": i.get("txq_max")})
+        self.reset()
 
 
 def get_info(ip):
@@ -113,7 +153,7 @@ def dns_parse(d):
 def test_dns(rep, ip, info):
     rep.section("DNS (own names, REFUSED for the rest)")
     host = info["hostname"]
-    for name in (host + ".usb", host + ".local", "probe.usb", host.upper() + ".USB"):
+    for name in (host + ".usb", host + ".local", ALIAS, host.upper() + ".USB"):
         tid, pkt = dns_query(name)
         d, _ = dns_send(ip, pkt)
         r = dns_parse(d) if d else None
@@ -259,6 +299,17 @@ def test_page(rep, ip, info):
     rep.check("/api/info has the expected keys", not missing, f"missing {missing}" if missing else
               f"{info['fw_variant']} {info['fw_build']} {info['board']} {info['chip']} {info['ncm_profile']}")
     rep.check("hostname matches uid", info["hostname"].endswith(info["uid"][-4:].lower()), info["hostname"])
+    if "api" in info:                           # phase 2 identity (plan 7.1, 7.2)
+        app = info["app"]["name"]
+        uid = bytes.fromhex(info["uid"])
+        derived = f"10.{200 + uid[6] % 50}.{uid[7]}.1"
+        if ip == "192.168.7.1":
+            print("  INFO  fixed-address build (USBNIC_FIXED_IP): /30 check skipped")
+        else:
+            rep.check("address is the UID-derived /30 (plan 7.2)", ip == derived and info["host_ip"] ==
+                      derived[:-1] + "2", f"{ip}, host {info['host_ip']}, expected {derived}")
+        rep.check("hostname <app>-<4 hex>, alias <app>.usb", info["hostname"] == f"{app}-{info['uid'][-4:].lower()}"
+                  and ALIAS == f"{app}.usb", f"{info['hostname']}, {ALIAS}")
     return tok.group(0) if tok else None
 
 
@@ -350,10 +401,21 @@ def test_http_server(rep, ip, info):
     d = sk.recv(4096)
     sk.close()
     rep.check("header > 1 KB -> 431", d.startswith(b"HTTP/1.1 431"), d[:20].decode(errors="replace"))
-    s, _, _ = req(ip, "POST", "/api/sink", headers={"X-Probe-Token": "0" * 32}, body=os.urandom(32768))
+    s, _, _ = req(ip, "POST", "/api/sink", headers={TOKEN_HEADER: "0" * 32}, body=os.urandom(32768))
     rep.check("refused POST with 32 KB body: 403 arrives (body drained, no RST)", s == 403, str(s))
     s, _, _ = req(ip, "GET", "/api/bb9.txt")
     rep.check("GET /api/bb9.txt -> 404", s == 404, str(s))
+    # flight-recorder downloads keep no shared state: overlapping ones stay intact
+    s, _, ref = req(ip, "GET", "/api/bb1.txt")
+    if s == 200 and len(ref) > 4096:
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(3) as ex:
+            outs = list(ex.map(lambda p: req(ip, "GET", p)[2], ["/api/bb1.txt", "/api/bb1.txt", "/api/bb2.txt"]))
+        _, _, ref2 = req(ip, "GET", "/api/bb2.txt")
+        rep.check("3 overlapping /api/bbN.txt downloads equal single ones",
+                  outs[0] == ref and outs[1] == ref and outs[2] == ref2, f"{len(ref)} / {len(ref2)} B")
+    else:
+        print("  SKIP  overlapping recorder downloads (bb1 empty or short)")
     # clickjacking: no response may be framed by another page
     for m, path, hd in (("GET", "/", None), ("GET", "/api/info", None), ("GET", "/nonexistent", None),
                         ("GET", "/api/info", {"Host": "evil.example"})):
@@ -378,7 +440,7 @@ def wait_job(ip, job, timeout=30.0):
 def test_actions(rep, ip, token):
     """App API (phase 2): action list, one job at a time, data source."""
     rep.section("app API: actions and jobs")
-    T = {"X-Probe-Token": token}
+    T = {TOKEN_HEADER: token}
     s, _, b = req(ip, "GET", "/api/session")
     sess = json.loads(b)
     info = get_info(ip)
@@ -404,10 +466,12 @@ def test_actions(rep, ip, token):
     job = r.get("job")
     rep.check("start probe.wait ms=5000 -> 200 running", s == 200 and r.get("state") == "running", f"{s} {b[:80]!r}")
     time.sleep(0.6)
-    s, _, b = req(ip, "POST", "/api/action/probe.wait?ms=10", headers=T)
+    s, h, b = req(ip, "POST", "/api/action/probe.wait?ms=10", headers=T)
     busy = json.loads(b) if b.startswith(b"{") else {}
     rep.check("second start while running -> 409 with the running job",
               s == 409 and busy.get("job") == job and busy.get("action") == "probe.wait", f"{s} {b[:80]!r}")
+    rep.check("409 refusal says Connection: close (the body is not read)",
+              h.get("connection", "").lower() == "close", h.get("connection", "missing"))
     s, _, b = req(ip, "GET", "/api/job")
     j = json.loads(b)
     rep.check("GET /api/job: running, progress 5..95 %", j.get("job") == job and j.get("state") == "running"
@@ -457,7 +521,7 @@ def test_actions(rep, ip, token):
               f"{len(body) / dt / 1024:.0f} KB/s")
     # upload aborted halfway: the job fails, the next one can start
     sk = socket.create_connection((ip, 80), timeout=5)
-    sk.sendall(f"POST /api/action/probe.consume HTTP/1.1\r\nHost: {ip}\r\nX-Probe-Token: {token}\r\n"
+    sk.sendall(f"POST /api/action/probe.consume HTTP/1.1\r\nHost: {ip}\r\n{TOKEN_HEADER}: {token}\r\n"
                f"Content-Length: 1048576\r\n\r\n".encode() + bytes(200000))
     time.sleep(0.5)
     s, _, b = req(ip, "GET", "/api/job")
@@ -477,7 +541,7 @@ def test_http_stall(rep, ip, token):
     before = get_info(ip)
     # 1. POST that sends half its body, then nothing
     post = socket.create_connection((ip, 80), timeout=5)
-    post.sendall(f"POST /api/sink?work=0 HTTP/1.1\r\nHost: {ip}\r\nX-Probe-Token: {token}\r\n"
+    post.sendall(f"POST /api/sink?work=0 HTTP/1.1\r\nHost: {ip}\r\n{TOKEN_HEADER}: {token}\r\n"
                  f"Content-Length: 1048576\r\n\r\n".encode() + bytes(65536))
     # 2. GET whose response is never read (window closes)
     get = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -486,7 +550,7 @@ def test_http_stall(rep, ip, token):
     get.connect((ip, 80))
     get.sendall(f"GET /api/source?kb=4096 HTTP/1.1\r\nHost: {ip}\r\n\r\n".encode())
     time.sleep(1)
-    s, _, _ = req(ip, "POST", "/api/sink?work=0", headers={"X-Probe-Token": token}, body=b"x" * 10)
+    s, _, _ = req(ip, "POST", "/api/sink?work=0", headers={TOKEN_HEADER: token}, body=b"x" * 10)
     rep.check("second upload while the first is stuck -> 503", s == 503, str(s))
     mid = get_info(ip)                  # http_conns includes this request
     time.sleep(25)
@@ -496,7 +560,7 @@ def test_http_stall(rep, ip, token):
               f"stalled +{after['http_stalled'] - before['http_stalled']}, conns {mid['http_conns']} -> {after['http_conns']}")
     rep.check("stuck upload counted as aborted", app_n(after, "sink_aborts") - app_n(before, "sink_aborts") == 1,
               f"sink_aborts +{app_n(after, 'sink_aborts') - app_n(before, 'sink_aborts')}")
-    s, _, b = req(ip, "POST", "/api/sink?work=0", headers={"X-Probe-Token": token}, body=b"x" * 10)
+    s, _, b = req(ip, "POST", "/api/sink?work=0", headers={TOKEN_HEADER: token}, body=b"x" * 10)
     rep.check("upload lock released: next upload -> 200", s == 200, f"{s} {b[:60]!r}")
     post.close()
     get.close()
@@ -507,13 +571,13 @@ def test_http_stall(rep, ip, token):
 def test_csrf(rep, ip, info, token):
     rep.section("CSRF matrix (POST /api/csrf-check)")
     host = info["hostname"]
-    hdr = "X-Probe-Token"
+    hdr = TOKEN_HEADER
     cases = [
         ("token, Host=ip", {hdr: token}, 200),
         ("token, Host=ip:80", {hdr: token, "Host": ip + ":80"}, 200),
         ("token, Host=<host>.local", {hdr: token, "Host": host + ".local"}, 200),
         ("token, Host=<HOST>.USB", {hdr: token, "Host": host.upper() + ".USB"}, 200),
-        ("token, Host=probe.usb, Origin=http://probe.usb", {hdr: token, "Host": "probe.usb", "Origin": "http://probe.usb"}, 200),
+        (f"token, Host={ALIAS}, Origin=http://{ALIAS}", {hdr: token, "Host": ALIAS, "Origin": "http://" + ALIAS}, 200),
         ("token, Origin=http://<ip>", {hdr: token, "Origin": "http://" + ip}, 200),
         ("no token", {}, 403),
         ("wrong token", {hdr: "0" * 32}, 403),
@@ -588,7 +652,7 @@ def download(ip, kb):
 
 def upload(ip, body, work, token):
     t0 = time.perf_counter()
-    s, _, b = req(ip, "POST", f"/api/sink?work={work}", headers={"X-Probe-Token": token},
+    s, _, b = req(ip, "POST", f"/api/sink?work={work}", headers={TOKEN_HEADER: token},
                   body=body, timeout=60)
     t1 = time.perf_counter()
     return s, json.loads(b) if s == 200 else None, len(body) / (t1 - t0)
@@ -655,7 +719,7 @@ def test_reflash(rep, ip, uf2):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--ip", default="192.168.7.1")
+    ap.add_argument("--ip", help="device address (default: found from this PC's addresses)")
     ap.add_argument("--kb", type=int, default=2048, help="transfer size in KB (default 2048)")
     ap.add_argument("--runs", type=int, default=5, help="throughput runs, median reported (default 5)")
     ap.add_argument("--min-down", type=int, default=400000, help="download floor, B/s")
@@ -666,6 +730,17 @@ def main():
     ap.add_argument("--json", metavar="FILE", help="write results as JSON")
     a = ap.parse_args()
 
+    if not a.ip:
+        for _ in range(30):                     # a link may still be coming up
+            found = find_devices()
+            if found:
+                break
+            time.sleep(0.5)
+        if len(found) != 1:
+            print("no usbnic link found on this PC" if not found else
+                  f"several usbnic links ({', '.join(found)}): pass --ip")
+            return 2
+        a.ip = found[0]
     rep = Report()
     info = wait_info(a.ip, 10)
     if info is None:
@@ -674,22 +749,36 @@ def main():
     print(f"device: {info['hostname']} {info['board']} ({info['chip']}) fw {info['fw_variant']} "
           f"{info['fw_build']}, NCM profile {info['ncm_profile']}")
     start = info
+    global TOKEN_HEADER, ALIAS
+    s, _, b = req(a.ip, "GET", "/api/session")
+    if s == 200:
+        sess = json.loads(b)
+        TOKEN_HEADER = sess.get("token_header", TOKEN_HEADER)
+        ALIAS = sess.get("alias", ALIAS)
     test_link(rep, a.ip, info)
     token = test_page(rep, a.ip, info)
+    mp = MemPeaks(a.ip, token)
     test_dns(rep, a.ip, info)
     test_mdns(rep, a.ip, info)
     if token:
         test_csrf(rep, a.ip, info, token)
+    mp.mark("link, page, dns, mdns, csrf")
     stall_ran = False
     if own_server(a.ip):
         test_http_server(rep, a.ip, info)
+        mp.mark("http server")
         if token and not a.skip_stall:
             test_http_stall(rep, a.ip, token)
             stall_ran = True
+            mp.mark("stall")
         if token and own_server(a.ip) and "api" in info:
             test_actions(rep, a.ip, token)
+            mp.mark("actions")
             test_page_shell(rep, a.ip, info)
+            mp.mark("page shell (browser)")
     tp = None if a.skip_throughput else test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up, token)
+    if tp is not None:
+        mp.mark("throughput")
     end = get_info(a.ip)
     rep.section("device counters after the run")
     rep.check("no pbuf allocation failures", end.get("pbuf_fail", 0) == 0, f"pbuf_fail={end.get('pbuf_fail')}")
@@ -706,6 +795,14 @@ def main():
     print(f"        tx_drops={end.get('tx_drops')} in total: frames sent before USB was ready "
           f"(boot, re-enumeration), not drops under load; txq_max={end.get('txq_max')}")
     print(f"        lwip_mem_max={end.get('lwip_mem_max')} usb_stalls={end.get('usb_stalls')}")
+    if mp.ok:
+        size = end.get("lwip_mem_avail", 0)
+        print(f"        lwIP heap peak per section (of {size} B), C heap arena:")
+        for p in mp.peaks:
+            print(f"          {p['section']:30s} {p['lwip_mem_max']:6d}   {p['heap_arena']}")
+        peak = max(p["lwip_mem_max"] for p in mp.peaks)
+        rep.check(f"lwIP heap keeps >= {MEM_MARGIN} B free for DHCP/DNS/ARP", peak <= size - MEM_MARGIN,
+                  f"peak {peak} of {size} B")
     if a.reflash:
         test_reflash(rep, a.ip, a.reflash)
 
@@ -714,7 +811,7 @@ def main():
     if a.json:
         with open(a.json, "w") as fp:
             json.dump({"device": {k: info[k] for k in ("hostname", "board", "chip", "fw_variant", "fw_build", "ncm_profile")},
-                       "throughput": tp, "results": rep.results, "counters_after": end}, fp, indent=1)
+                       "throughput": tp, "mem_peaks": mp.peaks, "results": rep.results, "counters_after": end}, fp, indent=1)
     return 1 if f else 0
 
 

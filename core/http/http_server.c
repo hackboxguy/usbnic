@@ -63,6 +63,7 @@ struct usbnic_req {
     uint32_t body_len, body_off;
     bool owned;
     bool mem_wait;                 /* send_more() held back for heap; on_sent of any conn retries */
+    bool served;                   /* answered a request: an idle keep-alive connection now */
     usbnic_fill_fn fill;
 };
 
@@ -71,8 +72,8 @@ usbnic_http_stats_t g_http_stats;
 static usbnic_req_t conns[HTTP_MAX_CONN];
 static route_t routes[HTTP_MAX_ROUTES];
 static size_t n_routes;
-static const usbnic_file_t *files;
-static size_t n_files;
+static const usbnic_file_t *files, *core_files;    /* the app's; the core's (shell, /system) */
+static size_t n_files, n_core_files;
 static const http_guard_t *guard;
 static uint8_t fillbuf[HTTP_CHUNK];
 
@@ -151,6 +152,11 @@ static err_t conn_close(usbnic_req_t *c) {
  * page (clickjacking: X-Frame-Options for old browsers, CSP for new ones). */
 #define SEC_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" \
                     "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+/* Pages also get a script/style policy: everything from the device itself, no
+ * inline script or style. connect-src stays open because the CSRF self-test
+ * must send a real cross-origin request to the device's other name. */
+#define PAGE_CSP    "Content-Security-Policy: default-src 'self'; connect-src *; img-src 'self' data:; " \
+                    "base-uri 'none'; form-action 'none'\r\n"
 #define HEAD_500    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n" SEC_HEADERS \
                     "Connection: close\r\n\r\n"
 /* fixed text + longest reason/Allow + 10-digit length leaves >= 120 bytes for
@@ -158,6 +164,9 @@ static err_t conn_close(usbnic_req_t *c) {
 _Static_assert(sizeof "HTTP/1.1 999 Request Header Fields Too Large\r\nContent-Type: \r\n"
                "Content-Length: 4294967295\r\n" SEC_HEADERS "Allow: GET, POST\r\n"
                "Connection: keep-alive\r\n\r\n" + 120 <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small");
+_Static_assert(sizeof "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+               "Content-Length: 4294967295\r\n" SEC_HEADERS PAGE_CSP
+               "Connection: keep-alive\r\n\r\n" <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small for a page");
 
 /* false: the head did not fit (an app passed an absurd content type). Then
  * the response becomes a bodyless 500 and the connection closes; never a
@@ -170,9 +179,10 @@ static bool start_response(usbnic_req_t *c, int status, const char *ctype, uint3
     c->st = S_SEND;
     int n = snprintf(c->hdr, sizeof c->hdr,
                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n" SEC_HEADERS
-                     "%sConnection: %s\r\n\r\n",
+                     "%s%sConnection: %s\r\n\r\n",
                      status, reason(status), ctype, (unsigned long)len,
                      status == 405 ? "Allow: GET, POST\r\n" : "",
+                     strncmp(ctype, "text/html", 9) == 0 ? PAGE_CSP : "",
                      c->keep_alive ? "keep-alive" : "close");
     if (n > 0 && n < (int)sizeof c->hdr) {
         c->hdr_len = (uint16_t)n;
@@ -257,6 +267,7 @@ static err_t response_queued(usbnic_req_t *c) {
     }
     c->st = S_HEAD;
     c->head_fill = 0;
+    c->served = true;
     c->route = NULL;
     c->resp_set = false;
     c->ctx = NULL;
@@ -286,8 +297,12 @@ static const route_t *find_route(const char *path, bool post) {
     return NULL;
 }
 
+/* The core's files first: an app cannot replace the shell or /system. */
 static const usbnic_file_t *find_file(const char *path) {
     if (strcmp(path, "/") == 0) path = "/index.html";
+    else if (strcmp(path, "/system") == 0) path = "/system.html";
+    for (size_t i = 0; i < n_core_files; i++)
+        if (strcmp(core_files[i].path, path) == 0) return &core_files[i];
     for (size_t i = 0; i < n_files; i++)
         if (strcmp(files[i].path, path) == 0) return &files[i];
     return NULL;
@@ -486,6 +501,26 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     for (int i = 0; i < HTTP_MAX_CONN; i++)
         if (conns[i].st == S_FREE) { c = &conns[i]; break; }
     if (!c) {
+        /* All slots in use. A browser keeps idle keep-alive connections open
+         * and opens new ones for a page load (a reload while the old page's
+         * polls held the slots): close the connection that has waited longest
+         * for its next request, nothing received, preferring one that already
+         * answered a request. Browsers resend a request on a reused idle
+         * connection the server closed. Only if none is idle: refuse (RST). */
+        usbnic_req_t *v = NULL;
+        for (int i = 0; i < HTTP_MAX_CONN; i++) {
+            usbnic_req_t *k = &conns[i];
+            if (k->st != S_HEAD || k->head_fill || k->rx) continue;
+            if (!v || (k->served && !v->served) || (k->served == v->served && k->idle > v->idle)) v = k;
+        }
+        if (v) {
+            g_http_stats.evicted++;
+            conn_close(v);
+            for (int i = 0; i < HTTP_MAX_CONN; i++)
+                if (conns[i].st == S_FREE) { c = &conns[i]; break; }
+        }
+    }
+    if (!c) {
         g_http_stats.refused++;
         tcp_abort(pcb);
         return ERR_ABRT;
@@ -552,6 +587,11 @@ void usbnic_http_post_resume(usbnic_req_t *r) {
 void usbnic_http_static(const usbnic_file_t *f, size_t n) {
     files = f;
     n_files = n;
+}
+
+void usbnic_http_core_static(const usbnic_file_t *f, size_t n) {
+    core_files = f;
+    n_core_files = n;
 }
 
 const char *usbnic_req_path(const usbnic_req_t *r) { return r->h.path; }

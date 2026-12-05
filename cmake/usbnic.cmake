@@ -71,10 +71,12 @@ function(usbnic_embed_files target symbol)
     target_sources(${target} PRIVATE ${out})
 endfunction()
 
-# An app's web files, after the shared shell (core/ui: /usbnic.css, /usbnic.js).
+# An app's own web files (index.html, app.js, ...). The core serves the shell
+# (/usbnic.css, /usbnic.js, /favicon.svg) and /system itself; an app file of
+# the same name is never served.
 #   usbnic_app_www(<target> <symbol> <dir> file1 file2 ...)
 function(usbnic_app_www target symbol dir)
-    set(files ${USBNIC_ROOT}/core/ui/usbnic.css ${USBNIC_ROOT}/core/ui/usbnic.js)
+    set(files "")
     foreach (f IN LISTS ARGN)
         list(APPEND files ${dir}/${f})
     endforeach ()

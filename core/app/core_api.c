@@ -94,6 +94,7 @@ static void info_core(json_t *j) {
     json_str(j, "ncm_profile", g_ncm_profile_name);
     json_u32(j, "bb_session", g_bb_session);
     json_u32(j, "bb_writes", g_bb_writes);
+    json_u32(j, "bb_slots", blackbox_slots());           /* /api/bb0.txt .. bb<n-1>.txt */
     json_u32(j, "usb_stalls", g_usb_stalls);
     json_u32(j, "ncm_req_ok", g_stats.ncm_req_ok);
     json_u32(j, "ncm_req_stall", g_stats.ncm_req_stall);
@@ -129,6 +130,7 @@ static void info_core(json_t *j) {
     json_u32(j, "http_conns", g_http_stats.conns);
     json_u32(j, "http_conns_max", g_http_stats.conns_max);
     json_u32(j, "http_refused", g_http_stats.refused);
+    json_u32(j, "http_evicted", g_http_stats.evicted);   /* idle keep-alive closed for a new connection */
     json_u32(j, "http_host_reject", g_http_stats.host_reject);
     json_u32(j, "http_stalled", g_http_stats.stalled);
     json_u32(j, "http_mem_waits", g_http_stats.mem_waits);
@@ -262,12 +264,15 @@ static const usbnic_post_ops_t bootsel_ops = {NULL, NULL, bootsel_end};
 /* ---- init ---- */
 
 static http_guard_t guard;
+extern const usbnic_file_t usbnic_core_files[];      /* core/ui, generated */
+extern const unsigned usbnic_core_files_count;
 
 void core_api_init(void) {
     guard = (http_guard_t){
         .ip = g_ids.ip_str, .hostname = g_ids.hostname, .alias = USBNIC_DNS_ALIAS,
         .token_header = USBNIC_TOKEN_HEADER, .token = g_ids.token,
     };
+    usbnic_http_core_static(usbnic_core_files, usbnic_core_files_count);
     usbnic_http_get("/api/session", get_session);
     usbnic_http_get("/api/info", get_info);
     usbnic_http_get("/api/log", get_log);

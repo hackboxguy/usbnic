@@ -31,7 +31,7 @@ Resolve-DnsName probe.usb -Type A
 Resolve-DnsName probe-xxxx.local -Type A
 ```
 
-Open in **Edge and Chrome**: `http://<device address>/`, `http://probe.usb/`, `http://probe-xxxx.local/`. On the page, run the download test (4096 KB), the upload test and the CSRF self-test (click it twice). Fill in the Results box and press **Copy results as JSON**.
+Open in **Edge and Chrome**: `http://<device address>/`, `http://probe.usb/`, `http://probe-xxxx.local/`. On the probe page, run the download test (4096 KB) and the upload test. Then open the system page (the gear at the top right, or `/system`) and run the CSRF self-test (click it twice). Back on the probe page, fill in the Results box and press **Copy results as JSON** (it includes the CSRF result from the system page).
 
 If anything fails, also run `tools/win-diag.ps1` (read-only, no admin; paste it into PowerShell). If the network never came up, plug the device into a Linux PC afterwards and save `http://probe.usb/api/bb1.txt` or `http://<device address>/api/bb1.txt` (the flight recorder of the Windows session; on Linux, `ip -4 addr` shows the PC's `.2` address).
 
@@ -43,10 +43,10 @@ If anything fails, also run `tools/win-diag.ps1` (read-only, no admin; paste it 
 | T4 | DHCP | adapter has `10.2xx.yyy.2/30` within seconds |
 | T5 | Routes/DNS safety | default route unchanged; internet and VPN still work while plugged in and after unplug (a VPN "reconnecting" message on plug/unplug is expected, see windows-notes.md §5) |
 | T6 | HTTP by IP | page loads in both browsers |
-| T7 | Proxy | page shows the nonce check as matched |
+| T7 | Proxy | system page, "How this page was reached": proxy check pass (nonce matched) |
 | T8 | Names | `probe.usb` and `probe-xxxx.local` resolve and load |
 | T9 | Throughput | download ≥ 450 KiB/s with CRC OK, upload ≥ 400 KB/s (typical: 480–700 KiB/s down, 500 KB/s up; the page uses the same thresholds) |
-| T10 | CSRF | self-test PASS, also on the second click |
-| T11 | DNS leakage | "DNS queries for other names" on the page lists foreign lookups, all answered REFUSED; nothing forwarded |
+| T10 | CSRF | self-test on the system page PASS, also on the second click |
+| T11 | DNS leakage | system page, Diagnostics, "DNS queries for other names" lists foreign lookups, all answered REFUSED; nothing forwarded |
 
 Report the JSON, the PowerShell output and any popups. Do not attach logs that name internal hosts or domains to public issues; summarise them instead.

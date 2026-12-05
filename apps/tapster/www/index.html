@@ -4,74 +4,53 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>usbnic tapster</title>
-<link rel="icon" href="data:,">
+<title>tapster</title>
+<link rel="icon" href="/favicon.svg">
 <link rel="stylesheet" href="/usbnic.css">
-<style>.banner { border:2px solid var(--bad); border-radius:6px; padding:8px 12px; margin:0 0 10px; } .banner[hidden] { display:none; }</style>
 </head>
 <body>
-<header>
-  <h1>tapster</h1>
-  <span id="badge" class="badge">connecting…</span>
-</header>
-
+<header id="top"></header>
 <main>
-  <section>
-    <h2>Touch tip</h2>
-    <div id="t_banner" class="banner" hidden></div>
-    <p class="hint">Taps run on the device's pulse timer (edges to the microsecond). Panels miss taps shorter than
-      about 20-26 ms; leave 80-100 ms between taps. An endless train (count 0) keeps running when this page is closed, until
-      Stop, unplug or the limit (at most 600 s, set below), when the device stops it by itself. The tip is driven by one side at a time: while the tapster
-      host tool (<code>tapsterctl</code>, HID) drives it, these buttons are refused, and the other way round.</p>
-    <div class="row">
-      <label>Width (ms) <input type="number" id="t_width" min="0.1" max="6553.5" step="0.1" value="50"></label>
-      <label>Period (ms) <input type="number" id="t_period" min="0.2" max="6553.5" step="0.1" value="200"></label>
-      <label>Count <input type="number" id="t_count" min="0" max="255" value="10"> <span class="hint">0 = until stopped</span></label>
-      <label>Stop endless after (s) <input type="number" id="t_max" min="1" max="600" value="600"></label>
+  <section class="card stack">
+    <div class="switchrow">
+      <div class="lbl"><b>Touch tip</b><span class="hint" id="t_tipstate">…</span></div>
+      <button class="switch" id="t_switch" role="switch" aria-checked="false" aria-label="Touch tip on" disabled></button>
     </div>
-    <div class="row">
-      <button id="t_tap">Tap once</button>
-      <button id="t_start">Start taps</button>
-      <button id="t_stop" class="secondary">Stop</button>
-      <button id="t_arm" class="secondary">Arm tip</button>
-      <button id="t_disarm" class="secondary">Disarm tip</button>
-      <label class="hint"><input type="checkbox" id="t_unarmed"> pulse even if not armed (scope)</label>
-      <span id="t_armed" class="warn"></span>
-      <span id="t_msg" class="hint"></span>
+    <p class="hint warn" id="t_hidnote" hidden>The HID host tool (tapsterctl) is driving the tip. The controls here
+      are off until it is done.</p>
+  </section>
+
+  <section class="card stack">
+    <h2>Tap</h2>
+    <div id="t_width"></div>
+    <label class="check"><input type="checkbox" id="t_repeat"> Repeat</label>
+    <div id="t_rep" class="stack" hidden></div>
+    <button class="btn" id="t_go" disabled>Tap</button>
+    <p class="hint" id="t_why" aria-live="polite"></p>
+  </section>
+
+  <section class="card">
+    <h2>Status</h2>
+    <div class="stats">
+      <div class="stat"><div class="k">Touches</div><div class="v" id="s_pulses">-</div></div>
+      <div class="stat"><div class="k">Last measured width</div><div class="v" id="s_width">-</div></div>
+      <div class="stat"><div class="k">Tip</div><div class="v" id="s_tip">-</div></div>
+      <div class="stat"><div class="k">Driven by</div><div class="v" id="s_owner">-</div></div>
     </div>
-    <table class="kv" id="tip"></table>
+    <p class="hint" id="s_last"></p>
   </section>
 
-  <section>
-    <h2>Actions</h2>
-    <p class="hint">The buttons above start these actions; scripts can too: <code>POST /api/action/tapster.repeat</code>
-      with <code>width_ms=30&amp;period_ms=100&amp;count=50</code>.</p>
-    <div id="actions"></div>
-  </section>
-
-  <section>
-    <h2>How this page was reached</h2>
-    <table class="kv">
-      <tr><th>Loaded from</th><td id="loc"></td></tr>
-      <tr><th>Naming method</th><td id="method"></td></tr>
-      <tr><th>Proxy check</th><td id="proxy">pending</td></tr>
-      <tr><th>Try also</th><td id="alts"></td></tr>
-    </table>
-  </section>
-
-  <section>
-    <h2>Device</h2>
-    <table class="kv" id="info"></table>
-  </section>
-
-  <section>
-    <h2>Device log <small>(/api/log)</small></h2>
-    <label class="inline"><input type="checkbox" id="logfollow" checked> auto-refresh</label>
-    <pre id="log" class="log"></pre>
-  </section>
+  <details class="card">
+    <summary>Details</summary>
+    <div class="body">
+      <label class="check"><input type="checkbox" id="t_unarmed"> Pulse even if the tip is not on (scope, bench without a clicker)</label>
+      <table class="kv" id="t_pins"></table>
+      <p class="hint">Taps run on the device's pulse timer (edges to the microsecond). A repeat run is a train with a time
+        limit on the device: it ends by itself even if this page is closed. Scripts:
+        <code>POST /api/action/tapster.repeat</code> with <code>width_ms=30&amp;period_ms=100&amp;count=50</code>.</p>
+    </div>
+  </details>
 </main>
-<footer>No external URLs are used by this page. <button id="bootsel" class="secondary">Reboot to bootloader</button>
-  <span class="hint">(armed tips are switched off first)</span></footer>
 <script src="/usbnic.js"></script>
 <script src="/app.js"></script>
 </body>

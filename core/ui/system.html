@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- /system: the core's page, the same for every app (core/ui). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/usbnic.css">
+</head>
+<body>
+<header id="top"></header>
+<main>
+  <section class="card">
+    <h2>Firmware</h2>
+    <p id="fwver" class="mono"></p>
+    <table class="kv" id="fw"></table>
+    <div class="row">
+      <button class="btn ghost" id="fwupdate" disabled>Firmware update</button>
+      <span class="hint">coming in a later phase</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Network and USB</h2>
+    <table class="kv" id="net"></table>
+  </section>
+
+  <section class="card">
+    <h2>How this page was reached</h2>
+    <table class="kv" id="reach"></table>
+  </section>
+
+  <section class="card">
+    <h2>Device log</h2>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="logfollow" checked> live refresh</label>
+      <a class="btn ghost small" id="logdl" href="/api/log" download="usbnic-log.txt">Download</a>
+    </div>
+    <pre id="log"></pre>
+  </section>
+
+  <section class="card">
+    <h2>Flight recorder</h2>
+    <p class="hint">The log of the last boots, kept in flash. Slot 0 is this boot; the others are earlier boots.</p>
+    <div class="row" id="bb"></div>
+  </section>
+
+  <section class="card">
+    <h2>CSRF self-test</h2>
+    <p class="hint">Sends allowed and forbidden POSTs to <code>/api/csrf-check</code>, including a real cross-origin
+      request to the device's other name. Every forbidden one must be rejected or blocked.</p>
+    <div class="row"><button class="btn" id="csrf_run">Run CSRF self-test</button></div>
+    <table class="kv" id="csrf_res"></table>
+  </section>
+
+  <section class="card">
+    <h2>Maintenance</h2>
+    <div class="row">
+      <button class="btn ghost" id="bootsel">Reboot to bootloader</button>
+      <span class="hint">The app stops its outputs first. The network goes away until the device is flashed or replugged.</span>
+    </div>
+  </section>
+
+  <details class="card" id="diag">
+    <summary>Diagnostics</summary>
+    <div class="body">
+      <table class="kv" id="counters"></table>
+      <div>
+        <h2>DNS queries for other names (last 8)</h2>
+        <p class="hint">Lookups the PC sent to the device's DNS for names that are not its own. They are answered
+          REFUSED (so the PC asks its real DNS) and never forwarded.</p>
+        <ul class="plain" id="dnsother"></ul>
+      </div>
+    </div>
+  </details>
+
+  <details class="card">
+    <summary>Actions (scripting API)</summary>
+    <div class="body">
+      <p class="hint">Everything an app can do is an action: <code>POST /api/action/&lt;id&gt;</code> with form
+        parameters and the token header from <code>/api/session</code>.</p>
+      <div id="actions"></div>
+    </div>
+  </details>
+</main>
+<script src="/usbnic.js"></script>
+<script src="/system.js"></script>
+</body>
+</html>

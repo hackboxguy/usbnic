@@ -57,8 +57,11 @@ void usbnic_http_init(const http_guard_t *guard, uint16_t port);
 void usbnic_http_get(const char *path, usbnic_get_fn fn);
 void usbnic_http_post(const char *path, const usbnic_post_ops_t *ops, uint32_t max_body);
 void usbnic_http_post_resume(usbnic_req_t *r);
-/* static files; "/" serves "/index.html" */
+/* the app's static files; "/" serves "/index.html". The core's own files
+ * (shell, /system) are looked up first and cannot be replaced. */
 void usbnic_http_static(const usbnic_file_t *files, size_t n);
+/* core only: the shell and /system (core/ui, "/system" serves "/system.html") */
+void usbnic_http_core_static(const usbnic_file_t *files, size_t n);
 
 /* request */
 const char *usbnic_req_path(const usbnic_req_t *r);
@@ -84,7 +87,7 @@ typedef size_t (*usbnic_fill_fn)(usbnic_req_t *r, uint8_t *dst, size_t max, uint
 void usbnic_resp_stream(usbnic_req_t *r, int status, const char *ctype, uint32_t len, usbnic_fill_fn fill);
 
 /* counters for /api/info */
-typedef struct { uint32_t conns, conns_max, refused, reqs, host_reject, stalled, mem_waits; } usbnic_http_stats_t;
+typedef struct { uint32_t conns, conns_max, refused, evicted, reqs, host_reject, stalled, mem_waits; } usbnic_http_stats_t;
 extern usbnic_http_stats_t g_http_stats;
 
 #endif /* USBNIC_HTTP_H */

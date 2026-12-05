@@ -83,7 +83,9 @@ def req(ip, method, path, headers=None, body=None, timeout=10):
         c.send(body)
     r = c.getresponse()
     data = r.read()
-    hdrs = {k.lower(): v for k, v in r.getheaders()}
+    hdrs = {}
+    for k, v in r.getheaders():                 # repeated headers (two CSPs) joined, as HTTP allows
+        hdrs[k.lower()] = hdrs[k.lower()] + ", " + v if k.lower() in hdrs else v
     c.close()
     return r.status, hdrs, data
 
@@ -297,9 +299,24 @@ def test_page(rep, ip, info):
                   s == 200 and token and len(token) == 32 and nonce == info["nonce"]
                   and sess.get("seen_from") == info["host_ip"], f"{s} seen_from={sess.get('seen_from')}")
     tok = re.match("[0-9a-f]{32}$", token or "")
-    for p in ("/app.js", "/usbnic.js", "/usbnic.css"):
-        s, _, b = req(ip, "GET", p)
-        rep.check(f"GET {p} -> 200", s == 200 and len(b) > 100, f"{len(b)} B")
+    types = {"/app.js": "text/javascript", "/usbnic.js": "text/javascript", "/usbnic.css": "text/css",
+             "/system": "text/html", "/system.js": "text/javascript", "/favicon.svg": "image/svg+xml"}
+    for p, t in types.items():
+        s, hp, b = req(ip, "GET", p)
+        rep.check(f"GET {p} -> 200 {t}", s == 200 and len(b) > 100 and hp.get("content-type", "").startswith(t),
+                  f"{s} {hp.get('content-type')} {len(b)} B")
+    csp = h.get("content-security-policy", "")
+    rep.check("page CSP: default-src 'self' (no inline script or style), never framed",
+              "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp)
+    _, _, sb = req(ip, "GET", "/system")
+    sysp = sb.decode(errors="replace")
+    ctl = ('id="bootsel"', 'id="csrf_run"', 'id="log"', 'id="fwupdate"', 'id="counters"')
+    rep.check("/system has the system controls (bootloader, CSRF self-test, log, update row, counters)",
+              all(c in sysp for c in ctl), ", ".join(c for c in ctl if c not in sysp) or "all")
+    rep.check("/ (the app's page) has none of them", not any(c in page for c in ctl),
+              ", ".join(c for c in ctl if c in page) or "none")
+    rep.check("no inline script, style or event handlers on / and /system",
+              not re.search(r"<script>|<style|\son[a-z]+=|style=", page + sysp))
     s, _, _ = req(ip, "GET", "/nonexistent")
     rep.check("GET /nonexistent -> 404", s == 404, str(s))
     need = ("fw_variant", "fw_build", "board", "chip", "uid", "hostname", "ip", "host_ip",
@@ -380,8 +397,8 @@ def browser_dom(url):
 
 
 def test_page_shell(rep, ip, info):
-    """The shared shell shows the firmware identity on the page (rendered in a real browser)."""
-    dom = browser_dom(f"http://{ip}/")
+    """The shell's header and /system's version line, rendered in a real browser."""
+    dom = browser_dom(f"http://{ip}/system")
     if dom is None:
         print("  SKIP  page shell version line (no headless Chromium on this PC)")
         return
@@ -389,8 +406,13 @@ def test_page_shell(rep, ip, info):
     want = (f"{info['app']['name']} · fw {info['fw_build']} · {info['board']} ({info['chip']})"
             f" · built {info['build_date']} · api {info['api']}")
     got = m.group(1).replace("&amp;", "&") if m else None
-    rep.check("page header shows app, firmware version, board, build date, api (= /api/info)", got == want,
-              got or "no #fwver in the rendered page")
+    rep.check("/system shows app, firmware version, board, build date, api (= /api/info)", got == want,
+              got or "no #fwver in the rendered /system")
+    dom = browser_dom(f"http://{ip}/") or ""
+    m = re.search(r'class="ver"[^>]*>([^<]*)<', dom)
+    rep.check("app page header: firmware version (= /api/info), link to /system",
+              m and m.group(1) == info["fw_build"] and 'href="/system"' in dom, m.group(1) if m else "no header")
+    rep.check("app page (rendered) has no system controls", not re.search(r'id="(bootsel|csrf_run|log|counters)"', dom))
 
 
 def own_server(ip):
@@ -413,6 +435,30 @@ def test_http_server(rep, ip, info):
               s == 405 and not [k for k in h if k.startswith("access-control-")], str(s))
     s, _, _ = req(ip, "PUT", "/api/csrf-check", body=b"x")
     rep.check("PUT -> 405", s == 405, str(s))
+    # all slots held by idle keep-alive connections (a browser after a page
+    # with polls): a new connection must be answered, not reset; the server
+    # closes the idle one that waited longest
+    if "http_evicted" in info:
+        held = []
+        try:
+            for _ in range(5):
+                k = http.client.HTTPConnection(ip, 80, timeout=5)
+                k.request("GET", "/favicon.svg", headers={"Host": ip})
+                k.getresponse().read()
+                held.append(k)
+            before = json.loads(req(ip, "GET", "/api/info")[2])          # 6th connection
+            s, _, b = req(ip, "GET", "/usbnic.css")
+            after = json.loads(req(ip, "GET", "/api/info")[2])
+            rep.check("5 idle keep-alive connections held: new connections answered, idle ones closed for them "
+                      "(http_evicted), none refused",
+                      s == 200 and after["http_evicted"] > info["http_evicted"] and after["http_refused"] == before["http_refused"]
+                      == info["http_refused"], f"{s}, evicted +{after['http_evicted'] - info['http_evicted']}, "
+                      f"refused +{after['http_refused'] - info['http_refused']}")
+        except OSError as e:
+            rep.check("5 idle keep-alive connections held: new connection answered", False, repr(e))
+        finally:
+            for k in held:
+                k.close()
     # keep-alive: three requests on one connection
     c = http.client.HTTPConnection(ip, 80, timeout=5)
     ok = True
@@ -469,7 +515,7 @@ def test_http_server(rep, ip, info):
         s, h, _ = req(ip, m, path, headers=hd)
         rep.check(f"{m} {path} ({s}): X-Frame-Options DENY + CSP frame-ancestors 'none'",
                   h.get("x-frame-options") == "DENY"
-                  and h.get("content-security-policy") == "frame-ancestors 'none'",
+                  and h.get("content-security-policy", "").startswith("frame-ancestors 'none'"),
                   f"{h.get('x-frame-options')} / {h.get('content-security-policy')}")
 
 

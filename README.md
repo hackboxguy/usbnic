@@ -71,7 +71,7 @@ A board is described by `boards/<name>/board.cmake` (port, chip, RAM/flash, capa
 apps/<app>/        app code, web pages, app.cmake (requirements)
 boards/<board>/    board description
 ports/<port>/      chip-family support (rp2 = pico-sdk for RP2040/RP2350)
-core/              shared USB-network core: USB-NCM, DHCP/DNS/mDNS, HTTP server, app API, page shell, diagnostics
+core/              shared USB-network core: USB-NCM, DHCP/DNS/mDNS, HTTP server, app API, page shell and /system, diagnostics
 cmake/             board/app matching, version stamp, combination list
 third_party/       pinned submodules: pico-sdk 2.3.1, TinyUSB 0.18.0, lwIP 2.2.1
 tools/hosttest/    Linux host regression test against an attached device

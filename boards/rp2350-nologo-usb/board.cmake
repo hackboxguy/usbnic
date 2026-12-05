@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# nologo RP2350 USB: RP2350A USB-A stick, 4 MB flash, WS2812 on GP22.
+set(USBNIC_BOARD_PORT      rp2)
+set(USBNIC_BOARD_CHIP      rp2350)
+set(USBNIC_BOARD_SDK_BOARD nologo_rp2350_usb)
+set(USBNIC_BOARD_RAM_KB    520)
+set(USBNIC_BOARD_FLASH_KB  4096)
+set(USBNIC_BOARD_CAPS      PIO WS2812 I2C SPI UART)

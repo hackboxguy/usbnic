@@ -1,0 +1,17 @@
+usbnic
+Copyright 2026 The usbnic authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is built with the following third-party components, included as git
+submodules under third_party/. Each keeps its own license:
+
+  Raspberry Pi Pico SDK (third_party/pico-sdk)   BSD-3-Clause
+    Copyright (c) 2020 Raspberry Pi (Trading) Ltd.
+  TinyUSB (third_party/tinyusb)                   MIT
+    Copyright (c) 2018 hathach (tinyusb.org)
+  lwIP (third_party/lwip)                         BSD-3-Clause
+    Copyright (c) 2001-2004 Swedish Institute of Computer Science
+
+Files derived from TinyUSB sources (added in later phases, e.g. the patched
+NCM device driver) keep their original MIT license header.

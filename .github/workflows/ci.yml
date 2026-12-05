@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      combos: ${{ steps.list.outputs.combos }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "combos=$(make -s list-json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.combos) }}
+    name: build ${{ matrix.app }} / ${{ matrix.board }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true        # not recursive: pico-sdk's nested submodules are not needed
+          fetch-depth: 0          # tags for the version stamp
+      - name: install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib \
+            cmake ninja-build python3 g++ git
+      - name: build
+        run: make APP=${{ matrix.app }} BOARD=${{ matrix.board }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usbnic-${{ matrix.app }}-${{ matrix.board }}
+          path: |
+            out/*.uf2
+            build/${{ matrix.app }}-${{ matrix.board }}/*.elf
+          if-no-files-found: error
+
+  unittest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build gcc
+      - run: make test

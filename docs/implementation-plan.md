@@ -1,0 +1,425 @@
+# usbnic: implementation plan
+
+Status: revision 3, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
+
+---
+
+## 1. Background: what the prototype proved
+
+`usbnic-probe` is a throwaway diagnostic firmware. It checked whether a USB device that presents itself as a network adapter and serves its own web UI works on a **managed Windows PC with no driver install and no admin rights**.
+
+| ID | Check | Result (RP2040 and RP2350, Windows 11 home PC + managed work PC with a corporate VPN client, Linux) |
+|---|---|---|
+| T1/T2 | Enumeration, in-box driver | pass: Windows `UsbNcm.sys` binds through an MS OS 2.0 descriptor (`WINNCM`), no prompt, no admin |
+| T3 | Endpoint security | no block or popup |
+| T4 | DHCP | lease within ~0.3 s of link-up |
+| T5 | Route/DNS safety | default route unchanged. The VPN client "reconnects" on plug/unplug, and a plain USB-Ethernet dongle does the same |
+| T6 | HTTP by IP | pass, Chrome and Edge |
+| T7 | Proxy | pass (per-boot nonce check) |
+| T8 | Names | `probe.usb` (own DNS) and `<host>.local` (mDNS, and answered over unicast DNS too) |
+| T9 | Throughput | download 0.5–0.7 MB/s, upload 0.5 MB/s (with simulated 2 ms/KB device work) |
+| T10 | CSRF | pass: per-boot token + Host + Origin check; cross-origin requests rejected or blocked |
+| T11 | DNS leakage | the PC sends its general/corporate lookups to the device too. The device answers **REFUSED** (never NXDOMAIN, never forwards) |
+
+Hard-won lessons that the core must keep (each cost a debugging round):
+
+1. **Windows UsbNcm rejects `wNdpOutDivisor = 1`** (Code 10, `0xC0000483`) and accepts 4. TinyUSB's NCM class driver also STALLs requests the NCM spec makes mandatory. Both are fixed in a patched copy of TinyUSB 0.18's `ncm_device.c`.
+2. Send the NCM "connected" notification again on **every** `SetInterface(alt 1)`, or the carrier stays down after the host driver re-attaches.
+3. **Foreign DNS names get REFUSED**, not NXDOMAIN, so Windows falls back to its real DNS and never caches a negative answer from the device.
+4. **TX must never drop a frame on a timeout.** The prototype first dropped a frame after 50 ms; each drop cost a ~3 s TCP retransmission. Final design: spin in `tud_task()` for up to 5 ms, then queue (24 slots; a frame is dropped only if the queue is full or USB goes away). Measured: pure main-loop draining halves bulk-IN throughput.
+5. A flash **flight recorder** (log snapshots across reboots) was essential for debugging on a PC where the network never came up.
+6. A software **reboot-to-bootloader** (token-protected `POST /api/bootsel`) makes flash/test cycles hands-free.
+7. **NTB profile auto-fallback**: if Windows does not select data alt 1 within 2.5 s of `GetNtbParameters`, the device re-enumerates with the next NTB parameter profile.
+8. **The USB IRQ path must run from RAM** on RP2040 (`PICO_RP2040_USB_FAST_IRQ=1`). Flash-cache misses halved bulk-IN speed.
+9. **Flash writes block interrupts for 100–250 ms.** The flight recorder therefore writes only after 700 ms without SETUP packets, and at most 24 times per boot.
+
+---
+
+## 2. Goals and non-goals
+
+**Goals**
+- One core, many apps, many boards. Pick at build time: `make APP=<app> BOARD=<board>`.
+- Every app inherits the proven behaviour above unchanged: driverless USB network on Windows and Linux (macOS is expected to work with its in-box NCM driver but is **untested**), DHCP, own DNS, mDNS, secure HTTP API, log, flight recorder, status LED, software BOOTSEL.
+- An app declares the capabilities it needs, and the build rejects impossible combinations. All committed boards are **full** tier. A **lite** tier for small-RAM boards is only a feasibility spike (phase 6), not a goal.
+- Reproducible builds: pinned dependencies, version stamp from the git hash and `SOURCE_DATE_EPOCH` (no `date`, `__DATE__` or `__TIME__` as in the prototype), and a CI build matrix.
+- **Apache-2.0** licensed (decided 2026-12-05, replacing the initial GPL-2.0; see §7).
+
+**Non-goals (for now)**
+- HTTPS/TLS on the device. Browsers treat these local IPs as non-secure origins; CSRF/token is the protection model.
+- USB high-speed (all candidate boards are full-speed).
+- Being a general-purpose network stack/RTOS framework. Bare-metal main loop, cooperative tasks.
+- Boards without a native USB device controller (e.g. classic Arduino Nano/ATmega328P). Such boards are out of scope.
+- STM32F103 "Blue Pill" (20 KB RAM, USB and CAN can't run together, clone USB pull-up faults).
+- RNDIS in the build matrix. The prototype's RNDIS+ECM variant is not migrated; it stays available in the prototype tree.
+- ESP32-S2/S3 in this architecture. ESP-IDF brings FreeRTOS, its own lwIP and its own TinyUSB, which conflicts with the single TinyUSB submodule, `NO_SYS=1` and the bare-metal main loop. If it is ever done, it is a separate port architecture with its own plan.
+
+---
+
+## 3. Board support and tiers
+
+| Tier | Criteria | Features | Candidate boards |
+|---|---|---|---|
+| **full** | fits the RAM budget below, ≥ 512 KB flash | everything: full web UI, several TCP connections, streaming channel, flight recorder | RP2040 (Waveshare RP2040-Zero), RP2350 (nologo RP2350 USB-A stick, Waveshare RP2350-Zero), STM32F411 "Black Pill" (128 KB RAM), STM32G4 with ≥ 128 KB RAM (CAN-FD) |
+| **lite** (spike only) | ~32 KB RAM | small page, 1–2 TCP connections, small lwIP heap, reduced log; throughput expectations lower | XIAO SAMD21 (32 KB) |
+
+**RAM budget.** The prototype's NCM image uses **114 KB of `.bss`** on both chips (measured with `arm-none-eabi-size`). That fits RP2040 (264 KB) and RP2350 (520 KB) but not a 128 KB STM32 once an app is added. The main users:
+
+| User | Prototype | Full-tier target |
+|---|---|---|
+| lwIP heap (`MEM_SIZE`) | 32 KB | 16 KB |
+| pbuf pool (16 × ~1.5 KB) | ~24 KB | ~12 KB (8 buffers) |
+| log ring | 16 KB | 8 KB |
+| flight-recorder staging buffer | 16 KB | 0 (write page by page from the log ring) |
+| NTB buffers (4 × 3200 B) | ~13 KB | ~13 KB (the profiles need them) |
+| everything else (stacks, TinyUSB, stats, RAM-resident code) | ~13 KB | ~13 KB |
+| **Core total** | **~114 KB** | **≤ 64 KB**, leaving ≥ 48 KB for the app on a 128 KB part |
+
+The targets are starting values. The RAM diet happens in phase 2 on rp2, where the throughput numbers can be re-measured after each cut. rp2 boards may keep larger values through per-board configuration.
+
+Board-specific caveats recorded up front:
+- **STM32F4 Black Pill**: only the **F411** (128 KB RAM, 512 KB flash) is a target. The F401 variants have 64–96 KB RAM and are out. Verify the exact figures against the datasheet when the port starts.
+- **STM32F4 flash**: the sectors at the end of flash are much larger than the prototype's 16 KB recorder slots, so the flight-recorder layout is defined by the port (§5.2).
+- **SAMD21**: 32 KB RAM. Whether NCM's NTB buffers + lwIP fit must be measured first, so it's a feasibility spike, not a promise.
+- **RP2040/RP2350**: reference platform. Each chip family has one reference board; other boards of the family are config-only.
+
+Each board is a single description file (`boards/<name>/board.cmake` + `board.h`) with: chip/port, RAM/flash size and RAM budget overrides, LED type and pin (WS2812, plain GPIO, none), BOOTSEL/DFU method, available peripherals (capabilities such as `PIO`, `CAN`, `FDCAN`, `I2C`, `SPI`).
+
+---
+
+## 4. Repository layout
+
+```
+usbnic/
+├── LICENSE                     Apache-2.0
+├── README.md
+├── Makefile                    front-end: APP= BOARD= targets, matrix, flash, clean
+├── CMakeLists.txt              top level: picks port toolchain, core, app, board
+├── cmake/                      helpers: board/app requirement matching, version stamping
+├── core/
+│   ├── usb/                    descriptors (NCM), MS OS 2.0, patched ncm_device.c (MIT, kept separate)
+│   ├── net/                    netif glue (TX spin+queue, RX), DHCP server, own DNS, mDNS setup
+│   ├── http/                   HTTP server (see §5.4): route table, JSON helpers, token/Host/Origin guard, static files
+│   ├── ws/                     (phase 3) minimal WebSocket endpoint for streaming
+│   ├── diag/                   log ring, stats, USB trace, flight recorder (storage via port API)
+│   ├── ui/                     shared web assets: base CSS/JS, info/log/flash widgets
+│   └── include/usbnic/         public headers: app.h, port.h, board.h, log.h, http.h
+├── ports/
+│   ├── rp2/                    pico-sdk: RP2040 + RP2350 (PIO WS2812, flash, unique ID, reset_usb_boot)
+│   ├── stm32/                  (phase 6) TinyUSB + CMSIS/LL, DFU bootloader entry
+│   ├── samd/                   (phase 6/7) TinyUSB + CMSIS, UF2 bootloader entry
+├── boards/
+│   ├── rp2040-zero/
+│   ├── rp2350-nologo-usb/
+│   └── …
+├── apps/
+│   ├── probe/                  the current diagnostics app (reference + regression test)
+│   ├── wsled/                  WS2812 strip control (first "real" app, proves the app API)
+│   ├── jtag/                   XVC server, SVF player + web UI (phase 4)
+│   ├── multitool/              UART, I2C, SPI (+ flash programmer), GPIO/PWM/ADC in one image (phase 5)
+│   └── can/                    slcan/cannelloni over TCP + web UI (phase 7)
+├── third_party/                git submodules, pinned: tinyusb, lwip, pico-sdk (see §7)
+├── tools/
+│   ├── flash.sh                front-end: reads the board from /api/info, software BOOTSEL, calls ports/<port>/flash.sh
+│   ├── hosttest/               Linux host regression test (Python): DHCP, DNS, mDNS, HTTP, CSRF, throughput
+│   ├── unittest/               native (host-compiled) unit tests for pure-logic core code, run in CI
+│   ├── win-diag.ps1            read-only Windows diagnostics
+│   └── ncm_ctrl_test.c         libusb NCM control-request test
+└── docs/
+    ├── implementation-plan.md  (this file)
+    ├── architecture.md         core/port/app boundaries, main loop, memory budgets
+    ├── windows-notes.md        lesson log (§1) with evidence
+    └── apps/<app>.md
+```
+
+Each app folder contains `app.c` (+ headers), `www/` (pages, merged with `core/ui`), and `app.cmake`. `app.cmake` declares: USB product string, hostname prefix, required capabilities, and its RAM need. All apps share one PID as long as they use the same USB descriptor layout (§7.1).
+
+---
+
+## 5. Interfaces
+
+### 5.1 App API (`core/include/usbnic/app.h`), sketch
+
+```c
+typedef struct {
+    const char *name;            /* "jtag" */
+    const char *hostname_prefix; /* "jtag" -> jtag-44ea.local, jtag-44ea.usb */
+    void (*init)(void);          /* after core is up */
+    void (*task)(void);          /* called every main-loop pass; must not block > ~1 ms */
+    void (*on_net)(usbnic_net_state_t s);  /* DOWN, USB_MOUNTED, LINK_UP, LEASED (below) */
+    void (*shutdown)(void);      /* before reboot / reboot-to-bootloader: release pins, leave the bus */
+    void (*info_json)(json_t *); /* adds app fields to /api/info */
+} usbnic_app_t;
+
+/* HTTP. Every request (GET and POST) passes the Host allow-list first.
+ * POST routes also pass the token + Origin guard before any handler runs. */
+void usbnic_http_get (const char *path, usbnic_get_fn fn);
+
+/* POST bodies are streamed, never buffered by the core. on_data may consume
+ * less than it is given; the core then holds the TCP window closed until the
+ * app calls usbnic_http_post_resume(). Small JSON bodies use a helper that
+ * collects up to max_body bytes and calls one function. */
+typedef struct {
+    int    (*begin)(usbnic_req_t *r, uint32_t content_len);   /* <0 = reject */
+    size_t (*data) (usbnic_req_t *r, const void *p, size_t len);
+    void   (*end)  (usbnic_req_t *r, bool complete);           /* sends the response */
+} usbnic_post_ops_t;
+void usbnic_http_post(const char *path, const usbnic_post_ops_t *ops, uint32_t max_body);
+void usbnic_http_post_resume(usbnic_req_t *r);
+
+/* Raw TCP service on the USB netif only (e.g. XVC :2542, slcan :3333).
+ * Off after every boot until enabled from the page (§6). The core closes any
+ * connection whose first bytes look like an HTTP request (§6). ops has
+ * accept / recv / writable / closed callbacks. */
+void   usbnic_tcp_listen(uint16_t port, const usbnic_tcp_ops_t *ops);
+size_t usbnic_tcp_send(usbnic_conn_t *c, const void *data, size_t len);  /* bytes accepted */
+
+/* Streaming to the page (phase 3). Returns bytes accepted (0 = try again
+ * after the on_writable callback). The app decides whether to drop or wait. */
+size_t usbnic_ws_send(int ch, const void *data, size_t len);
+void   usbnic_ws_on_writable(int ch, void (*fn)(int ch));
+
+/* The app tells the core it is doing time-critical work. While busy, the
+ * core does not write flash (flight recorder) -- see §5.5. */
+void usbnic_set_busy(bool busy);
+```
+
+Network states passed to `on_net`: `DOWN` (unplugged or suspended), `USB_MOUNTED` (configured), `LINK_UP` (host selected NCM data alt 1), `LEASED` (host took its DHCP address; the page is reachable).
+
+**No persistent settings store for now.** Nothing in phases 0–7 needs one: raw services are off after every boot, and hostnames are derived from the unique ID. A small key/value store in flash is added only when a feature needs it (e.g. user-set hostnames).
+
+### 5.2 Port API (`core/include/usbnic/port.h`)
+
+Each chip family implements: clock/USB init, monotonic µs/ms time, unique ID, true RNG (or best effort), watchdog, reboot and reboot-to-bootloader, flight-recorder storage (below), status LED driver, critical section. The rp2 port wraps pico-sdk. The second port (STM32 or SAMD) will show where this boundary is wrong. Revising it then is expected and budgeted (phase 6).
+
+**Flight-recorder storage is defined by the port, not the core.** The prototype reads slots straight through `XIP_BASE` and assumes four 16 KB erasable slots at the end of flash. Neither holds on STM32 (large end sectors) or on parts without memory-mapped flash. The port API is therefore slot-based: `slot_count()`, `slot_size()`, `slot_erase(n)`, `slot_write(n, off, data, len)`, `slot_read(n, off, buf, len)`. The port also reports how long an erase blocks interrupts, so the core can schedule it (§5.5).
+
+### 5.3 Build interface
+
+```sh
+make APP=probe BOARD=rp2350-nologo-usb        # one image
+make APP=probe                                # all boards the app supports
+make all                                      # full app × board matrix (CI)
+make flash APP=jtag [BOARD=…]                 # find the board, software BOOTSEL, flash
+make list                                     # supported app/board combinations
+make clean
+```
+Output: `out/usbnic-<app>-<board>-<version>.{uf2,bin,elf}`. Build dirs: `build/<app>-<board>/`. CMake does the work underneath, and the Makefile is a thin front-end. Requirement matching happens at configure time: a combination is rejected with a clear message if the board lacks a capability or the RAM budget.
+
+**Flashing.** The bootloader only identifies the chip, and two RP2350 boards share one drive label. So `make flash` reads `board` from the running firmware's `/api/info` before it requests BOOTSEL, and refuses an image built for another board. If no firmware answers (first flash, bricked image), `BOARD=` is required. The device address is found from the USB network interface, not hard-coded. The actual write is port-specific (`ports/<port>/flash.sh`: UF2 drive copy on rp2, `dfu-util` on STM32).
+
+### 5.4 HTTP server: decision needed at the start of phase 2
+
+The prototype uses lwIP's `httpd`. Three planned features don't fit it:
+
+| Feature | Problem with stock `httpd` |
+|---|---|
+| Host allow-list on GET (§6) | `fs_open_custom()` receives only the file name. GET handlers never see request headers |
+| WebSocket (phase 3) | no upgrade path |
+| Route table with streamed POST bodies | one POST at a time, tracked in one global struct; the response is chosen by rewriting a URI |
+
+Two options, decided by a short spike **before the app API is frozen**:
+
+- **A. Own minimal HTTP/1.1 server** on the lwIP raw TCP API in `core/http/`: request-line and header parser, route table, static files from a generated table, streamed bodies, WebSocket upgrade. It replaces SSI with a same-origin `GET /api/session` (token, hostname) behind the Host check. **Proposed.** It removes the workarounds, and its parser is pure logic that the native unit tests cover.
+- **B. Patched copy of `httpd.c`** (BSD-3), with a header hook for GET and an upgrade hook. Less new code at first, but it's a second patched third-party file to carry.
+
+Spike acceptance: page load, `/api/info`, the CSRF matrix, and download/upload throughput not worse than the prototype.
+
+### 5.5 Timing and concurrency model
+
+The prototype's core is not real-time, and apps must be designed around that:
+
+| Core behaviour | Worst case |
+|---|---|
+| TX path spins in `tud_task()` when the NTBs are busy | 5 ms per frame |
+| Flight-recorder flash erase + program, interrupts off | 100–250 ms |
+
+Rules:
+- **`task()` latency is not guaranteed.** Expect gaps of several ms. Anything with tighter timing runs in an interrupt handler or in hardware (PIO, timer, DMA, the CAN controller's FIFO) and passes data to `task()` through a lock-free ring buffer.
+- **App interrupt handlers** may not call lwIP, HTTP, WS or log functions. They only touch their own ring buffers.
+- **Flash writes are suppressed while the app is busy** (`usbnic_set_busy(true)`), e.g. during a JTAG shift or while the CAN bus is open. Pending snapshots are written when the app goes idle. The recorder's value is in the first 60 s after plug-in, before an app is busy, so little is lost.
+- **rp2 core 1 belongs to the app.** The core never uses it. An app that uses core 1 must keep its core-1 code and data in RAM, and the port parks core 1 during flash writes (pico-sdk `multicore_lockout`).
+- **Watchdog:** the core feeds it once per main-loop pass (2 s timeout). A stuck `task()` resets the device, and the reset reason shows in the log.
+
+---
+
+## 6. Security model (carried over, then hardened)
+
+- No CORS headers ever. A per-boot 128-bit token is embedded in the page. Every state-changing request is a POST that must carry `X-Probe-Token` (to be renamed `X-Usbnic-Token`) **and** an allowed `Host` **and** (if present) an allowed `Origin`. This also defeats DNS rebinding.
+- **New:** apply the Host allow-list to GET requests too, so a rebinding page cannot read `/api/info` or app data. This needs the HTTP server decision in §5.4.
+- Raw TCP services (XVC, slcan) are only reachable over the USB link from the attached PC. They are documented as "any local process can connect". Each app can turn them on or off from the page. They are **off after every boot** until enabled from the page; the state is not persisted (owner decision: no settings store just for this).
+- **New: raw TCP services reject browsers.** A web page can send a blind cross-origin POST to `http://<device>:3333/`. slcan is line-based ASCII, so a body line such as `t1232AABB\r` would be executed as "transmit this CAN frame" after the HTTP header lines are skipped as garbage. So `usbnic_tcp_listen()` inspects the first bytes of every connection and closes it if they look like an HTTP request (`GET `, `POST `, `PUT `, `HEAD `, `OPTIONS `, …). App protocols must also close the connection on the first malformed command and never resynchronise on garbage.
+- DNS: answer own names only, REFUSED otherwise. Never forward. DHCP never offers a router (no default route).
+- BOOTSEL/reboot endpoints are token-protected. The UI shows the token nowhere; the page reads it from the SSI-embedded value (or from same-origin `GET /api/session` with option A in §5.4).
+
+---
+
+## 7. Dependencies, pinning, licensing hygiene
+
+| Component | Version (prototype) | License | Plan |
+|---|---|---|---|
+| pico-sdk | 2.3.1 | BSD-3 | submodule under `third_party/pico-sdk` (shallow), or `PICO_SDK_PATH` override. Removes the prototype's hard-coded path |
+| TinyUSB | 0.18.0 (from pico-sdk) | MIT | **one** submodule used by all ports. pico-sdk pointed at it via `PICO_TINYUSB_PATH` |
+| lwIP | 2.2.1 (`77dcd25`) | BSD-3 | submodule |
+| patched `ncm_device.c` | from TinyUSB 0.18 | MIT | kept as a separate file with the original MIT header and `PROBE`/`USBNIC` change markers. **Upstream the divisor and mandatory-request fixes to TinyUSB**, then shrink the patch. Check first what newer TinyUSB releases already fix |
+| `dhserver.c` (TinyUSB lib/networking) | — | MIT | used as is |
+
+### 7.1 USB IDs and names (decided)
+
+- **VID/PID from pid.codes** (open-source hardware, any MCU). Raspberry Pi's PID program only covers RP chips. Until the PID is granted, development builds keep the test VID `0xCAFE`.
+- **One PID for the NCM descriptor layout**, shared by all apps. The app shows in the product string, the version in `bcdDevice`. A new PID is requested only when an app changes the descriptor layout (e.g. adds a CDC-ACM interface).
+- The IDs, manufacturer string and product strings are fixed **in phase 2**, followed by one managed-PC retest, because endpoint-security rules are often VID-based.
+- Prototype leftovers to replace at the same time: manufacturer `hackboxguy-probe`, hostname `fpga-probe-xxxx`, and the TinyUSB example GUID in the MS OS 2.0 `DeviceInterfaceGUIDs` property (not needed for `WINNCM`; removing it changes a proven descriptor, so it's part of the same retest).
+
+### 7.2 Network addressing (decided)
+
+The prototype defaults to a fixed `192.168.7.1/24`. Two usbnic devices on one PC (e.g. `jtag` and `can`) would then collide. The generic firmware uses the prototype's other scheme by default: a `/30` derived from the unique ID, `10.<200 + uid[6] % 50>.<uid[7]>.1` for the device and `.2` for the host. A fixed address stays available as a build option for the first bring-up of a new port. The shared alias `probe.usb` becomes `<app>.usb`; with two devices of the same app attached, only the `<app>-<4 hex>` names are unambiguous.
+
+### 7.3 License
+
+**Project license: Apache-2.0.** Every file we write starts with `SPDX-License-Identifier: Apache-2.0`. Third-party files keep their original license header (MIT, BSD-3).
+
+Why Apache-2.0 and not GPL: all current and planned dependencies are permissive and combine cleanly with it. That includes ESP-IDF, which is itself Apache-2.0 and is incompatible with GPL-2.0-only. It is also attractive to users who want to embed an app in their own products, and it has an explicit patent grant, which MIT lacks.
+
+Consequence: **GPL code cannot be part of default builds.** `can2040` (GPL-3.0) is therefore not used. CAN on rp2 goes through an external controller (MCP2515/MCP251xFD), and CAN-native MCUs (STM32G4/F4) are the main CAN targets. If a GPL component is ever wanted, it must be an opt-in build flag that marks the resulting binary as GPL. It is never on by default and never in CI release artifacts.
+
+---
+
+## 8. Phases
+
+Each phase ends with explicit acceptance checks. Nothing moves on until the previous phase's checks pass on real hardware.
+
+### Phase 0: repository bootstrap (small)
+- Layout skeleton, submodules (pico-sdk, TinyUSB, lwIP), `.gitignore`, `README.md`, Apache-2.0 SPDX headers, `NOTICE` file (attribution for TinyUSB/lwIP/pico-sdk), `docs/`.
+- GitHub Actions: build matrix (initially `probe` × `rp2040-zero`, `rp2350-nologo-usb`), artifacts uploaded. Native unit-test job (`tools/unittest`).
+- **Accept:** clean clone + `git submodule update --init` + `make all` builds on a fresh Linux machine and in CI.
+
+### Phase 1: migrate the prototype, behaviour unchanged
+- Move the prototype code into `core/`, `ports/rp2/`, `boards/`, `apps/probe/` with **no functional changes** (same USB descriptors, NTB profiles, DNS/DHCP, page, fixed IP). Only the NCM variant is migrated.
+- Native unit tests for the pure-logic parts, which are also the attack surface: DNS query parser, HTTP header lookup, Host/Origin/token verdict, NTB validation.
+- Replace ad-hoc curl checks with `tools/hosttest/` (Python, host side). It checks DHCP lease, own DNS answers + REFUSED, mDNS, page load, `/api/info`, CSRF matrix, download CRC + throughput, upload throughput, reflash through software BOOTSEL.
+- **Accept:** hosttest and unit tests pass on RP2040 and RP2350 on Linux. Throughput is not more than 10% below the prototype, both measured the same way: median of 5 runs, same host, same port, 2 MB transfers. The Windows T1–T11 checklist passes on the managed work PC (user test).
+
+### Phase 2: HTTP server, app API, RAM diet, first real app (`wsled`)
+- **First:** the HTTP server spike and decision (§5.4). The app API is written against the chosen server.
+- Introduce `usbnic_app_t`, the HTTP route registration with streamed POST, the shared UI shell (`core/ui`) and per-app pages. Turn `probe` into a regular app.
+- Apply the Host allow-list to GETs (§6).
+- RAM diet to the budget in §3, with throughput re-measured after each cut. Link-time budget check enabled.
+- Final USB IDs and strings (§7.1), UID-derived addressing and `<app>.usb` alias (§7.2), per-app product string and hostname prefix.
+- `make flash` reads the board from `/api/info` (§5.3).
+- New `apps/wsled`: set colour/brightness/pattern of a WS2812 strip from the page (token-protected POST), status in `/api/info`.
+- **Accept:** `probe` hosttest passes (updated for the new names and addresses), including a rebinding test: GET with a foreign `Host` is rejected. A `wsled` hosttest passes. Both apps build for both rp2 boards from one tree. Core `.bss` ≤ budget. Two devices attached to one Linux PC both work. **The Windows T1–T11 checklist passes again on the managed work PC**, because the USB IDs, strings and addressing changed.
+
+### Phase 3: streaming channel
+- Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_listen()` for raw TCP services, including the HTTP-prefix rejection (§6).
+- Probe app gets a live log and a throughput test over WS.
+- **Accept:** sustained WS streaming ≥ 400 KB/s on rp2 with no frame loss. Reconnect after page reload works. No RAM regression beyond budget. A cross-origin browser POST to a raw TCP test service is closed without any byte reaching the app.
+
+### Phase 4: `jtag` app (rp2, PIO)
+- PIO-based JTAG shifter. Xilinx Virtual Cable (XVC 1.0) server on TCP 2542. Web page for scan chain / IDCODE readout and enabling the XVC service (off after every boot). `shutdown()` tri-states the JTAG pins.
+- **SVF player.** The page uploads an SVF file and the device plays it on the target, with progress, the failing line on a TDO mismatch, and a pass/fail result. No Vivado is needed on the PC that does the programming.
+  - Intended workflow: do the programming once in Vivado against an *SVF target* instead of real hardware (`create_hw_target` with an SVF chain, then the usual `program_hw_devices` / `program_hw_cfgmem` steps, then `write_hw_svf`). The resulting file is the recorded, known-good sequence. Vivado's Tcl itself cannot run on the dongle; SVF is the portable form of it. Check the exact Tcl commands against the Vivado version in use.
+  - The file is **streamed** through the device (streamed POST with backpressure, §5.1), never stored. So its size is not limited by the dongle's flash; SVF for a configuration-flash write can be tens of MB.
+  - Parser scope: the SVF subset Vivado writes (`SIR`, `SDR`, `RUNTEST`, `STATE`, `ENDIR`/`ENDDR`, `HIR`/`HDR`/`TIR`/`TDR`, `FREQUENCY`, `TRST`). Anything else stops the run with a clear error. The parser is pure logic with native unit tests.
+  - A safety check before any write: the page shows the scanned IDCODE and the first IDCODE check in the file, and refuses to start if they differ.
+- Optional: OpenOCD `remote_bitbang` service.
+- **Accept:** Vivado Hardware Manager connects through XVC, detects a target FPGA, programs a bitstream (time recorded). IDCODE scan from the page matches. An SVF recorded in Vivado programs the same FPGA from the page; a deliberately wrong SVF (other device) is refused; a corrupted one stops at the right line.
+
+### Phase 5: `multitool` app (rp2)
+One image instead of separate `uart`, `i2c`, `spi` and GPIO apps, because their pages and plumbing would be nearly the same. Pins are assigned to functions from the page; the app refuses conflicting assignments.
+- **UART** (first, because it is the most used and exercises raw TCP + WS): console in the page, raw TCP port for PuTTY/telnet, capture to a file. One hardware UART, more through PIO.
+- **I2C**: bus scan, register read/write, EEPROM dump, device profiles as JSON register maps, live plot of a polled value.
+- **SPI + flash programmer**: raw transfers; read/write/verify of 25-series SPI flash with a streamed file upload. Optional: flashrom `serprog` over TCP.
+- **GPIO / PWM / ADC ("fixture")**: pin control and readings with a small REST API for scripts (`curl`), e.g. power-cycling a device under test.
+- All outputs are high-impedance after boot and after `shutdown()`. Raw TCP services follow §6.
+- **Accept:** UART loopback at 115200 and 1 Mbaud without loss through page and raw TCP; I2C scan and EEPROM round-trip against a known device; SPI flash write + verify of a full chip image; GPIO/ADC readings match a meter; a conflicting pin assignment is refused.
+
+### Phase 6: second port + lite tier
+- Port to the **STM32F411 Black Pill** (128 KB RAM; the F401 is out, see §3). It depends on the phase 2 RAM diet. Port-defined flight-recorder slots, `dfu-util` flashing. Revise the port API from what this port shows.
+- Then a **SAMD21 (XIAO)** lite feasibility spike: lwIP/NTB/page sizes for 32 KB. No lite machinery is added to the core before the spike says it fits.
+- **Accept:** probe hosttest passes on the F411 Black Pill, with ≥ 48 KB RAM free for an app. SAMD21 either passes a reduced hosttest or is documented as not feasible, with numbers.
+
+### Phase 7: `can` app
+- Target boards with a real CAN controller: STM32G4 (FDCAN) or F411 Black Pill + transceiver (bxCAN). For rp2: an external MCP2515/MCP251xFD over SPI. PIO-based `can2040` is GPL-3.0 and therefore excluded (see §7).
+- slcan and/or cannelloni over TCP so SocketCAN tools work. Live bus view in the page via WS.
+- Reception follows §5.5: controller FIFO + interrupt + ring buffer, `usbnic_set_busy(true)` while the bus is open, `shutdown()` leaves the bus. The slcan parser closes the connection on the first malformed command (§6).
+- **Accept:** frames round-trip against a reference CAN adapter at 500 kbit/s and 1 Mbit/s without loss at a defined bus load, including while the page is loaded and a download runs.
+
+### Later / optional
+settings store + user-set hostnames; persisted "service enabled" state; macOS test; signed images on RP2350; logic analyzer / passive bus sniffer; Modbus TCP-to-RTU gateway; SWD probe (must not use GPL code).
+
+**Standalone player (candidate, not scheduled).** The dongle runs from a power bank with no PC and plays a stored sequence on the target, started by the button (or automatically at power-up if armed). Technically it fits: the firmware sees that no USB host enumerates and enters standalone mode; the status LED shows progress and pass/fail; the result goes to the flight recorder for later reading on a PC. What it needs beyond phases 4–5: storage for the sequence (a compact binary form in spare flash, which limits size to roughly 1–3 MB on the current boards, or a board with more flash or an SD slot), the settings store, a button input, and arming rules so that plugging a dongle into the wrong board never writes to it (IDCODE check before any write, explicit arming from the page, autoplay off by default). Sequences: a compiled SVF for JTAG, a send/expect script for UART. RNDIS (Windows 10 before 2004 has no NCM driver) and ESP32-S3 are non-goals (§2) and would need their own plans.
+
+---
+
+## 9. Testing and quality
+
+- **Host regression test** (`tools/hosttest`): run after every flash. It's the acceptance gate for phases 1–7.
+- **Native unit tests** (`tools/unittest`): the parsers and the security verdict, compiled for the host and run in CI on every push.
+- **CI**: every push builds the full app × board matrix. Warnings are errors for core.
+- **Windows checklist** (`docs/windows-checklist.md`): T1–T11 steps + the read-only `win-diag.ps1`, run by a human on the managed PC per release, and after any change the host can see on USB (IDs, strings, descriptors, NTB profiles).
+- **Memory budgets** per board (§3), checked at link time (`size` thresholds in CMake), so RAM growth is noticed when it happens.
+- **Versioning**: semantic version tags, version + git hash in `/api/info` and the USB serial/BCD.
+- **Release artifacts**: CI attaches UF2/BIN per app × board to GitHub releases.
+
+---
+
+## 10. Decisions
+
+| # | Topic | Decision (owner, 2026-12-05) |
+|---|---|---|
+| 1 | License | Apache-2.0 (§7.3). The repo's initial `LICENSE` (GPL-2.0) is replaced in the first commit |
+| 2 | USB IDs | pid.codes; one PID for the NCM layout, app in the product string (§7.1) |
+| 3 | Second port | STM32F411 Black Pill, after the RAM diet. SAMD21 is a spike afterwards |
+| 4 | RNDIS | dropped from the build matrix; not migrated (§2) |
+| 5 | Prototype history | start clean with the migrated layout. Test logs from the managed PC contain internal hostnames and **are never committed**; only the sanitised results tables go in |
+| 6 | Spec document | **not committed.** The prototype phase turned the spec into this generic plan, and leaving the original out keeps company-specific content off the public repo |
+| 7 | Hostnames | `<app>-<4 hex of UID>.local` / `.usb`. User-set names wait for a settings store (later) |
+| 8 | Raw services | off after every boot, enabled from the page, state not persisted (§6) |
+| 9 | Addressing | UID-derived `/30` by default (§7.2) |
+| 11 | Apps | `uart`/`i2c`/`spi`/GPIO are one `multitool` app (phase 5, after `jtag`); the `jtag` app gets an SVF player (phase 4). Not to be built: browser-reachable file storage, keyboard/mouse emulation, Wi-Fi/Ethernet bridging, since they defeat endpoint policy on managed PCs |
+| 10 | Tiers | full tier only; lite is a spike. Blue Pill and ESP32 are out (§2, §3) |
+
+Still open: HTTP server option A or B (§5.4), which the spike at the start of phase 2 closes.
+
+---
+
+## 11. Risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Windows NCM driver changes behaviour in a future update | devices stop working on managed PCs | keep the NTB profile auto-fallback, flight recorder and `win-diag.ps1`; the RNDIS variant still exists in the prototype tree |
+| Port abstraction designed around rp2 only | painful second port | budget phase 6 for API revision; keep port API small |
+| Lite boards can't fit NCM + lwIP | lite tier unusable | phase 6 spike with numbers before committing to lite apps |
+| RAM diet costs throughput | 128 KB STM32 parts can't be full tier | cut one buffer at a time in phase 2 and re-measure; rp2 keeps larger values per board |
+| Own HTTP server has parser bugs | security or stability regressions | native unit tests + fuzzing of the parser in CI; hosttest CSRF and rebinding matrix |
+| Core latency (5 ms TX spin, flash writes) disturbs real-time apps | lost CAN frames, JTAG stalls | timing model in §5.5: interrupt + ring buffer, no flash writes while busy; phase 7 acceptance runs under network load |
+| pid.codes PID not granted in time | phase 2 retest uses provisional IDs | apply during phase 1; if late, retest again when the final ID lands |
+| Full-speed USB caps throughput at ~0.5–0.7 MB/s | JTAG/streaming slower than dedicated probes | measure per app. For JTAG, bitstream programming time is the acceptance metric |
+| Patched TinyUSB file drifts from upstream | merge pain on TinyUSB updates | upstream fixes; keep patch minimal and marked |
+| Corporate EDR/VPN policies differ per company | go/no-go varies | Windows checklist per release; results tables in docs |
+
+---
+
+## 12. Change log
+
+**Revision 2 (2026-12-05)**, after review against the prototype source and build output. All points were accepted by the owner.
+
+- §5.4 new: HTTP server decision. Stock lwIP `httpd` can't check `Host` on GET, upgrade to WebSocket, or stream routed POST bodies.
+- §3: RAM budget from the measured 114 KB `.bss`; F401 and Blue Pill removed; lite tier reduced to a spike.
+- §6: raw TCP services reject HTTP-looking connections (a browser could otherwise inject slcan commands); they are off after every boot, not persisted.
+- §5.5 new: timing and concurrency model (5 ms TX spin, 100–250 ms flash writes, busy flag, core 1).
+- §5.1: backpressure return values, streamed POST, `shutdown()` hook, defined network states. No settings store for now.
+- §5.2: flight-recorder storage is port-defined.
+- §7.1, §7.2 new: USB IDs (pid.codes, one PID) and UID-derived addressing.
+- §2: ESP32, RNDIS and Blue Pill moved to non-goals; macOS marked untested; reproducible version stamp.
+- §8: phase 2 gains the HTTP spike, RAM diet, final IDs and a second managed-PC run; unit tests from phase 1; throughput criterion defined.
+- §1: lessons 7–9 added; lesson 4 reworded.
+- §10: open questions replaced by the decisions table.
+- §10 #6 closed afterwards: the original spec document is not committed.
+
+**Revision 3 (2026-12-05)**, owner decisions.
+
+- §8: SVF player added to phase 4 (`jtag`). New phase 5 `multitool` (UART, I2C, SPI + flash programmer, GPIO/PWM/ADC). Second port moved to phase 6, `can` to phase 7; all phase references renumbered.
+- §8 Later: standalone player recorded as a candidate, not scheduled.
+- §10: decision 11 (apps).

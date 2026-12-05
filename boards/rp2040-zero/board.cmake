@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Waveshare RP2040-Zero: RP2040, 2 MB flash, WS2812 on GP16, USB-C.
+set(USBNIC_BOARD_PORT      rp2)
+set(USBNIC_BOARD_CHIP      rp2040)
+set(USBNIC_BOARD_SDK_BOARD waveshare_rp2040_zero)
+set(USBNIC_BOARD_RAM_KB    264)
+set(USBNIC_BOARD_FLASH_KB  2048)
+set(USBNIC_BOARD_CAPS      PIO WS2812 I2C SPI UART)

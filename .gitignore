@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+/build/
+/out/
+*.uf2
+*.elf
+*.bin
+*.dis
+*.map
+.vscode/
+.cache/
+compile_commands.json

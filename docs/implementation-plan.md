@@ -385,11 +385,16 @@ Owner request (2026-12-05). The owner's separate `tapster` project drives a modi
   - The clicker's buttons toggle. The app reads the readback line before and after every press and never presses blind; after a firmware-only reset the tip may still be playing.
   - The tip is a 5 V circuit; the board's pins are not 5 V tolerant. The wiring (level shifter or the planned carrier board) is documented with the pin map: pulse GP0, ON GP5, PLAY GP10, readback GP29, probe output GP15 on the RP2040-Zero.
   - Limits shown on the page: taps under about 20-26 ms are missed by some panels; 80-100 ms between taps.
-- **Out of scope for this phase:** host-correlated latency measurement. It needs clock sync at tens of microseconds, which the HID firmware has and a network link does not (expect 0.1-1 ms). Sequences and edge capture are not in the HID firmware yet either.
-- **Open decisions (owner):**
-  1. *Source and licence.* tapster is GPL-2.0-or-later, usbnic is Apache-2.0 (§7.3). Either the owner relicenses or dual-licenses tapster's portable core for use here, or the app is built in the tapster repository against usbnic as a submodule (then usbnic gains out-of-tree apps, `make APP_DIR=`), or the app is written fresh from the description above.
-  2. *HID next to the network function.* Web UI only (the standard one-function layout, recommended first), or network plus the existing vendor HID interface so the host tool keeps working on the same image. The second is a new USB layout: own PID, own run on the managed PC, and core work for a second USB function.
-- **Accept:** hosttest for the app with a loopback wire from the pulse pin to a spare input (pulse width within 100 µs of the request, train period exact, cancel releases within 1 ms). The safety items above, each tested. The owner's bench test with a real tip on a panel: 100 of 100 taps registered at a width the panel accepts. Throughput and `probe` hosttest unchanged.
+- **Latency measurement** stays with the host tool over HID, which has clock sync at tens of microseconds; the page does not offer it (a network link gives 0.1-1 ms). Sequences and edge capture are not in the HID firmware yet and are not added here.
+- **Decided by the owner (2026-12-05):**
+  1. *Source and licence.* The tapster firmware code (portable core, protocol header, board pin map) is the owner's own and is brought into this repository under Apache-2.0, reshaped to the usbnic design: the core's hardware layer maps onto `port.h`, its transport calls onto the app's HID function. The host tools stay in the tapster repository under their own licence.
+  2. *HID stays.* The image is a composite device: the network function plus tapster's vendor HID interface, so the existing host tool keeps working. This is a second USB layout with its own product ID (test ID `0xCAFE:4002` until pid.codes); the host tool and its udev rule learn the new ID in the tapster repository.
+- **Steps, each one flashed and checked before the next, so the host tool never breaks:**
+  1. *Core: apps may add USB functions.* An app declares extra interfaces, endpoints, strings and its class callbacks; the core builds the configuration descriptor, the MS OS 2.0 set (the `WINNCM` function subset stays on the network function) and picks the PID from the layout. `probe` and its descriptors stay byte-identical. Unit test for the descriptor builder.
+  2. *HID parity.* The tapster core runs inside usbnic behind the HID interface only, no page functions yet. The tapster project's own host tool passes its commands against it (info, status, pulse, train, abort, tip init, clock sync). Clock-sync spread and pulse width are compared with the original firmware and recorded; the network stack shares the main loop, so the report-complete timestamp is taken in the USB interrupt path if the main-loop version is worse.
+  3. *Web UI.* The actions and page above, on the same pulse scheduler. One owner at a time: while a web job runs, HID pulse commands answer busy, and the other way round; status is visible from both sides.
+  4. *Managed-PC and phone run* of the composite device: the network function must still bind without a driver, and the HID interface must not get the device blocked.
+- **Accept:** the tapster host tool's commands pass over HID. Hosttest for the app with a loopback wire from the pulse pin to a spare input (pulse width within 100 µs of the request, train period exact, cancel releases within 1 ms). The safety items above, each tested. The owner's bench test with a real tip on a panel: 100 of 100 taps registered at a width the panel accepts. Throughput and `probe` hosttest unchanged.
 
 ### Phase 3: streaming channel
 - Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_listen()` for raw TCP services, including the HTTP-prefix rejection (§6).
@@ -485,7 +490,7 @@ Android companion app for field debugging and flashing (uses the same HTTP API a
 | 14 | Firmware update from the page | phase 6, after `multitool`. RP2350 first (boot ROM image slots), then RP2040 with a small boot stage |
 | 12 | Handheld mode | phase 7, after `multitool`. Candidates: LilyGo T-Display RP2040, Waveshare RP2350-GEEK, optionally on an owner-designed carrier board. All app functions are registered as actions from phase 2 on, so the menu needs no app changes |
 | 13 | Android hosts | best-effort support, fixed in phase 2 (§7.4) |
-| 15 | `tapster` app | web UI for one-shot and repeated touch pulses on the owner's auto-clicker tip, phase 2b. Source/licence and HID coexistence still open (§8) |
+| 15 | `tapster` app | web UI for one-shot and repeated touch pulses on the owner's auto-clicker tip, phase 2b. Composite device: network plus the existing vendor HID interface, own PID. The tapster firmware code moves here under Apache-2.0; built in steps so the host tool keeps working (§8) |
 | 16 | USB strings | manufacturer `usbnic`, product `usbnic <app>`, interface `usbnic network`; VID/PID stays `0xCAFE:4001` through phase 2 |
 | 10 | Tiers | full tier only; lite is a spike. Blue Pill and ESP32 are out (§2, §3) |
 
@@ -555,6 +560,6 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 
 **Revision 7 (2026-12-05)**, owner request and decisions.
 
-- §8: new phase 2b, the `tapster` app (touch pulses from the web UI), with the safety rules taken from the tapster project. §10 decision 15; two points in it are open.
+- §8: new phase 2b, the `tapster` app (touch pulses from the web UI), with the safety rules taken from the tapster project. §10 decision 15: composite device with HID, code brought in under Apache-2.0, four steps.
 - §10 decision 16: USB strings accepted; the test VID/PID stays through phase 2.
 - §3: measured RAM after the diet recorded (76 KB static, 20 KB lwIP heap); the phase 8 acceptance is ≥ 40 KB free for an app.

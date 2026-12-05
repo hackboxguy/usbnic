@@ -48,3 +48,7 @@ header .fwver { margin-left:auto; color:var(--muted); font-size:12px; font-famil
 .job progress { width:240px; vertical-align:middle; }
 .warn { color:var(--bad); font-size:12px; }
 button.secondary { background:transparent; color:var(--accent); }
+
+/* LED preview (wsled) */
+.pixels { margin-top: .6em; display: flex; gap: .3em; align-items: center; min-height: 1.6em; }
+.pixels .px { width: 1.4em; height: 1.4em; border-radius: 50%; border: 1px solid #8884; display: inline-block; }

@@ -56,6 +56,7 @@ void port_reboot_to_bootloader(void) {
 
 uint32_t port_irq_save(void) { return save_and_disable_interrupts(); }
 void port_irq_restore(uint32_t s) { restore_interrupts(s); }
+bool port_in_interrupt(void) { return __get_current_exception() != 0; }
 
 void port_console_write(const char *s, size_t len) {
 #if PROBE_UART_LOG

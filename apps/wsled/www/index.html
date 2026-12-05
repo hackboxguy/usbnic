@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>usbnic wsled</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/usbnic.css">
+</head>
+<body>
+<header>
+  <h1>wsled</h1>
+  <span id="badge" class="badge">connecting…</span>
+</header>
+
+<main>
+  <section>
+    <h2>LEDs</h2>
+    <p class="hint">Pixel 0 is the board's own LED. It shows the link state again when the LEDs are off,
+      and always while the link is down (red blink: no USB; yellow: no address yet).
+      <span id="stripnote"></span></p>
+    <div class="row">
+      <label>Colour <input type="color" id="w_color" value="#ff6000"></label>
+      <label>Brightness <input type="range" id="w_bri" min="0" max="255" value="64"> <span id="w_briv">64</span></label>
+      <label>Pattern <select id="w_pat">
+        <option>solid</option><option>blink</option><option>breathe</option>
+        <option>rainbow</option><option>chase</option></select></label>
+      <label>Period (ms) <input type="number" id="w_period" min="50" max="60000" value="2000"></label>
+      <label>LEDs <input type="number" id="w_count" min="1" max="1" value="1"></label>
+      <button id="w_set">Apply</button>
+      <button id="w_off" class="secondary">Off</button>
+      <span id="w_msg" class="hint"></span>
+    </div>
+    <div id="w_preview" class="pixels"></div>
+  </section>
+
+  <section>
+    <h2>How this page was reached</h2>
+    <table class="kv">
+      <tr><th>Loaded from</th><td id="loc"></td></tr>
+      <tr><th>Naming method</th><td id="method"></td></tr>
+      <tr><th>Proxy check</th><td id="proxy">pending</td></tr>
+      <tr><th>Try also</th><td id="alts"></td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>Device</h2>
+    <table class="kv" id="info"></table>
+  </section>
+
+  <section>
+    <h2>Actions</h2>
+    <p class="hint">The controls above start these actions; scripts can too: <code>POST /api/action/wsled.set</code> with
+      <code>color=ff6000&amp;pattern=rainbow</code>.</p>
+    <div id="actions"></div>
+  </section>
+
+  <section>
+    <h2>Device log <small>(/api/log)</small></h2>
+    <label class="inline"><input type="checkbox" id="logfollow" checked> auto-refresh</label>
+    <pre id="log" class="log"></pre>
+  </section>
+</main>
+<footer>No external URLs are used by this page. <button id="bootsel" class="secondary">Reboot to bootloader</button></footer>
+<script src="/usbnic.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

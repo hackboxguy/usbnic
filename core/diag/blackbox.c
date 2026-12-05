@@ -53,8 +53,9 @@ void blackbox_init(void) {
 
 /* The snapshot is written page by page straight from the log ring (no
  * staging buffer). Erase and each page write block interrupts briefly
- * (rp2: ~50 ms per 4 KB sector, ~1 ms per page); nothing is logged while
- * this runs, so the ring does not move under us. */
+ * (rp2: ~50 ms per 4 KB sector, ~1 ms per page); interrupts run in between.
+ * The ring cannot move under us: LOG() is main-loop only (logring.h; a LOG
+ * from an interrupt is dropped and counted) and this function does not log. */
 static void snapshot(void) {
     if (!nslots) return;
     bb_hdr_t h = {BB_MAGIC, g_bb_session, port_time_ms(), 0};

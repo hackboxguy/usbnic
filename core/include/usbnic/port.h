@@ -34,9 +34,24 @@ void        port_reboot_to_bootloader(void) __attribute__((noreturn));   /* UF2 
 /* ---- interrupts (short critical sections only) ---- */
 uint32_t port_irq_save(void);
 void     port_irq_restore(uint32_t state);
+bool     port_in_interrupt(void);                /* running in an exception handler */
 
 /* ---- console (optional debug UART) ---- */
 void port_console_write(const char *s, size_t len);
+
+/* ---- WS2812 LEDs (boards with capability WS2812) ----
+ * The onboard status LED shows the link state (red/yellow/green/blue);
+ * an app may take it over: on = show this colour, off = status again.
+ * The link state still wins while the link is not up (not mounted: red
+ * blink; no lease: yellow), so a dead link is always visible.
+ * A strip on another pin is written from a buffer in the background
+ * (rp2: PIO + DMA), so a write never blocks the main loop. */
+void port_status_led_override(bool on, uint8_t r, uint8_t g, uint8_t b);
+bool port_ws2812_strip_init(unsigned pin, unsigned max_leds);
+bool port_ws2812_strip_busy(void);
+/* n pixels, 3 bytes each (r, g, b); false while the previous frame is
+ * still being sent (try again next pass) or n > max_leds. */
+bool port_ws2812_strip_write(const uint8_t *rgb, unsigned n);
 
 /* ---- flash layout ----
  * Every port describes its flash as a fixed table, so later features (a

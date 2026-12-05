@@ -13,6 +13,7 @@ static size_t used;         /* bytes valid, <= LOGRING_SIZE */
 static uint32_t total;      /* bytes ever written */
 
 uint32_t logring_total(void) { return total; }
+volatile uint32_t g_log_irq_drops;
 
 void logring_init(void) { head = used = 0; }
 
@@ -26,6 +27,7 @@ static void ring_put(const char *s, size_t n) {
 }
 
 void probe_log(const char *fmt, ...) {
+    if (port_in_interrupt()) { g_log_irq_drops++; return; }   /* main loop only: logring.h */
     char line[160];
     uint32_t ms = port_time_ms();
     int n = snprintf(line, sizeof line, "[%6lu.%03lu] ",

@@ -126,6 +126,7 @@ static void info_core(json_t *j) {
     json_u32(j, "http_host_reject", g_http_stats.host_reject);
     json_u32(j, "http_stalled", g_http_stats.stalled);
     json_u32(j, "http_mem_waits", g_http_stats.mem_waits);
+    json_u32(j, "log_irq_drops", g_log_irq_drops);
     json_bool(j, "app_busy", usbnic_app_busy());
 }
 

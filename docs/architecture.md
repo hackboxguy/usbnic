@@ -6,6 +6,7 @@ This describes the tree during phase 2. Phase 1 moved the prototype into the cor
 
 ```
 apps/probe/        probe.c (usbnic_app: test routes, actions), www/ page, app identity (app_config.h)
+apps/wsled/        wsled.c (WS2812 LEDs: actions wsled.set / wsled.off), www/ page
 core/              USB-NCM device, network services, diagnostics, main loop
   include/usbnic/  public headers: app.h (app, actions, data source), http.h, json.h, port.h
   app/             core routes (/api/session, info, log, bbN, bootsel, csrf-check), actions + jobs, app glue
@@ -92,6 +93,11 @@ The core HTTP server (`core/http/http_server.c`, raw lwIP TCP API; request parse
 
 **Page shell.** `core/ui/usbnic.js` and `usbnic.css` are embedded into every app (`usbnic_app_www()`; an app file of the same name overrides). The shell loads `/api/session`, shows the firmware identity in the page header (app, `fw_build`, board, chip, build date, API version), the device table, proxy check, log, the actions and the running job, and a reboot-to-bootloader button. The app's own script adds its sections (`usbnic.start({rows})`, `usbnic.api()` adds the token to POSTs).
 
+## Apps
+
+- **probe**: diagnostics and the regression reference: download/upload test routes, the data-source test action, the T9/T10 page, the results JSON.
+- **wsled**: WS2812 LEDs from the page or a script. Pixel 0 is the board's own LED (the link state still shows while the link is down); boards that define `USBNIC_WSLED_STRIP_PIN` (RP2040-Zero: GP14, 60 LEDs) also drive an external strip, written by PIO + DMA in the background. `wsled.set` takes `color`, `brightness`, `pattern` (solid, blink, breathe, rainbow, chase), `period`, `count`, validates all of them before changing anything, and frames are rendered every 20 ms. Measured on RP2040: download 486.0 KB/s with the LEDs off and with a 60-LED rainbow running (no TX spills). Not tested with a real strip yet.
+
 ## Diagnostics
 
 - **Log ring** (8 KB): `/api/log`, streamed straight from the ring (bytes overwritten during a slow download come out as `~`).
@@ -143,3 +149,4 @@ The peak was 28.4 KB of 32 KB on RP2350 and 16–17 KB on RP2040 in part 2: conc
 - `make test`: native unit tests (`tools/unittest`), built with ASan/UBSan and `-Werror`. Each test compiles the firmware's own source file: `dns_parse.c`, `http_guard.c`, `http_parse.c`, `json.c`, `ntb_validate.c`. Each includes a randomised mutation loop on exact-size heap buffers, so any out-of-bounds read fails the test.
 - `tools/hosttest/hosttest.py`: Linux host regression test against an attached device (finds the device by itself; link/DHCP incl. the Android router rule as root, address and names, DNS, mDNS, page, `/api/info`, CSRF matrix, HTTP server behaviour incl. stalled connections, actions and jobs, the page shell's version line in headless Chromium if installed, download CRC and throughput, upload, lwIP heap peak per section, optional reflash).
 - `docs/windows-checklist.md`: the manual Windows run (T1–T11).
+- Two devices on one PC (phase 2): probe (RP2350) and wsled (RP2040) behind one USB 2.0 hub, both hosttests at once: all checks pass, each with its own `/30`. Behind that hub upload measured 778 KB/s (device count 762 KB/s) against ~505 KB/s on a direct root port, download 488 against 503 KB/s; full-speed transfers through a high-speed hub's transaction translator are scheduled differently. Use a direct port for comparable throughput numbers.

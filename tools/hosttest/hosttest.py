@@ -370,7 +370,7 @@ def test_http_server(rep, ip, info):
     s, h, _ = req(ip, "OPTIONS", "/api/csrf-check", headers={"Origin": "http://evil.example"})
     rep.check("OPTIONS -> 405, no CORS headers",
               s == 405 and not [k for k in h if k.startswith("access-control-")], str(s))
-    s, _, _ = req(ip, "PUT", "/api/sink", body=b"x")
+    s, _, _ = req(ip, "PUT", "/api/csrf-check", body=b"x")
     rep.check("PUT -> 405", s == 405, str(s))
     # keep-alive: three requests on one connection
     c = http.client.HTTPConnection(ip, 80, timeout=5)
@@ -401,21 +401,27 @@ def test_http_server(rep, ip, info):
     d = sk.recv(4096)
     sk.close()
     rep.check("header > 1 KB -> 431", d.startswith(b"HTTP/1.1 431"), d[:20].decode(errors="replace"))
-    s, _, _ = req(ip, "POST", "/api/sink", headers={TOKEN_HEADER: "0" * 32}, body=os.urandom(32768))
+    s, _, _ = req(ip, "POST", "/api/action/none", headers={TOKEN_HEADER: "0" * 32}, body=os.urandom(32768))
     rep.check("refused POST with 32 KB body: 403 arrives (body drained, no RST)", s == 403, str(s))
     s, _, _ = req(ip, "GET", "/api/bb9.txt")
     rep.check("GET /api/bb9.txt -> 404", s == 404, str(s))
-    # flight-recorder downloads keep no shared state: overlapping ones stay intact
-    s, _, ref = req(ip, "GET", "/api/bb1.txt")
-    if s == 200 and len(ref) > 4096:
+    # flight-recorder downloads keep no shared state: overlapping ones stay
+    # intact. Older boots' slots do not change during the test; take the
+    # longest (any slot past two 1460 B send chunks interleaves).
+    slots = {}
+    for n in (1, 2, 3):
+        s, _, body = req(ip, "GET", f"/api/bb{n}.txt")
+        if s == 200:
+            slots[n] = body
+    if slots and max(len(v) for v in slots.values()) >= 3000:
         import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor(3) as ex:
-            outs = list(ex.map(lambda p: req(ip, "GET", p)[2], ["/api/bb1.txt", "/api/bb1.txt", "/api/bb2.txt"]))
-        _, _, ref2 = req(ip, "GET", "/api/bb2.txt")
-        rep.check("3 overlapping /api/bbN.txt downloads equal single ones",
-                  outs[0] == ref and outs[1] == ref and outs[2] == ref2, f"{len(ref)} / {len(ref2)} B")
+        n = max(slots, key=lambda k: len(slots[k]))
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            outs = list(ex.map(lambda p: req(ip, "GET", p)[2], [f"/api/bb{n}.txt"] * 4))
+        rep.check(f"4 overlapping /api/bb{n}.txt downloads equal a single one",
+                  all(o == slots[n] for o in outs), f"{len(slots[n])} B")
     else:
-        print("  SKIP  overlapping recorder downloads (bb1 empty or short)")
+        print("  SKIP  overlapping recorder downloads (no older boot with >= 3000 B of log)")
     # clickjacking: no response may be framed by another page
     for m, path, hd in (("GET", "/", None), ("GET", "/api/info", None), ("GET", "/nonexistent", None),
                         ("GET", "/api/info", {"Host": "evil.example"})):
@@ -424,6 +430,59 @@ def test_http_server(rep, ip, info):
                   h.get("x-frame-options") == "DENY"
                   and h.get("content-security-policy") == "frame-ancestors 'none'",
                   f"{h.get('x-frame-options')} / {h.get('content-security-policy')}")
+
+
+def test_wsled(rep, ip, token):
+    """wsled: LED state through its actions (the LEDs themselves are not observed)."""
+    rep.section("wsled (actions, state in /api/info)")
+    T = {TOKEN_HEADER: token}
+    s, _, b = req(ip, "GET", "/api/actions")
+    acts = {a["id"]: a for a in json.loads(b).get("actions", [])} if s == 200 else {}
+    rep.check("GET /api/actions lists wsled.set and wsled.off (no flags)",
+              acts.get("wsled.set", {}).get("flags") == [] and acts.get("wsled.off", {}).get("flags") == [],
+              ", ".join(acts))
+    s, _, _ = req(ip, "POST", "/api/action/wsled.set?color=ff0000")
+    rep.check("wsled.set without token -> 403", s == 403, str(s))
+
+    def start(params):
+        s, _, b = req(ip, "POST", "/api/action/wsled.set", headers=dict(T, **{
+            "Content-Type": "application/x-www-form-urlencoded"}), body=params.encode())
+        j = json.loads(b) if b.startswith(b"{") else {}
+        return s, (wait_job(ip, j.get("job"), 5) if s == 200 else {})
+
+    s, j = start("color=00ff00&brightness=255&pattern=solid&count=1&period=2000")
+    a = get_info(ip)["app"]
+    rep.check("set solid 00ff00 at 255: job PASS, state and pixel 0 match", s == 200 and j.get("pass") is True
+              and a["on"] and a["color"] == "00ff00" and a["pattern"] == "solid" and a["pixels"] == ["00ff00"],
+              f"{s} {j.get('message')} | {a.get('pixels')}")
+    s, j = start("brightness=128")
+    a = get_info(ip)["app"]
+    rep.check("brightness 128 scales the frame (00ff00 -> 008000), other values kept",
+              s == 200 and a["pixels"] == ["008000"] and a["color"] == "00ff00", str(a.get("pixels")))
+    bad = ["color=zzzzzz", "color=12345", "brightness=256", "pattern=sparkle", "period=10",
+           f"count={a['max_leds'] + 1}", "count=0"]
+    res = [start(p)[0] for p in bad]
+    a2 = get_info(ip)["app"]
+    rep.check("bad parameters -> 400 each, state unchanged", res == [400] * len(bad)
+              and a2["pixels"] == ["008000"] and a2["brightness"] == 128, f"{res}")
+    s, j = start(f"pattern=rainbow&period=1000&brightness=255&count={a['max_leds']}")
+    f0, px0 = a2["frames"], get_info(ip)["app"]["pixels"]
+    time.sleep(0.35)
+    a3 = get_info(ip)["app"]
+    rep.check("rainbow: frames advance (~50/s), the colour changes",
+              s == 200 and a3["frames"] - f0 >= 10 and a3["pixels"] != px0,
+              f"frames +{a3['frames'] - f0}, {px0[:1]} -> {a3['pixels'][:1]}")
+    rep.check(f"count = max_leds ({a['max_leds']}): pixels reported for min(8, max)",
+              len(a3["pixels"]) == min(8, a["max_leds"]) and a3["count"] == a["max_leds"], str(len(a3["pixels"])))
+    if a["strip_pin"] >= 0:
+        rep.check(f"strip output on GP{a['strip_pin']} started", a["strip_ok"] is True, str(a["strip_ok"]))
+    s, _, b = req(ip, "POST", "/api/action/wsled.off", headers=T)
+    j = wait_job(ip, json.loads(b).get("job"), 5) if s == 200 else {}
+    a4 = get_info(ip)["app"]
+    rep.check("wsled.off: PASS, off, no pixels", j.get("pass") is True and not a4["on"] and a4["pixels"] == [],
+              f"{j.get('message')} {a4['on']}")
+    s, _, b = req(ip, "GET", "/api/job")
+    rep.check("the result stays in /api/job", json.loads(b).get("message") == "off", b[:80].decode(errors="replace"))
 
 
 def wait_job(ip, job, timeout=30.0):
@@ -764,29 +823,39 @@ def main():
         test_csrf(rep, a.ip, info, token)
     mp.mark("link, page, dns, mdns, csrf")
     stall_ran = False
+    app = info.get("app", {}).get("name", "probe")   # phase 1 firmware: probe
     if own_server(a.ip):
         test_http_server(rep, a.ip, info)
         mp.mark("http server")
-        if token and not a.skip_stall:
+        if token and not a.skip_stall and app == "probe":
             test_http_stall(rep, a.ip, token)
             stall_ran = True
             mp.mark("stall")
         if token and own_server(a.ip) and "api" in info:
-            test_actions(rep, a.ip, token)
+            if app == "probe":
+                test_actions(rep, a.ip, token)
+            elif app == "wsled":
+                test_wsled(rep, a.ip, token)
+            else:
+                print(f"  SKIP  app tests (no tests for app '{app}')")
             mp.mark("actions")
             test_page_shell(rep, a.ip, info)
             mp.mark("page shell (browser)")
-    tp = None if a.skip_throughput else test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up, token)
-    if tp is not None:
+    tp = None
+    if not a.skip_throughput and app == "probe":    # uses probe's /api/source and /api/sink
+        tp = test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up, token)
         mp.mark("throughput")
     end = get_info(a.ip)
     rep.section("device counters after the run")
     rep.check("no pbuf allocation failures", end.get("pbuf_fail", 0) == 0, f"pbuf_fail={end.get('pbuf_fail')}")
+    if "log_irq_drops" in end:
+        rep.check("no LOG() from interrupt context", end["log_irq_drops"] == 0, f"log_irq_drops={end['log_irq_drops']}")
     # counters are per boot: compare with the start of this run; the stall
     # test aborts one upload on purpose
-    expected = app_n(info, "sink_aborts") + (1 if stall_ran else 0)
-    rep.check("no unexpected aborted uploads", app_n(end, "sink_aborts") == expected,
-              f"sink_aborts={app_n(end, 'sink_aborts')}, expected {expected}")
+    if app == "probe":
+        expected = app_n(info, "sink_aborts") + (1 if stall_ran else 0)
+        rep.check("no unexpected aborted uploads", app_n(end, "sink_aborts") == expected,
+                  f"sink_aborts={app_n(end, 'sink_aborts')}, expected {expected}")
     # TX never drops on a timeout. The counter also counts frames lwIP sends
     # while USB is not ready yet (at boot: DHCP/mDNS/ARP before the host
     # selects the data interface), so check only the change during this run.

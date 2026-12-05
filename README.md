@@ -38,7 +38,7 @@ Requirements (Linux): `arm-none-eabi-gcc` with newlib, CMake ≥ 3.13, Ninja (op
 ```sh
 make flash                                   # newest image for the attached device's board and app
 make flash UF2=out/usbnic-probe-rp2040-zero-<version>.uf2
-tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, throughput
+tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, the app, throughput (probe)
 ```
 
 `make flash` finds a running usbnic device, reads its board and app, and asks it to reboot into its bootloader (token-protected `POST /api/bootsel`). It refuses an image built for another board (`FORCE=1` overrides). A board without running usbnic firmware: hold BOOT and tap RESET; the image is then chosen by the chip the bootloader reports. Mounting the bootloader drive uses `sudo`.
@@ -46,6 +46,13 @@ tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, thro
 Then open `http://probe.usb/` or `http://probe-xxxx.local/` (`xxxx`: the last 4 hex digits of the chip ID). Each device has its own address, a `/30` derived from its chip ID (`10.2xx.yyy.1`; the PC gets `.2`), so several devices can be plugged in at once; with two of the same app, use the `<app>-xxxx` names. Windows: see [docs/windows-checklist.md](docs/windows-checklist.md) and [docs/windows-notes.md](docs/windows-notes.md).
 
 **Android** (USB-C phones): the page works, but only with **Wi-Fi and mobile data switched off**. Android otherwise keeps its own network as the default and does not send browser traffic to the dongle. See [docs/android-notes.md](docs/android-notes.md).
+
+## Apps
+
+| App | What it does |
+|---|---|
+| `probe` | diagnostics: link, names, throughput and CSRF self-tests, flight recorder; the regression reference |
+| `wsled` | WS2812 LEDs: colour, brightness and patterns from the page or `POST /api/action/wsled.set` (the board's LED, plus a strip on GP14 of the RP2040-Zero) |
 
 ## Boards
 

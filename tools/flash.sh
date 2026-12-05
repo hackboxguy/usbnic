@@ -49,6 +49,9 @@ if ! port_bootloader_present; then
         if [ -n "$IP" ] && [ -z "$BOARD" ]; then
             echo "several usbnic devices ($IP, $ip): set BOARD= or USBNIC_IP=" >&2; exit 1
         fi
+        if [ -n "$IP" ] && [ "$b" = "$BOARD" ] && [ "$dev_board" = "$BOARD" ]; then
+            echo "two $BOARD devices ($IP, $ip): set USBNIC_IP=" >&2; exit 1
+        fi
         if [ -z "$BOARD" ] || [ "$b" = "$BOARD" ] || [ -z "$IP" ]; then
             IP=$ip; dev_board=$b
             dev_app=$(echo "$info" | sed -n 's/.*"app":{"name":"\([^"]*\)".*/\1/p')

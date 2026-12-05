@@ -2,6 +2,9 @@
 #
 # Print the supported app/board combinations, one "app board" pair per line.
 #   cmake [-DAPP=x] [-DBOARD=y] [-DFORMAT=json] -P cmake/list.cmake
+# Script mode sets no policies by itself; without this, CMake < 4 rejects
+# if(... IN_LIST ...) (CMP0057).
+cmake_minimum_required(VERSION 3.13)
 get_filename_component(USBNIC_ROOT ${CMAKE_CURRENT_LIST_DIR}/.. ABSOLUTE)
 include(${USBNIC_ROOT}/cmake/usbnic.cmake)
 

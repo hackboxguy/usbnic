@@ -324,6 +324,7 @@ Two causes, both confirmed (kernel and Android sources, then the experiments bel
 Decisions from this:
 - Both changes become the default: host-side MAC with the locally-administered bit clear, and DHCP option 3 only for clients whose vendor class starts with `android-dhcp`.
 - **Documented limitation:** on Android the page is reachable only while Wi-Fi and mobile data are off. Android sends app traffic over its default network, and a link without internet never becomes the default while another network works. The firmware will not fake Android's connectivity check to change that: it would take the phone's internet away and misrepresent the link.
+- **The limitation applies to browsers, not to a dedicated app.** An Android app can ask the system for the Ethernet network explicitly (`ConnectivityManager.requestNetwork` with the Ethernet transport) and bind its connections to it, so it reaches the device while Wi-Fi and mobile data stay on. To be verified when such an app is written. The owner accepted the browser limitation (2026-12-05).
 - With the router option the phone sends its connectivity-check lookups to the device (`connectivitycheck.gstatic.com`, `www.google.com`, also with the `.usb` suffix). They get REFUSED like every foreign name, and the device forwards nothing.
 
 ### 7.3 License
@@ -412,7 +413,7 @@ A battery-powered field tool: the PC is only needed to prepare jobs. Target boar
 - **Accept:** frames round-trip against a reference CAN adapter at 500 kbit/s and 1 Mbit/s without loss at a defined bus load, including while the page is loaded and a download runs.
 
 ### Later / optional
-settings store + user-set hostnames; persisted "service enabled" state; macOS test; signed images on RP2350; logic analyzer / passive bus sniffer; Modbus TCP-to-RTU gateway; SWD probe (must not use GPL code).
+Android companion app for field debugging and flashing (uses the same HTTP API and action list as the page, bound to the Ethernet network, see §7.4; it needs the API to be stable and documented, cleartext HTTP allowed for the device address, and the token from `GET /api/session`); settings store + user-set hostnames; persisted "service enabled" state; macOS test; signed images on RP2350; logic analyzer / passive bus sniffer; Modbus TCP-to-RTU gateway; SWD probe (must not use GPL code).
 
 
 ---

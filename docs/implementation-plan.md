@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 8, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 9, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -576,3 +576,10 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 
 - Phase 2 closed. Linux acceptance on both chips, two devices at once behind one hub. The owner's runs of the final image (renamed device, per-device `/30`, MS OS 2.0 set without the GUID property) on the home PC, the managed PC and an Android phone, with both boards: page, download, upload and CSRF self-test pass. On Windows the first plug of each device takes about 30 s until the lease (one-time device setup); every replug is immediate. On the phone the page opens with Wi-Fi and mobile data off, as before (§7.4).
 - Phase 2b in progress: step 1 (apps may add USB functions) is in; step 2 (HID parity) is being tested. `wsled` is frozen at its first version at the owner's request; it has not driven a real strip.
+
+**Revision 9 (2026-12-05)**
+
+- Phase 2b closed. The `tapster` app is a composite device (network plus the vendor HID interface) and passes on the owner's bench with a real tip: the host tool's parity list against the original firmware (pulse widths, clock sync, panel latency 100 of 100), the web actions (arm, tap, repeat, disarm; 100 of 100 touches), release on link loss, tips off before the bootloader. It works on the home and the managed Windows PC. Results are in `docs/tapster-notes.md`.
+- Added during the phase, by owner decision: an opt-in HID host keep-alive (protocol 0.2, also in the tapster project's own firmware and host tool), a max press limit for held ON/PLAY lines, a time limit for endless web trains, and web taps refused on an unarmed tip.
+- Core changes that came out of it: apps may add USB functions; `bcdDevice` and bus power are fixed per layout; parameters that do not fit are rejected; the flight recorder writes in steps (longest main-loop pass on the bench 156 ms to 38 ms); the host test always releases what it started.
+- Next by the plan: phase 3, the streaming channel.

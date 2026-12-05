@@ -30,11 +30,20 @@ _rp2_families() {
 
 port_flash() {        # $1 = uf2, $2 = chip (after port_wait_bootloader)
     case "$2" in
-        rp2040) want=e48bff56 ;;            # RP2040
-        rp2350) want=e48bff59 ;;            # RP2350-ARM-S
+        rp2040)
+            _rp2_families "$1" | grep -qx e48bff56 ||
+                { echo "refusing: $1 has no UF2 blocks for rp2040 (family e48bff56)" >&2; exit 1; } ;;
+        rp2350)
+            # out/ holds install UF2s: partition table + slot A, all "absolute"
+            # blocks (tools/fwtool.py). A plain SDK UF2 (rp2350-arm-s) would go
+            # into whichever A/B slot the boot ROM picks, and one built before
+            # the A/B layout crashes there (it reads flash past its partition).
+            if [ "$(_rp2_families "$1")" != e48bff57 ] && [ "${FORCE:-0}" != 1 ]; then
+                echo "refusing: $1 is not an RP2350 install UF2 (only \"absolute\" blocks:" \
+                     "partition table + slot A). FORCE=1 drops it anyway." >&2
+                exit 1
+            fi ;;
     esac
-    _rp2_families "$1" | grep -qx "$want" ||
-        { echo "refusing: $1 has no UF2 blocks for $2 (family $want)" >&2; exit 1; }
     echo "board: $2 ($(sed -n 's/^Model: //p' "$MNT/INFO_UF2.TXT" 2>/dev/null))"
     echo "flashing $1 -> $DEV"
     sudo cp "$1" "$MNT/"

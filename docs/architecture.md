@@ -17,7 +17,7 @@ core/              USB-NCM device, network services, diagnostics, main loop
   net/             netif glue, DHCP/DNS/mDNS setup, own-name DNS, lwipopts.h
   http/            HTTP server, request parser, token/Host/Origin guard, JSON writer
   diag/            log ring, stats, USB trace, flight recorder
-ports/rp2/         port.c (port API on pico-sdk, flash layout), WS2812 LED (PIO), flashing (flash.sh)
+ports/rp2/         port.c (port API on pico-sdk, flash layout), partition table (RP2350), WS2812 LED (PIO), flashing (flash.sh)
 boards/<board>/    board.cmake (port, chip, RAM/flash, capabilities), board.h
 third_party/       pico-sdk, TinyUSB, lwIP (pinned submodules)
 ```
@@ -28,18 +28,67 @@ One build is one app for one board. `CMakeLists.txt` loads the board and app des
 
 **Port API** (`core/include/usbnic/port.h`, rp2: `ports/rp2/port.c`). The core and apps reach the chip only through it (and TinyUSB/lwIP): time, unique ID, random numbers, watchdog and reset reason, reboot to the bootloader, short critical sections, GPIO (push-pull outputs written together, open-drain lines that never drive high, inputs, the state of a pin read back), a one-shot microsecond alarm with an interrupt callback, the optional debug UART, the flash layout table and the flight-recorder slots (erase/write/read). Code on a tight interrupt path is declared `USBNIC_RAMFUNC(name)`: rp2 keeps it in RAM (`ports/rp2/usbnic_port_defs.h`), as are the alarm, pin-write, time and interrupt-mask calls. The second port (STM32, phase 8) will show where the boundary needs to move.
 
-**Flash layout.** Each port describes its flash as a fixed table (`port_flash_layout()`), so later features have their place from the start and the flight recorder never moves. rp2:
-
-| Region | 2 MB flash (RP2040-Zero) | 4 MB flash (RP2350 stick) | Use |
-|---|---|---|---|
-| image | 0 – 960 KB | 0 – 1984 KB | the running firmware (checked at link time) |
-| image2 | 960 – 1920 KB | 1984 – 3968 KB | second image slot (phase 6: firmware update from the web UI) |
-| jobstore | 64 KB before the recorder | same | stored files / jobs (phase 7) |
-| recorder | last 64 KB (4 × 16 KB) | same | flight recorder, where phase 1 put it |
+**Flash layout.** Each port describes its flash as a fixed table (`port_flash_layout()`), so later features have their place from the start and the flight recorder never moves. See [Flash layout and firmware slots](#flash-layout-and-firmware-slots).
 
 **Identity in the image.** Every image carries `usbnic-id:app=…;board=…;chip=…;version=…;date=…;api=…` as a plain string (`strings file.bin | grep usbnic-id:`; it is also the first log line of every boot). On rp2 the same is in picotool binary info (`picotool info -a file.uf2`: program name `usbnic-<app>`, version, build date, build attributes `app=`, `board=`, `chip=`). The pico-sdk's own build date (`__DATE__`) is switched off, so an image depends only on the source.
 
 **Version.** From git (`git describe --tags`, else `0.0.0-g<hash>[-dirty]`); in a source archive without git metadata from `VERSION`, which `git archive` and GitHub's source downloads fill in (`export-subst`), or from `-DUSBNIC_VERSION_OVERRIDE=` / `make USBNIC_VERSION=`. The version is not in the USB descriptors (see USB).
+
+## Flash layout and firmware slots
+
+Offsets in the table are physical flash offsets, never runtime addresses. rp2 (`ports/rp2/port.c`, checked against `ports/rp2/port_post.cmake` at compile time):
+
+| Region | RP2040, 2 MB (RP2040-Zero) | RP2350, 4 MB (stick) | Use |
+|---|---|---|---|
+| boot | none | 0 – 8 KB | RP2350: the partition table in the boot ROM's two 4 KB boot slots |
+| image (slot A) | 0 – 960 KB | 8 – 1988 KB (1980 KB) | firmware |
+| image2 (slot B) | 960 – 1920 KB | 1988 – 3968 KB (1980 KB) | second firmware slot (phase 6: update from the page) |
+| jobstore | 64 KB before the recorder | same | stored files / jobs (phase 7) |
+| recorder | last 64 KB (4 × 16 KB) | same | flight recorder, where phase 1 put it |
+
+The RP2040 layout gets a boot stage in front of slot A in phase 6 step 5; until then it is the phase 2 layout.
+
+**RP2350: the boot ROM's A/B partitions.** Slots A and B are the A/B partition pair of a partition table (`ports/rp2/partition_table.json.in`; the rest of flash is unpartitioned and open to "absolute" UF2 blocks). The ROM boots whichever holds a valid image. Every image is linked at `0x10000000`. The ROM maps the booted partition there (QMI address translation, `ATRANS0`–`3`) for exactly the partition's size, so the same image runs from A or B. Two consequences:
+- **Flash outside the running partition is never read through `XIP_BASE`.** A read past the partition is a bus fault. The port reads it through the untranslated, uncached alias (`XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE` + physical offset; `port_slot_read`). `flash_range_erase`/`program` take physical offsets already. Code that needs flash outside the image goes through the port.
+- **Every image is "try before you buy" and hashed.** `PICO_CRT0_IMAGE_TYPE_TBYB=1` and `pico_hash_binary()`; the ROM checks the image's SHA-256 at every boot and refuses a corrupted one. A flash-update boot (`rom_reboot(FLASH_UPDATE, slot)`, or the ROM's own after a slot-targeted UF2) runs a TBYB image on trial until it calls `rom_explicit_buy()`. A normal boot never chooses an image still on trial. The buy and the trial logic come with the updater (phase 6 step 2).
+
+Hashing needs picotool built with mbedtls, which is pico-sdk's own nested submodule (`git -C third_party/pico-sdk submodule update --init --depth 1 lib/mbedtls`; dual-licensed, used under Apache-2.0, host tool only). The build then uses its own picotool directory (`build/_picotool-mbedtls`), so an older picotool build without hashing is never picked up.
+
+**RP2350 install UF2** (`tools/fwtool.py install`, run by the build; what `out/` holds for RP2350 boards, what `make flash` and drag and drop use). All its blocks are "absolute", so the ROM writes them where they say, whatever the board held before:
+1. the partition table (`picotool partition create`, hashed) at 0;
+2. the image at slot A, with the TBYB flag cleared in the IMAGE_DEF the ROM boots (the last one in the block loop: the one `explicit_buy` clears; the SDK's start block keeps its copy, which lies inside the hashed image data);
+3. slot B's first sector blank.
+
+The ROM then boots A by the normal rules: it is the only valid image, and not on trial. The same inputs give the same bytes. The SDK's own UF2 (slot-targeted, TBYB) stays in the build directory. Dropped on an A/B board, it goes to the partition that is not booting and runs on trial. The updater uses the same mechanism in step 2. `tools/flash.sh` drops only install UF2s on an RP2350 (`FORCE=1` overrides).
+
+**RP2350 recovery by UF2.** Hold BOOT while plugging the board in; it comes up as the `RP2350` drive whatever the flash holds. Then `make flash` (it finds the drive) or drag the install UF2 from `out/` onto it. That gives a working A/B layout from every state: the old single-image layout, the A/B layout with either slot running or on trial, a slot erased, or a hung image. A board that still answers on the network needs no button: `make flash` reboots it into the drive itself.
+- **Old single-image UF2s are not for A/B boards.** Builds from before phase 6 step 1, and plain SDK UF2s, are slot-targeted. On an A/B board the ROM puts such a file into the free slot, boots it with a flash update and, the image not being on trial, erases the other slot's first sector. A pre-A/B image then bus-faults on its first recorder read, before USB is up. The board looks dead until BOOT is held (tested).
+- **RP2350 revision A2** (the stick is A2: `picotool info -a` in the bootloader shows the revision):
+  - **Erratum E10.** The A2 ROM refuses a slot-targeted UF2 while a partition table exists, unless the file starts with picotool's workaround block (tested). The install UF2 needs no such block (absolute; tested).
+  - **The workaround block erases the last 4 KB of flash.** picotool's workaround block targets `0x10ffff00`, which on 4 MB flash lands in the last sector, the end of recorder slot 3. A2 does not ignore it, so every plain SDK UF2 dropped on an A2 board erases that sector. The install UF2 carries no workaround block.
+  - A3 and later ignore the block.
+
+**What is verified on hardware, and what comes from documentation.** RP2350 boot ROM, tested on the RP2350 stick (revision A2), 2026-12-05. A standalone test firmware was used for the boot ROM rows; usbnic images for the install rows. Sources: RP2350 datasheet §5.1, pico-sdk 2.3.1.
+
+| Behaviour | Source |
+|---|---|
+| A partition table dropped as a UF2 installs; with no valid image the ROM stays in the bootloader | hardware |
+| A slot-targeted UF2 goes to the partition that would not boot next (first drop onto an empty table: B), followed by a flash-update boot | hardware |
+| The booted partition is mapped to `0x10000000` for its size; a read past it bus-faults; the `NOTRANSLATE` alias reads anything; flash writes take physical offsets | hardware |
+| A TBYB image not bought: after the ROM's 16.7 s watchdog, a normal boot runs the other image | hardware |
+| Our own watchdog (`watchdog_enable`) replaces the ROM's trial timer; when it fires on trial, the other image runs | hardware |
+| An image that crashes at start on trial: the other image runs | hardware |
+| `rom_explicit_buy` clears the flag and stops the ROM's watchdog; with **equal** image versions it does **not** erase the other slot, and a normal boot then prefers A | hardware (the datasheet says the buy erases the other slot) |
+| A lower-versioned image erases the other slot's first sector on its flash-update boot | hardware |
+| A hashed image with one bit flipped is refused even on a flash-update boot aimed at it | hardware |
+| `rom_get_uf2_target_partition` can name the running partition (during a trial; after a refused update) | hardware |
+| A lone TBYB image never bought ends in the bootloader after the trial | hardware |
+| Install UF2 from the old layout and over an A/B layout, A2 included; image with the cleared flag boots on a normal boot; recorder slots read through the alias | hardware |
+| A pre-A/B UF2 on an A/B board: other slot erased, image hangs, BOOT needed | hardware |
+| A2 refuses a slot-targeted UF2 without the E10 block when a table exists | hardware |
+| The E10 block erases the last 4 KB of a 4 MB A2 board | flash state after one drop, consistent with the datasheet |
+| The ROM leaves the TBYB bit out of the IMAGE_DEF's hashed metadata | inferred: bought images still boot, picotool verifies the hash |
+| A3+ ignores the E10 block; rollback versions and secure boot (OTP) | datasheet only; OTP is never written |
 
 ## Main loop
 

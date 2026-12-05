@@ -95,12 +95,15 @@ bool port_ws2812_strip_write(const uint8_t *rgb, unsigned n);
  * Every port describes its flash as a fixed table, so later features (a
  * second image for web-UI updates in phase 6, the job store in phase 7) have
  * their place from the start and never move the flight recorder. Offsets are
- * from the start of flash, aligned to erase_size. */
+ * from the start of flash (physical, never runtime addresses: on RP2350 the
+ * running image is mapped to the start of the address space whichever slot
+ * it is in), aligned to erase_size. */
 typedef struct { uint32_t offset, size; } port_region_t;
 typedef struct {
     uint32_t      flash_size, erase_size, write_size;
-    port_region_t image;            /* the running firmware (link-time checked) */
-    port_region_t image2;           /* second image slot (phase 6: web-UI update) */
+    port_region_t boot;             /* before the slots: partition table (RP2350); size 0 if none */
+    port_region_t image;            /* image slot A (link-time checked) */
+    port_region_t image2;           /* image slot B, same size (phase 6: web-UI update) */
     port_region_t jobstore;         /* stored files / jobs (phase 7) */
     port_region_t recorder;         /* flight recorder slots */
 } port_flash_layout_t;

@@ -29,8 +29,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true        # not recursive: pico-sdk's nested submodules are not needed
+          submodules: true        # not recursive: of pico-sdk's nested submodules only mbedtls is needed
           fetch-depth: 0          # tags for the version stamp
+      - name: mbedtls for picotool (hashes RP2350 images)
+        run: git -C third_party/pico-sdk submodule update --init --depth 1 lib/mbedtls
       - name: install toolchain
         run: |
           sudo apt-get update

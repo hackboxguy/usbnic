@@ -24,9 +24,24 @@ set(PICO_TINYUSB_PATH ${USBNIC_ROOT}/third_party/tinyusb CACHE PATH "TinyUSB" FO
 set(PICO_LWIP_PATH    ${USBNIC_ROOT}/third_party/lwip    CACHE PATH "lwIP" FORCE)
 set(PICO_BOARD ${USBNIC_BOARD_SDK_BOARD} CACHE STRING "pico-sdk board" FORCE)
 
-# Share one picotool build between all build directories.
+# RP2350 images are hashed (picotool seal --hash), and picotool only has
+# hashing when built with mbedtls, which is pico-sdk's own nested submodule.
+set(_mbedtls ${PICO_SDK_PATH}/lib/mbedtls)
+if (USBNIC_BOARD_CHIP STREQUAL "rp2350" AND NOT EXISTS ${_mbedtls}/include/mbedtls/sha256.h)
+    message(FATAL_ERROR "usbnic: RP2350 images need picotool with hashing, which needs "
+                        "${PICO_SDK_PATH}/lib/mbedtls. Run: "
+                        "git -C third_party/pico-sdk submodule update --init --depth 1 lib/mbedtls")
+endif ()
+
+# Share one picotool build between all build directories. A picotool built
+# without mbedtls has no hashing, so a build with it gets its own directory
+# (an existing one is found and reused, never rebuilt).
 if (NOT PICOTOOL_FETCH_FROM_GIT_PATH AND NOT DEFINED ENV{PICOTOOL_FETCH_FROM_GIT_PATH})
-    set(PICOTOOL_FETCH_FROM_GIT_PATH ${USBNIC_ROOT}/build/_picotool)
+    if (EXISTS ${_mbedtls}/include/mbedtls/sha256.h)
+        set(PICOTOOL_FETCH_FROM_GIT_PATH ${USBNIC_ROOT}/build/_picotool-mbedtls)
+    else ()
+        set(PICOTOOL_FETCH_FROM_GIT_PATH ${USBNIC_ROOT}/build/_picotool)
+    endif ()
 endif ()
 
 include(${PICO_SDK_PATH}/pico_sdk_init.cmake)

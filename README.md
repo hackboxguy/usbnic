@@ -13,7 +13,8 @@ Each **app** turns a dongle into a specific tool (diagnostics, JTAG, CAN, I2C/SP
 ```sh
 git clone https://github.com/hackboxguy/usbnic.git
 cd usbnic
-git submodule update --init        # not --recursive: pico-sdk's own submodules aren't needed
+git submodule update --init        # not --recursive: of pico-sdk's own submodules only mbedtls is needed:
+git -C third_party/pico-sdk submodule update --init --depth 1 lib/mbedtls   # picotool hashes RP2350 images
 make                               # all supported app x board combinations -> out/
 ```
 
@@ -27,7 +28,7 @@ make                               # all supported app x board combinations -> o
 | `make flash` | flash the attached board (see below) |
 | `make clean` | removes `build/` and `out/` |
 
-Images are written to `out/usbnic-<app>-<board>-<version>.uf2`. Each build also checks the RAM and flash budget and prints it.
+Images are written to `out/usbnic-<app>-<board>-<version>.uf2`. Each build also checks the RAM and flash budget and prints it. An RP2350 `.uf2` in `out/` is an install UF2: it writes the partition table and puts the image in slot A, whatever the board held before (see [docs/architecture.md](docs/architecture.md#flash-layout-and-firmware-slots)).
 
 **Version.** The version comes from git (`git describe --tags`). A source archive has no git metadata: `git archive` and GitHub's source downloads fill in the `VERSION` file automatically. For any other copy, pass the version in: `make USBNIC_VERSION=1.2.3` (and set `SOURCE_DATE_EPOCH` for the build date). Without either, the image says `0.0.0-unknown` and 1970, and the build warns; never release such an image. `picotool info -a <file.uf2>` or `strings <file.bin> | grep usbnic-id:` shows what an image is.
 
@@ -41,7 +42,7 @@ make flash UF2=out/usbnic-probe-rp2040-zero-<version>.uf2
 tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, the app, throughput (probe)
 ```
 
-`make flash` finds a running usbnic device, reads its board and app, and asks it to reboot into its bootloader (token-protected `POST /api/bootsel`). It refuses an image built for another board (`FORCE=1` overrides). A board without running usbnic firmware: hold BOOT and tap RESET; the image is then chosen by the chip the bootloader reports. Mounting the bootloader drive uses `sudo`.
+`make flash` finds a running usbnic device, reads its board and app, and asks it to reboot into its bootloader (token-protected `POST /api/bootsel`). It refuses an image built for another board (`FORCE=1` overrides). A board without running usbnic firmware: hold BOOT and tap RESET (or hold BOOT while plugging it in); the image is then chosen by the chip the bootloader reports. Mounting the bootloader drive uses `sudo`. On RP2350 boards it drops only install UF2s. Older RP2350 UF2s (built before the A/B layout) hang an A/B board; recover with BOOT and an install UF2 ([details](docs/architecture.md#flash-layout-and-firmware-slots)).
 
 Then open `http://probe.usb/` or `http://probe-xxxx.local/` (`xxxx`: the last 4 hex digits of the chip ID). Each device has its own address, a `/30` derived from its chip ID (`10.2xx.yyy.1`; the PC gets `.2`), so several devices can be plugged in at once; with two of the same app, use the `<app>-xxxx` names. Windows: see [docs/windows-checklist.md](docs/windows-checklist.md) and [docs/windows-notes.md](docs/windows-notes.md).
 
@@ -77,6 +78,7 @@ third_party/       pinned submodules: pico-sdk 2.3.1, TinyUSB 0.18.0, lwIP 2.2.1
 tools/hosttest/    Linux host regression test against an attached device
 tools/unittest/    native unit tests
 tools/flash.sh     flashing front-end (finds the device, software BOOTSEL, board check)
+tools/fwtool.py    firmware files: RP2350 install UF2 (build-time)
 docs/              implementation plan and design notes
 ```
 

@@ -166,30 +166,49 @@ void port_console_write(const char *s, size_t len) {
 }
 
 /* ---- flash layout ----
- *   [image | image2 | jobstore 64 KB | recorder 4 x 16 KB]
- * image and image2 split the rest evenly (64 KB aligned): 960 KB each on
- * 2 MB flash, 1984 KB each on 4 MB. The recorder stays where phase 1 put it
- * (the last 64 KB), so slots written by older firmware remain readable. */
+ * RP2040: [image | image2 | jobstore 64 KB | recorder 4 x 16 KB]
+ *   image and image2 split the rest evenly (64 KB aligned): 960 KB each on
+ *   2 MB flash. (Phase 6 step 5 adds the boot stage in front.)
+ * RP2350: [partition table 8 KB | A | B | jobstore 64 KB | recorder 4 x 16 KB]
+ *   The boot ROM's two boot slots (4 KB each) hold the partition table; A
+ *   and B are its linked A/B partitions, 4 KB aligned: 1980 KB each on 4 MB.
+ *   The ROM maps the booted partition to XIP_BASE (address translation), so
+ *   flash outside it is read through the untranslated alias (slot_read).
+ *   ports/rp2/partition_table.json.in is the same table for picotool.
+ * The recorder stays where phase 1 put it (the last 64 KB), so slots
+ * written by older firmware remain readable. */
 #define KB            1024u
 #define RECORDER_SIZE (4 * 16 * KB)
 #define JOBSTORE_SIZE (64 * KB)
+#if PICO_RP2350
+#define BOOT_SIZE     (8 * KB)
+#define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - BOOT_SIZE - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (4 * KB)) * (4 * KB))
+#define FLASH_READ_BASE XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE
+#else
+#define BOOT_SIZE     0u
 #define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (64 * KB)) * (64 * KB))
+#define FLASH_READ_BASE XIP_BASE
+#endif
 
 static const port_flash_layout_t layout = {
     .flash_size = PICO_FLASH_SIZE_BYTES,
     .erase_size = FLASH_SECTOR_SIZE,
     .write_size = FLASH_PAGE_SIZE,
-    .image      = {0, IMAGE_SIZE},
-    .image2     = {IMAGE_SIZE, IMAGE_SIZE},
+    .boot       = {0, BOOT_SIZE},
+    .image      = {BOOT_SIZE, IMAGE_SIZE},
+    .image2     = {BOOT_SIZE + IMAGE_SIZE, IMAGE_SIZE},
     .jobstore   = {PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE, JOBSTORE_SIZE},
     .recorder   = {PICO_FLASH_SIZE_BYTES - RECORDER_SIZE, RECORDER_SIZE},
 };
-_Static_assert(2 * IMAGE_SIZE + JOBSTORE_SIZE + RECORDER_SIZE <= PICO_FLASH_SIZE_BYTES, "flash layout");
+_Static_assert(BOOT_SIZE + 2 * IMAGE_SIZE + JOBSTORE_SIZE + RECORDER_SIZE <= PICO_FLASH_SIZE_BYTES, "flash layout");
 _Static_assert(IMAGE_SIZE == USBNIC_IMAGE_KB * KB, "image slot differs from the budget in port_post.cmake");
+_Static_assert(BOOT_SIZE == USBNIC_BOOT_KB * KB, "boot region differs from port_post.cmake (partition table)");
 
 const port_flash_layout_t *port_flash_layout(void) { return &layout; }
 
-/* ---- recorder slots: 4 x 16 KB, memory-mapped for reading (XIP) ---- */
+/* ---- recorder slots: 4 x 16 KB, memory-mapped for reading (XIP; on RP2350
+ * through the untranslated, uncached alias: the translated window ends with
+ * the booted partition, and a read past it is a bus fault) ---- */
 #define SLOT_COUNT 4u
 #define SLOT_SIZE  (16 * KB)
 
@@ -225,6 +244,6 @@ bool port_slot_write(unsigned slot, uint32_t off, const void *data, size_t len) 
 
 bool port_slot_read(unsigned slot, uint32_t off, void *buf, size_t len) {
     if (slot >= SLOT_COUNT || off > SLOT_SIZE || len > SLOT_SIZE - off) return false;
-    memcpy(buf, (const uint8_t *)(XIP_BASE + slot_off(slot) + off), len);
+    memcpy(buf, (const uint8_t *)(FLASH_READ_BASE + slot_off(slot) + off), len);
     return true;
 }

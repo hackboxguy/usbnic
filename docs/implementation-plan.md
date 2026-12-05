@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 9, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 10, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -583,3 +583,10 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - Added during the phase, by owner decision: an opt-in HID host keep-alive (protocol 0.2, also in the tapster project's own firmware and host tool), a max press limit for held ON/PLAY lines, a time limit for endless web trains, and web taps refused on an unarmed tip.
 - Core changes that came out of it: apps may add USB functions; `bcdDevice` and bus power are fixed per layout; parameters that do not fit are rejected; the flight recorder writes in steps (longest main-loop pass on the bench 156 ms to 38 ms); the host test always releases what it started.
 - Next by the plan: phase 3, the streaming channel.
+
+**Revision 10 (2026-12-05)**, owner decision on the order.
+
+- The web UI was redesigned after phase 2b: `/` is the app's page, `/system` the core's page for every app (version, log, recorder, self-test, bootloader, and the place for firmware update).
+- **Next: firmware update from the web UI** (the work described as phase 6), before the streaming channel. Design first, then RP2350, then RP2040; the acceptance list of phase 6 stands.
+- **After it: the `can` app** (the work described as phase 9), first on the Waveshare RP2350-CAN board, which the owner has for testing. The board's CAN controller sits on SPI, which matches the phase 9 rule for rp2 (an external controller, no PIO CAN). The parts of the streaming channel that `can` needs (a raw TCP service for slcan, a live view) are built with it.
+- Phases 3 to 5, 7 and 8 keep their content and follow afterwards; their numbers are no longer the order.

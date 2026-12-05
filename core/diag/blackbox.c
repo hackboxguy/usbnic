@@ -11,6 +11,7 @@
 
 #include "logring.h"
 #include "stats.h"
+#include "core_api.h"
 #include "usbtrace.h"
 
 #define BB_SLOTS      4
@@ -100,7 +101,9 @@ void blackbox_task(void) {
     }
     /* never block the USB IRQ (~250 ms flash write) while the host is
        talking to us: wait for 700 ms without SETUP packets */
-    if (next_at_ms && (int32_t)(now - next_at_ms) >= 0 && now - g_last_setup_ms > 700) {
+    /* and never while the app does time-critical work (usbnic_set_busy) */
+    if (next_at_ms && (int32_t)(now - next_at_ms) >= 0 && now - g_last_setup_ms > 700 &&
+        !usbnic_app_busy()) {
         next_at_ms = 0;
         if (g_bb_writes < BB_MAX_WRITES) snapshot();
     }

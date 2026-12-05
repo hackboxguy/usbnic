@@ -6,10 +6,19 @@
  * - POST bodies are streamed, never buffered: data() may consume less than
  *   it is given; the TCP window then stays closed until
  *   usbnic_http_post_resume().
- * - Responses carry Content-Length; keep-alive is supported. No CORS headers.
+ * - Responses carry Content-Length; keep-alive is supported. No CORS headers,
+ *   and every response forbids framing (X-Frame-Options, CSP frame-ancestors).
+ *
+ * RULE: handlers never block, and the response is set synchronously.
+ *   A GET handler, and a POST's end(r, true), must call exactly one
+ *   usbnic_resp_*() before returning; otherwise the core answers 500. Work
+ *   that takes longer than about a millisecond is an action (usbnic/app.h):
+ *   its POST answers at once ("started", job id), the work runs from the
+ *   app's task(), and it reports through usbnic_action_progress() / _done(),
+ *   which the page polls with GET /api/job (later pushed over WebSocket).
  */
-#ifndef HTTP_SERVER_H
-#define HTTP_SERVER_H
+#ifndef USBNIC_HTTP_H
+#define USBNIC_HTTP_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,7 +32,9 @@ typedef void (*usbnic_get_fn)(usbnic_req_t *r);
 
 typedef struct {
     /* after the guard passed. Return 0, or an HTTP status to refuse (no
-     * further calls, the core sends a JSON error). */
+     * further calls). To refuse with its own body, begin() sets a response
+     * (usbnic_resp_*) and returns the status; otherwise the core sends
+     * {"ok":false,"why":...}. */
     int    (*begin)(usbnic_req_t *r, uint32_t content_len);
     /* body bytes; return how many were consumed (0..len) */
     size_t (*data) (usbnic_req_t *r, const void *p, size_t len);
@@ -71,7 +82,7 @@ typedef size_t (*usbnic_fill_fn)(usbnic_req_t *r, uint8_t *dst, size_t max, uint
 void usbnic_resp_stream(usbnic_req_t *r, int status, const char *ctype, uint32_t len, usbnic_fill_fn fill);
 
 /* counters for /api/info */
-typedef struct { uint32_t conns, conns_max, refused, reqs, host_reject; } usbnic_http_stats_t;
+typedef struct { uint32_t conns, conns_max, refused, reqs, host_reject, stalled; } usbnic_http_stats_t;
 extern usbnic_http_stats_t g_http_stats;
 
-#endif
+#endif /* USBNIC_HTTP_H */

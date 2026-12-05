@@ -70,21 +70,28 @@ static err_t linkoutput_fn(struct netif *netif, struct pbuf *p) {
         g_stats.tx_drops++;
         return ERR_USE;
     }
-    txq_drain();
     /* Measured (Linux host, 2 MB download): spinning in tud_task() while the
      * NTBs are busy gives 500 KB/s; returning to the main loop and draining
      * the queue from there gives only 290 KB/s, as bulk-IN packets then
      * trickle at ~5/ms instead of ~8.6/ms. So spin briefly first, and queue
-     * (never drop) if the host still isn't reading after 5 ms. */
-    if (txq_count == 0) {
-        uint32_t t0 = time_us_32();
-        while (!tud_network_can_xmit(p->tot_len) && time_us_32() - t0 < 5000) tud_task();
+     * (never drop) if the host still isn't reading after 5 ms.
+     * The spin also drains queued frames first (order is kept). Spinning only
+     * while the queue was empty made one 5 ms hiccup permanent: every later
+     * frame of a long download went through the queue at 290 KB/s, because
+     * TCP kept it from ever emptying (phase 2: one /api/info poll per second
+     * during a download was enough). */
+    uint32_t t0 = time_us_32();
+    for (;;) {
+        txq_drain();
+        if (txq_count == 0 && tud_network_can_xmit(p->tot_len)) {
+            tud_network_xmit(p, 0);
+            g_stats.tx_pkts++;
+            return ERR_OK;
+        }
+        if (time_us_32() - t0 >= 5000) break;
+        tud_task();
     }
-    if (txq_count == 0 && tud_network_can_xmit(p->tot_len)) {
-        tud_network_xmit(p, 0);
-        g_stats.tx_pkts++;
-        return ERR_OK;
-    }
+    g_stats.txq_spills++;
     if (txq_count == TXQ_LEN) {
         g_stats.tx_drops++;
         return ERR_MEM;

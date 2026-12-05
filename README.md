@@ -6,7 +6,7 @@ A usbnic device plugs into a PC and appears as a **USB network adapter** (CDC-NC
 
 Each **app** turns a dongle into a specific tool (diagnostics, JTAG, CAN, I2C/SPI bridges, LED control, …). All apps share one core and build for several **boards**.
 
-> **Status: phase 1.** The `probe` diagnostics app builds for both reference boards. It is the prototype that passed driverless tests on managed Windows 11 PCs and Linux, now moved into the core/port/app layout with unchanged behaviour. The USB IDs (`CAFE:4001`, a test VID) and names are still the prototype's; phase 2 replaces them. See [docs/implementation-plan.md](docs/implementation-plan.md) and [docs/architecture.md](docs/architecture.md).
+> **Status: phase 2 in progress.** The `probe` diagnostics app builds for both reference boards. It is the prototype that passed driverless tests on managed Windows 11 PCs and Linux, now on the usbnic core with its own HTTP server and the app API (actions, jobs, data sources). The USB IDs (`CAFE:4001`, a test VID) and names are still the prototype's; phase 2 replaces them. See [docs/implementation-plan.md](docs/implementation-plan.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
 
@@ -51,7 +51,7 @@ Then open `http://192.168.7.1/`, `http://probe.usb/` or `http://fpga-probe-xxxx.
 |---|---|---|
 | `rp2040-zero` | RP2040 (Waveshare RP2040-Zero) | reference board |
 | `rp2350-nologo-usb` | RP2350A (USB-A stick, 4 MB flash) | reference board |
-| STM32F411 "Black Pill" | STM32F411 | planned (phase 7) |
+| STM32F411 "Black Pill" | STM32F411 | planned (phase 8) |
 
 A board is described by `boards/<name>/board.cmake` (port, chip, RAM/flash, capabilities) and `board.h`. An app lists the capabilities and RAM it needs in `apps/<name>/app.cmake`, and the build refuses combinations that cannot work.
 
@@ -61,7 +61,7 @@ A board is described by `boards/<name>/board.cmake` (port, chip, RAM/flash, capa
 apps/<app>/        app code, web pages, app.cmake (requirements)
 boards/<board>/    board description
 ports/<port>/      chip-family support (rp2 = pico-sdk for RP2040/RP2350)
-core/              shared USB-network core: USB-NCM, DHCP/DNS/mDNS, HTTP guard, diagnostics
+core/              shared USB-network core: USB-NCM, DHCP/DNS/mDNS, HTTP server, app API, page shell, diagnostics
 cmake/             board/app matching, version stamp, combination list
 third_party/       pinned submodules: pico-sdk 2.3.1, TinyUSB 0.18.0, lwIP 2.2.1
 tools/hosttest/    Linux host regression test against an attached device

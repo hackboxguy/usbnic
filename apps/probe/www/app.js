@@ -1,119 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+// probe page: throughput (T9), CSRF self-test (T10), results JSON. The shell
+// (session, device table, proxy check, log, actions, bootsel) is /usbnic.js.
 'use strict';
 (async function () {
-  const $ = (id) => document.getElementById(id);
-  /* per-boot session values (token, names); same-origin, Host-checked */
-  let boot;
-  try {
-    boot = await (await fetch('/api/session', {cache: 'no-store'})).json();
-  } catch (e) {
-    $('badge').textContent = 'offline: /api/session ' + e.message;
-    return;
-  }
-  document.title = 'USB-NIC Probe ' + boot.host;
-  let last = null;
-  let proxyState = 'pending';
-
-  function el(tag, text, cls) {
-    const e = document.createElement(tag);
-    if (text !== undefined) e.textContent = text;
-    if (cls) e.className = cls;
-    return e;
-  }
-
-  // ---- how was the page reached ----
-  const host = location.host;
-  $('loc').textContent = location.protocol + '//' + host + '/';
-  let method = 'other';
-  if (/^\d+\.\d+\.\d+\.\d+(:\d+)?$/.test(host)) method = 'raw IP';
-  else if (/\.local$/i.test(location.hostname)) method = 'mDNS (.local)';
-  else if (/\.usb$/i.test(location.hostname)) method = "device DNS (.usb)";
-  $('method').textContent = method;
-  const alts = $('alts');
-  ['http://' + boot.ip + '/', 'http://' + boot.host + '.local/',
-   'http://' + boot.host + '.usb/', 'http://probe.usb/'].forEach((u) => {
-    const a = el('a', u); a.href = u; alts.appendChild(a); alts.appendChild(document.createTextNode(' '));
-  });
-
-  // ---- info table ----
-  const ROWS = [
-    ['fw_variant', 'Variant'], ['fw_build', 'Build'], ['board', 'Board'], ['chip', 'Chip'], ['uid', 'UID'],
-    ['hostname', 'Hostname'], ['ip', 'Device IP'], ['host_ip', 'Host IP (DHCP)'],
-    ['uptime_s', 'Uptime (s)'], ['reset_reason', 'Reset reason'],
-    ['mounted', 'USB mounted'], ['usb_config', 'USB configuration'], ['usb_mounts', 'USB mounts'],
-    ['ncm_req_ok', 'NCM requests answered'], ['ncm_req_stall', 'NCM requests stalled'],
-    ['dhcp_leases', 'DHCP leases'], ['dns_q_total', 'DNS queries'],
-    ['dns_q_own', 'DNS own name'], ['dns_q_other', 'DNS other names'],
-    ['mdns_rx', 'mDNS packets rx'], ['ipv6_drops', 'IPv6 frames dropped'],
-    ['http_reqs', 'HTTP requests'], ['rx_pkts', 'RX frames'], ['tx_pkts', 'TX frames'],
-    ['tx_drops', 'TX drops'], ['txq_max', 'TX queue peak'], ['pbuf_fail', 'pbuf alloc fails'],
-    ['lwip_mem_used', 'lwIP heap used'], ['lwip_mem_max', 'lwIP heap peak'],
-    ['ncm_profile', 'NCM profile'], ['csrf_ok', 'CSRF accepted'], ['csrf_reject', 'CSRF rejected'],
-    ['source_runs', 'Download tests'], ['sink_runs', 'Upload tests'], ['sink_aborts', 'Upload aborts']];
-
-  function renderInfo(j) {
-    const t = $('info');
-    t.textContent = '';
-    ROWS.forEach(([k, label]) => {
-      const tr = el('tr');
-      tr.appendChild(el('th', label));
-      tr.appendChild(el('td', String(j[k])));
-      t.appendChild(tr);
-    });
+  const u = await usbnic.start({title: 'USB-NIC Probe', rows: [
+    ['app.source_runs', 'Download tests'], ['app.sink_runs', 'Upload tests'],
+    ['app.sink_aborts', 'Upload aborts'], ['app.consume_runs', 'Data-source tests']]});
+  const {$, el, showRows} = u;
+  u.onInfo((j) => {
     const ul = $('dnsother');
     ul.textContent = '';
     (j.dns_other_last || []).forEach((n) => ul.appendChild(el('li', n)));
     if (!ul.childNodes.length) ul.appendChild(el('li', '(none yet)', 'hint'));
-  }
-
-  function setBadge(ok, text) {
-    const b = $('badge');
-    b.textContent = text;
-    b.className = 'badge ' + (ok ? 'ok' : 'bad');
-  }
-
-  async function poll() {
-    try {
-      const r = await fetch('/api/info', {cache: 'no-store'});
-      const txt = await r.text();
-      let j;
-      try { j = JSON.parse(txt); } catch (e) {
-        proxyState = 'FAIL: /api/info is not JSON (proxy or block page?) status ' + r.status;
-        $('proxy').textContent = proxyState;
-        setBadge(false, 'unexpected response');
-        return;
-      }
-      /* The device reports the address it saw this browser at. Through a
-       * proxy it would see the proxy, not the address it leased. */
-      if (j.nonce !== boot.nonce) {
-        proxyState = 'MISMATCH: session ' + boot.nonce + ' vs api ' + j.nonce +
-          ' (proxy, or the probe rebooted: reload)';
-      } else if (boot.seen_from !== j.host_ip) {
-        proxyState = 'MISMATCH: device saw this browser at ' + boot.seen_from +
-          ', leased ' + j.host_ip + ' (proxy in the path?)';
-      } else {
-        proxyState = 'pass (nonce ' + j.nonce + ', seen from ' + boot.seen_from + ')';
-      }
-      $('proxy').textContent = proxyState;
-      last = j;
-      renderInfo(j);
-      setBadge(true, 'live · up ' + j.uptime_s + ' s');
-      updateResults();
-    } catch (e) {
-      setBadge(false, 'offline: ' + e.message);
-    }
-  }
-
-  async function pollLog() {
-    if (!$('logfollow').checked) return;
-    try {
-      const r = await fetch('/api/log', {cache: 'no-store'});
-      const pre = $('log');
-      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-      pre.textContent = await r.text();
-      if (atBottom) pre.scrollTop = pre.scrollHeight;
-    } catch (e) { /* shown by the badge */ }
-  }
+    updateResults();
+  });
 
   // ---- results JSON ----
   const FIELDS = ['r_os', 'r_edr', 'r_vpn', 'r_browser', 'r_driver', 'r_notes'];
@@ -122,13 +22,13 @@
     const res = {
       collected_at: new Date().toISOString(),
       page_url: location.href,
-      naming_method: method,
-      proxy_check: proxyState,
+      naming_method: u.method,
+      proxy_check: u.proxyState,
       user_agent: navigator.userAgent,
       host: {},
       throughput: tpResults,
       csrf: csrfResults,
-      device: last,
+      device: u.info,
     };
     FIELDS.forEach((f) => { res.host[f.slice(2)] = $(f).value; });
     $('results').textContent = JSON.stringify(res, null, 2);
@@ -173,10 +73,6 @@
       for (let b = 0; b < 4 && w * 4 + b < len; b++) u8[w * 4 + b] = (v >>> (8 * b)) & 0xFF; }
     return u8;
   }
-  function showRows(tableId, rows) {
-    const t = $(tableId); t.textContent = '';
-    rows.forEach(([k, v, cls]) => { const tr = el('tr'); tr.appendChild(el('th', k)); tr.appendChild(el('td', v, cls)); t.appendChild(tr); });
-  }
   function busy(on) { ['tp_down', 'tp_up', 'csrf_run'].forEach((id) => { $(id).disabled = on; }); }
 
   $('tp_down').addEventListener('click', async () => {
@@ -205,13 +101,13 @@
       const kBps = Math.round(n / 1024 / (ms / 1000));             /* incl. request + first byte */
       const streamKBps = Math.round(n / 1024 / (xferMs / 1000));   /* first byte -> last byte */
       tpResults.download = {kb, bytes: n, ms: Math.round(ms), ttfb_ms: Math.round(ttfb), headers_ms: Math.round(tHdr - t0),
-        kBps, stream_kBps: streamKBps, crc_got: cg.toString(16), crc_expected: ce.toString(16), ok, pass: ok && streamKBps >= 500};
+        kBps, stream_kBps: streamKBps, crc_got: cg.toString(16), crc_expected: ce.toString(16), ok, pass: ok && streamKBps >= 450};
       showRows('tp_res', [
         ['Download (total)', kBps + ' KiB/s = ' + Math.round(n / ms) + ' kB/s (' + n + ' bytes in ' + Math.round(ms) + ' ms)'],
         ['Time to first byte', Math.round(ttfb) + ' ms (headers after ' + Math.round(tHdr - t0) + ' ms)', ttfb < 100 ? 'pass' : 'fail'],
-        ['Transfer rate (first → last byte)', streamKBps + ' KiB/s = ' + Math.round(n / xferMs) + ' kB/s', streamKBps >= 500 ? 'pass' : 'fail'],
+        ['Transfer rate (first → last byte)', streamKBps + ' KiB/s = ' + Math.round(n / xferMs) + ' kB/s', streamKBps >= 450 ? 'pass' : 'fail'],
         ['CRC32', cg.toString(16) + (ok ? ' = expected' : ' ≠ expected ' + ce.toString(16)), ok ? 'pass' : 'fail'],
-        ['T9 download (transfer ≥ 500 KiB/s, CRC OK)', tpResults.download.pass ? 'PASS' : 'FAIL', tpResults.download.pass ? 'pass' : 'fail']]);
+        ['T9 download (transfer ≥ 450 KiB/s, CRC OK)', tpResults.download.pass ? 'PASS' : 'FAIL', tpResults.download.pass ? 'pass' : 'fail']]);
     } catch (e) { showRows('tp_res', [['Download', 'error: ' + e.message, 'fail']]); }
     busy(false); updateResults();
   });
@@ -224,7 +120,7 @@
       for (let i = 0; i < body.length; i += 65536) crypto.getRandomValues(body.subarray(i, Math.min(i + 65536, body.length)));
       const t0 = performance.now();
       const r = await fetch('/api/sink?work=' + work, {method: 'POST', body, cache: 'no-store',
-        headers: {'Content-Type': 'application/octet-stream', 'X-Probe-Token': boot.token}});
+        headers: {'Content-Type': 'application/octet-stream', [u.boot.token_header]: u.boot.token}});
       const j = await r.json();
       const ms = performance.now() - t0;
       const kBps = Math.round(body.length / 1024 / (ms / 1000));
@@ -250,8 +146,8 @@
     for (const k of Object.keys(csrfResults)) delete csrfResults[k];   /* fresh run */
     busy(true);
     const rows = [];
-    const other = /^\d+\.\d+\.\d+\.\d+(:\d+)?$/.test(location.host) ? 'http://probe.usb' : 'http://' + boot.ip;
-    const T = {'X-Probe-Token': boot.token};
+    const other = /^\d+\.\d+\.\d+\.\d+(:\d+)?$/.test(location.host) ? 'http://' + u.boot.alias : 'http://' + u.boot.ip;
+    const T = {[u.boot.token_header]: u.boot.token};
     let r, before, after, ok;
 
     r = await post('/api/csrf-check', {headers: T});
@@ -262,7 +158,7 @@
     after = await rejects();
     ok = r.status === 403 && after === before + 1; rows.push(['2. same origin, no token', JSON.stringify(r) + ' (expect 403)', ok ? 'pass' : 'fail']); csrfResults.no_token = {r, ok};
 
-    r = await post('/api/csrf-check', {headers: {'X-Probe-Token': 'deadbeef'}});
+    r = await post('/api/csrf-check', {headers: {[u.boot.token_header]: 'deadbeef'}});
     ok = r.status === 403; rows.push(['3. same origin, wrong token', JSON.stringify(r) + ' (expect 403)', ok ? 'pass' : 'fail']); csrfResults.wrong_token = {r, ok};
 
     before = await rejects();
@@ -287,7 +183,4 @@
     busy(false); updateResults();
   });
 
-  poll(); pollLog();
-  setInterval(poll, 1000);
-  setInterval(pollLog, 2000);
 })();

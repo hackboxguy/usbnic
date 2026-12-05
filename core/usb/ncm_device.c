@@ -11,6 +11,7 @@
  *    copy is not built),
  *  - USBNIC: the NTB structure check moved to ntb_validate.c (unit-tested,
  *    with bounds fixes listed there).
+ *  - USBNIC: ncm_data_alt_active() for the app API's network state.
  */
 /*
  * The MIT License (MIT)
@@ -620,6 +621,11 @@ static void recv_transfer_datagram_to_glue_logic(void) {
 //
 // all the tud_network_*() stuff (glue logic -> driver)
 //
+
+// USBNIC: data interface state for the app API's network state (on_net)
+bool ncm_data_alt_active(void) {
+  return ncm_interface.itf_data_alt == 1;
+}
 
 /**
  * Check if the glue logic is allowed to call tud_network_xmit().

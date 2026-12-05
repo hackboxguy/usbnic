@@ -19,13 +19,19 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/http/http_guard.c
         ${USBNIC_CORE_DIR}/http/http_parse.c
         ${USBNIC_CORE_DIR}/http/http_server.c
+        ${USBNIC_CORE_DIR}/http/json.c
+        ${USBNIC_CORE_DIR}/app/core_api.c
+        ${USBNIC_CORE_DIR}/app/action.c
+        ${USBNIC_CORE_DIR}/app/app_glue.c
         ${USBNIC_CORE_DIR}/diag/stats.c
         ${USBNIC_CORE_DIR}/diag/logring.c
         ${USBNIC_CORE_DIR}/diag/usbtrace.c
         ${USBNIC_CORE_DIR}/diag/blackbox.c
         ${USBNIC_TINYUSB_NET}/dhserver.c)
     target_include_directories(${target} PRIVATE
+        ${USBNIC_CORE_DIR}/include
         ${USBNIC_CORE_DIR}
+        ${USBNIC_CORE_DIR}/app
         ${USBNIC_CORE_DIR}/usb
         ${USBNIC_CORE_DIR}/net
         ${USBNIC_CORE_DIR}/http

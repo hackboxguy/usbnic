@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>USB-NIC Probe</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/usbnic.css">
 </head>
 <body>
 <header>
@@ -28,6 +28,13 @@
   <section>
     <h2>Device</h2>
     <table class="kv" id="info"></table>
+  </section>
+
+  <section>
+    <h2>Actions</h2>
+    <p class="hint">Everything an app can do is an action (also usable from scripts: <code>POST /api/action/&lt;id&gt;</code>).
+      probe has two test actions: an upload read through the data source, and a timed wait.</p>
+    <div id="actions"></div>
   </section>
 
   <section>
@@ -81,7 +88,8 @@
     <pre id="log" class="log"></pre>
   </section>
 </main>
-<footer>No external URLs are used by this page.</footer>
+<footer>No external URLs are used by this page. <button id="bootsel" class="secondary">Reboot to bootloader</button></footer>
+<script src="/usbnic.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

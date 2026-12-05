@@ -34,3 +34,6 @@ target_include_directories(test_ntb PRIVATE ${CORE}/usb ${TUSB})
 
 usbnic_unittest(test_http_parse test_http_parse.c ${CORE}/http/http_parse.c ${CORE}/http/http_guard.c)
 target_include_directories(test_http_parse PRIVATE ${CORE}/http)
+
+usbnic_unittest(test_json test_json.c ${CORE}/http/json.c)
+target_include_directories(test_json PRIVATE ${CORE}/include)

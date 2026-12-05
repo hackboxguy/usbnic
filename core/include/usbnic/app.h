@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* usbnic app API (plan section 5.1).
+ *
+ * One app per image. The app defines `const usbnic_app_t usbnic_app` and the
+ * core calls it; everything the app registers (routes, actions) is done from
+ * init(). Identity that the host sees on USB (strings, hostname prefix) is
+ * compile-time, in the app's app_config.h.
+ *
+ * Threading: everything here runs in the single main loop (plan 5.5). No
+ * function in this header may be called from an interrupt handler.
+ */
+#ifndef USBNIC_APP_H
+#define USBNIC_APP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "usbnic/http.h"
+#include "usbnic/json.h"
+
+/* Version of the HTTP API in this header (/api/session, /api/info, /api/actions,
+ * /api/action/<id>, /api/job). Bumped on incompatible changes; clients (the
+ * page, scripts, a companion app) read "api" from /api/session or /api/info. */
+#define USBNIC_API_VERSION 1
+
+/* ------------------------------------------------------------------ app */
+
+typedef enum {
+    USBNIC_NET_DOWN,          /* unplugged, unconfigured or suspended */
+    USBNIC_NET_USB_MOUNTED,   /* configured by the host */
+    USBNIC_NET_LINK_UP,       /* host selected the NCM data interface (alt 1) */
+    USBNIC_NET_LEASED,        /* host holds its DHCP lease: the page is reachable */
+} usbnic_net_state_t;
+
+typedef struct {
+    const char *name;                       /* "probe": /api/info "app.name" */
+    void (*init)(void);                     /* after the core is up: register routes, actions */
+    void (*task)(void);                     /* every main-loop pass; must not block > ~1 ms */
+    void (*on_net)(usbnic_net_state_t s);   /* on every change of state */
+    void (*shutdown)(void);                 /* before any reboot: leave pins and buses safe */
+    void (*info_json)(json_t *j);           /* app fields inside "app":{...} of /api/info */
+} usbnic_app_t;                             /* any callback may be NULL */
+
+extern const usbnic_app_t usbnic_app;      /* defined by the app */
+
+usbnic_net_state_t usbnic_net_state(void);
+
+/* The app is doing time-critical work: while busy, the core writes no flash
+ * (flight recorder; interrupts would be off for 100-250 ms). Pending snapshots
+ * are written once the app is idle again. */
+void usbnic_set_busy(bool busy);
+
+/* ------------------------------------------------------------- data source
+ *
+ * Where an action's bulk data (an SVF file, a flash image, ...) comes from.
+ * Today the only source is the body of the POST that started the action,
+ * streamed through a small ring: when the ring is full the core holds the
+ * TCP window closed, so the upload runs at the speed the action reads. Later
+ * sources (a file on SD or in flash, phase 7) implement the same calls; an
+ * action never sees HTTP.
+ */
+typedef struct usbnic_source usbnic_source_t;
+
+/* Copy up to max bytes that are available now; returns 0 if none are (yet).
+ * Never blocks: call again from the next task(). */
+size_t usbnic_source_read(usbnic_source_t *s, void *buf, size_t max);
+/* Total length in bytes, or 0 if unknown. */
+uint32_t usbnic_source_size(const usbnic_source_t *s);
+
+typedef enum {
+    USBNIC_SRC_MORE,          /* more data will come (read may still return 0) */
+    USBNIC_SRC_END,           /* every byte has been read */
+    USBNIC_SRC_FAILED,        /* ended early (upload aborted, read error) */
+} usbnic_source_state_t;
+usbnic_source_state_t usbnic_source_state(const usbnic_source_t *s);
+
+/* ----------------------------------------------------------------- actions
+ *
+ * Everything a user can trigger in an app is registered once as an action.
+ * The page, scripts, the companion app and (phase 7) the handheld menu all
+ * start it the same way. No app feature lives only inside a page handler.
+ *
+ * HTTP (all JSON; POSTs pass the token + Host + Origin guard, GETs the Host check):
+ *   GET  /api/actions           [{"id","title","flags":[...]}], plus "job" (as below)
+ *   POST /api/action/<id>       start. Parameters: form-encoded ("a=1&b=x"),
+ *                               from the query string, or from the body when
+ *                               the action takes no source (<= 256 bytes).
+ *                               With USBNIC_ACT_NEEDS_SOURCE the body IS the
+ *                               source (Content-Length required).
+ *                               200 {"ok":true,"job":N,"state":...}: started
+ *                               (for a source action, answered when the whole
+ *                               body is in; the job may still be running).
+ *                               409 {"ok":false,"why":"busy","job":N}: another
+ *                               job is running. 404 unknown id. 400 bad params.
+ *   GET  /api/job               {"job":N,"action":id,"state":"idle|running|done",
+ *                               "percent","step","pass","message","bytes","size"}
+ *                               Cheap (no allocation beyond one small buffer):
+ *                               poll it at a few Hz. The last result stays
+ *                               until the next job starts, so a page reload
+ *                               still shows it.
+ *   POST /api/job/cancel        cancel the running job (200 even if none).
+ *
+ * One job runs at a time.
+ */
+
+/* flags */
+#define USBNIC_ACT_NEEDS_SOURCE   (1u << 0)   /* the request body is the data source */
+#define USBNIC_ACT_WRITES_TARGET  (1u << 1)   /* changes the attached target: the UI asks
+                                                 for confirmation (no core behaviour yet) */
+
+typedef struct {
+    uint32_t         id;      /* job number, counts from 1 per boot */
+    const char      *params;  /* form-encoded parameters, "" if none */
+    usbnic_source_t *src;     /* NULL unless USBNIC_ACT_NEEDS_SOURCE */
+} usbnic_job_t;
+
+/* Parameter from job->params (no %-decoding: values are plain tokens). */
+bool usbnic_job_param(const usbnic_job_t *job, const char *name, char *out, size_t outmax);
+
+typedef struct {
+    const char *id;           /* "probe.consume", "jtag.play_svf": [a-z0-9._-] */
+    const char *title;        /* shown in the page and the handheld menu */
+    uint32_t    flags;
+    /* Start the job. Must not block. Return 0 when started, or an HTTP
+     * status (400 bad parameters, 409 target not ready, ...) to refuse; then
+     * no job exists. The job pointer stays valid until the job is done.
+     * A short action may call usbnic_action_done() before returning. */
+    int  (*start)(const usbnic_job_t *job);
+    /* Stop now: leave pins and the target in a safe state, release buffers.
+     * Called for POST /api/job/cancel, and when the source FAILS (upload
+     * aborted) or the USB link goes down. The core then records the job as
+     * failed ("cancelled", "upload aborted", ...) unless the action already
+     * called usbnic_action_done(). May be NULL for actions that finish in
+     * start(). */
+    void (*cancel)(void);
+} usbnic_action_t;
+
+/* Register from init(); the struct must stay valid (static const). Up to
+ * USBNIC_MAX_ACTIONS (16). */
+void usbnic_action_register(const usbnic_action_t *a);
+
+/* Report from the running job (from task() or start()). step is copied
+ * (up to 47 characters). Ignored if no job is running. */
+void usbnic_action_progress(uint8_t percent, const char *step);
+/* End the running job. message is copied (up to 79 characters). After this
+ * the action must not touch the job or its source any more. */
+void usbnic_action_done(bool pass, const char *message);
+
+#endif /* USBNIC_APP_H */

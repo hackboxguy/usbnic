@@ -248,7 +248,7 @@ def test_page(rep, ip, info):
                   s == 200 and token and len(token) == 32 and nonce == info["nonce"]
                   and sess.get("seen_from") == info["host_ip"], f"{s} seen_from={sess.get('seen_from')}")
     tok = re.match("[0-9a-f]{32}$", token or "")
-    for p in ("/app.js", "/style.css"):
+    for p in ("/app.js", "/usbnic.js", "/usbnic.css"):
         s, _, b = req(ip, "GET", p)
         rep.check(f"GET {p} -> 200", s == 200 and len(b) > 100, f"{len(b)} B")
     s, _, _ = req(ip, "GET", "/nonexistent")
@@ -260,6 +260,45 @@ def test_page(rep, ip, info):
               f"{info['fw_variant']} {info['fw_build']} {info['board']} {info['chip']} {info['ncm_profile']}")
     rep.check("hostname matches uid", info["hostname"].endswith(info["uid"][-4:].lower()), info["hostname"])
     return tok.group(0) if tok else None
+
+
+def app_n(info, key):
+    """App counter: under "app" since the app API (phase 2), top level before."""
+    return info.get("app", {}).get(key, info.get(key, 0))
+
+
+def browser_dom(url):
+    """Rendered DOM from headless Chromium, or None if there is none. Runs as
+    the invoking user when hosttest itself runs under sudo."""
+    import shutil
+    exe = next((shutil.which(x) for x in ("chromium", "chromium-browser", "google-chrome") if shutil.which(x)), None)
+    if not exe:
+        return None
+    import tempfile
+    with tempfile.TemporaryDirectory() as prof:
+        cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={prof}",
+               "--virtual-time-budget=6000", "--dump-dom", url]
+        if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+            os.chmod(prof, 0o777)
+            cmd = ["sudo", "-u", os.environ["SUDO_USER"]] + cmd
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+
+def test_page_shell(rep, ip, info):
+    """The shared shell shows the firmware identity on the page (rendered in a real browser)."""
+    dom = browser_dom(f"http://{ip}/")
+    if dom is None:
+        print("  SKIP  page shell version line (no headless Chromium on this PC)")
+        return
+    m = re.search(r'id="fwver"[^>]*>([^<]*)<', dom)
+    want = (f"{info['app']['name']} · fw {info['fw_build']} · {info['board']} ({info['chip']})"
+            f" · built {info['build_date']} · api {info['api']}")
+    got = m.group(1).replace("&amp;", "&") if m else None
+    rep.check("page header shows app, firmware version, board, build date, api (= /api/info)", got == want,
+              got or "no #fwver in the rendered page")
 
 
 def own_server(ip):
@@ -285,7 +324,7 @@ def test_http_server(rep, ip, info):
     # keep-alive: three requests on one connection
     c = http.client.HTTPConnection(ip, 80, timeout=5)
     ok = True
-    for p in ("/api/info", "/style.css", "/api/session"):
+    for p in ("/api/info", "/usbnic.css", "/api/session"):
         c.request("GET", p, headers={"Host": ip})
         r = c.getresponse()
         r.read()
@@ -295,7 +334,7 @@ def test_http_server(rep, ip, info):
     rep.check("keep-alive: 3 requests on one connection", ok and sock_same)
     # pipelined: two requests in one write
     sk = socket.create_connection((ip, 80), timeout=5)
-    sk.sendall(f"GET /api/session HTTP/1.1\r\nHost: {ip}\r\n\r\nGET /style.css HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n".encode())
+    sk.sendall(f"GET /api/session HTTP/1.1\r\nHost: {ip}\r\n\r\nGET /usbnic.css HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n".encode())
     data = b""
     while True:
         d = sk.recv(65536)
@@ -315,6 +354,152 @@ def test_http_server(rep, ip, info):
     rep.check("refused POST with 32 KB body: 403 arrives (body drained, no RST)", s == 403, str(s))
     s, _, _ = req(ip, "GET", "/api/bb9.txt")
     rep.check("GET /api/bb9.txt -> 404", s == 404, str(s))
+    # clickjacking: no response may be framed by another page
+    for m, path, hd in (("GET", "/", None), ("GET", "/api/info", None), ("GET", "/nonexistent", None),
+                        ("GET", "/api/info", {"Host": "evil.example"})):
+        s, h, _ = req(ip, m, path, headers=hd)
+        rep.check(f"{m} {path} ({s}): X-Frame-Options DENY + CSP frame-ancestors 'none'",
+                  h.get("x-frame-options") == "DENY"
+                  and h.get("content-security-policy") == "frame-ancestors 'none'",
+                  f"{h.get('x-frame-options')} / {h.get('content-security-policy')}")
+
+
+def wait_job(ip, job, timeout=30.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        s, _, b = req(ip, "GET", "/api/job")
+        j = json.loads(b) if s == 200 else {}
+        if j.get("job") == job and j.get("state") == "done":
+            return j
+        time.sleep(0.05)
+    return j
+
+
+def test_actions(rep, ip, token):
+    """App API (phase 2): action list, one job at a time, data source."""
+    rep.section("app API: actions and jobs")
+    T = {"X-Probe-Token": token}
+    s, _, b = req(ip, "GET", "/api/session")
+    sess = json.loads(b)
+    info = get_info(ip)
+    rep.check("API version 1 in /api/session and /api/info, app probe",
+              sess.get("api") == 1 and info.get("api") == 1 and sess.get("app") == "probe"
+              and info.get("app", {}).get("name") == "probe", f"session {sess.get('api')} info {info.get('api')}")
+    rep.check("net_state leased", info.get("net_state") == "leased", str(info.get("net_state")))
+    s, _, b = req(ip, "GET", "/api/actions")
+    acts = {a["id"]: a for a in json.loads(b).get("actions", [])} if s == 200 else {}
+    rep.check("GET /api/actions lists probe.consume (needs_source) and probe.wait",
+              acts.get("probe.consume", {}).get("flags") == ["needs_source"]
+              and acts.get("probe.wait", {}).get("flags") == [], ", ".join(acts))
+    s, _, _ = req(ip, "POST", "/api/action/probe.wait?ms=100")
+    rep.check("start without token -> 403", s == 403, str(s))
+    s, _, b = req(ip, "POST", "/api/action/nope", headers=T)
+    rep.check("unknown action -> 404", s == 404, str(s))
+    s, _, b = req(ip, "POST", "/api/action/probe.wait", headers=T)
+    rep.check("missing parameter -> 400", s == 400, str(s))
+
+    # long job: busy, progress, cancel
+    s, _, b = req(ip, "POST", "/api/action/probe.wait?ms=5000", headers=T)
+    r = json.loads(b) if s == 200 else {}
+    job = r.get("job")
+    rep.check("start probe.wait ms=5000 -> 200 running", s == 200 and r.get("state") == "running", f"{s} {b[:80]!r}")
+    time.sleep(0.6)
+    s, _, b = req(ip, "POST", "/api/action/probe.wait?ms=10", headers=T)
+    busy = json.loads(b) if b.startswith(b"{") else {}
+    rep.check("second start while running -> 409 with the running job",
+              s == 409 and busy.get("job") == job and busy.get("action") == "probe.wait", f"{s} {b[:80]!r}")
+    s, _, b = req(ip, "GET", "/api/job")
+    j = json.loads(b)
+    rep.check("GET /api/job: running, progress 5..95 %", j.get("job") == job and j.get("state") == "running"
+              and 5 <= j.get("percent", -1) <= 95, f"{j.get('state')} {j.get('percent')} %")
+    t0 = time.perf_counter()
+    for _ in range(50):
+        req(ip, "GET", "/api/job")
+    rate = 50 / (time.perf_counter() - t0)
+    rep.check("GET /api/job is cheap (>= 20 polls/s)", rate >= 20, f"{rate:.0f}/s")
+    s, _, b = req(ip, "POST", "/api/job/cancel", headers=T)
+    j = wait_job(ip, job, 2)
+    rep.check("cancel -> job done, failed, 'cancelled'",
+              s == 200 and j.get("pass") is False and j.get("message") == "cancelled", f"{s} {j}")
+    # short job with parameters in the body; the result survives until the next job
+    s, _, b = req(ip, "POST", "/api/action/probe.wait", headers=dict(T, **{
+        "Content-Type": "application/x-www-form-urlencoded"}), body=b"ms=300")
+    job = json.loads(b).get("job") if s == 200 else None
+    j = wait_job(ip, job, 5)
+    rep.check("params in body: probe.wait ms=300 -> PASS 'waited 300 ms'",
+              j.get("pass") is True and j.get("message") == "waited 300 ms", str(j))
+    time.sleep(0.3)
+    s, _, b = req(ip, "GET", "/api/job")
+    rep.check("result still there on a later GET /api/job", json.loads(b) == j)
+    s, _, _ = req(ip, "POST", "/api/action/probe.wait", headers=T)
+    s2, _, b = req(ip, "GET", "/api/job")
+    rep.check("a refused start (400) keeps the last result", s == 400 and json.loads(b) == j, f"{s}")
+
+    # data source: upload through probe.consume
+    body = os.urandom(2 * 1024 * 1024)
+    crc = zlib.crc32(body)
+    t0 = time.perf_counter()
+    s, _, b = req(ip, "POST", "/api/action/probe.consume?work=0", headers=T, body=body, timeout=60)
+    job = json.loads(b).get("job") if s == 200 else None
+    j = wait_job(ip, job, 10)
+    dt = time.perf_counter() - t0
+    rep.check("probe.consume 2 MB: PASS, CRC matches, bytes = size",
+              j.get("pass") is True and f"crc32 {crc:08x}" in j.get("message", "")
+              and j.get("bytes") == j.get("size") == len(body), j.get("message", str(j)))
+    rep.check("data-source upload >= 300000 B/s (work=0)", len(body) / dt >= 300000, f"{len(body) / dt:.0f} B/s")
+    body = os.urandom(512 * 1024)
+    t0 = time.perf_counter()
+    s, _, b = req(ip, "POST", "/api/action/probe.consume?work=4000", headers=T, body=body, timeout=60)
+    j = wait_job(ip, json.loads(b).get("job") if s == 200 else None, 10)
+    dt = time.perf_counter() - t0
+    rep.check("work=4000 us/KB paces the upload through the TCP window (230-270 KB/s)",
+              j.get("pass") is True and 230 * 1024 <= len(body) / dt <= 270 * 1024,
+              f"{len(body) / dt / 1024:.0f} KB/s")
+    # upload aborted halfway: the job fails, the next one can start
+    sk = socket.create_connection((ip, 80), timeout=5)
+    sk.sendall(f"POST /api/action/probe.consume HTTP/1.1\r\nHost: {ip}\r\nX-Probe-Token: {token}\r\n"
+               f"Content-Length: 1048576\r\n\r\n".encode() + bytes(200000))
+    time.sleep(0.5)
+    s, _, b = req(ip, "GET", "/api/job")
+    job = json.loads(b).get("job")
+    sk.close()
+    j = wait_job(ip, job, 5)
+    rep.check("upload aborted -> job failed 'upload aborted'",
+              j.get("pass") is False and j.get("message") == "upload aborted", str(j))
+    s, _, b = req(ip, "POST", "/api/action/probe.wait?ms=0", headers=T)
+    rep.check("next job starts after the abort", s == 200 and json.loads(b).get("state") == "done", f"{s} {b[:60]!r}")
+
+
+def test_http_stall(rep, ip, token):
+    """A client that stops mid-POST or never reads its response must not keep
+    a connection slot (or the one-upload lock) forever."""
+    rep.section("HTTP server: stalled connections are closed (~25 s)")
+    before = get_info(ip)
+    # 1. POST that sends half its body, then nothing
+    post = socket.create_connection((ip, 80), timeout=5)
+    post.sendall(f"POST /api/sink?work=0 HTTP/1.1\r\nHost: {ip}\r\nX-Probe-Token: {token}\r\n"
+                 f"Content-Length: 1048576\r\n\r\n".encode() + bytes(65536))
+    # 2. GET whose response is never read (window closes)
+    get = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    get.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    get.settimeout(5)
+    get.connect((ip, 80))
+    get.sendall(f"GET /api/source?kb=4096 HTTP/1.1\r\nHost: {ip}\r\n\r\n".encode())
+    time.sleep(1)
+    s, _, _ = req(ip, "POST", "/api/sink?work=0", headers={"X-Probe-Token": token}, body=b"x" * 10)
+    rep.check("second upload while the first is stuck -> 503", s == 503, str(s))
+    mid = get_info(ip)                  # http_conns includes this request
+    time.sleep(25)
+    after = get_info(ip)
+    rep.check("both stalled connections closed by the device",
+              after["http_stalled"] - before["http_stalled"] == 2 and after["http_conns"] <= 1,
+              f"stalled +{after['http_stalled'] - before['http_stalled']}, conns {mid['http_conns']} -> {after['http_conns']}")
+    rep.check("stuck upload counted as aborted", app_n(after, "sink_aborts") - app_n(before, "sink_aborts") == 1,
+              f"sink_aborts +{app_n(after, 'sink_aborts') - app_n(before, 'sink_aborts')}")
+    s, _, b = req(ip, "POST", "/api/sink?work=0", headers={"X-Probe-Token": token}, body=b"x" * 10)
+    rep.check("upload lock released: next upload -> 200", s == 200, f"{s} {b[:60]!r}")
+    post.close()
+    get.close()
 
 
 # ---------------------------------------------------------------- CSRF
@@ -476,6 +661,7 @@ def main():
     ap.add_argument("--min-down", type=int, default=400000, help="download floor, B/s")
     ap.add_argument("--min-up", type=int, default=300000, help="upload floor, B/s")
     ap.add_argument("--skip-throughput", action="store_true")
+    ap.add_argument("--skip-stall", action="store_true", help="skip the 25 s stalled-connection test")
     ap.add_argument("--reflash", metavar="UF2", help="finish with a software-BOOTSEL reflash of UF2")
     ap.add_argument("--json", metavar="FILE", help="write results as JSON")
     a = ap.parse_args()
@@ -494,13 +680,24 @@ def main():
     test_mdns(rep, a.ip, info)
     if token:
         test_csrf(rep, a.ip, info, token)
+    stall_ran = False
     if own_server(a.ip):
         test_http_server(rep, a.ip, info)
+        if token and not a.skip_stall:
+            test_http_stall(rep, a.ip, token)
+            stall_ran = True
+        if token and own_server(a.ip) and "api" in info:
+            test_actions(rep, a.ip, token)
+            test_page_shell(rep, a.ip, info)
     tp = None if a.skip_throughput else test_throughput(rep, a.ip, a.kb, a.runs, a.min_down, a.min_up, token)
     end = get_info(a.ip)
     rep.section("device counters after the run")
     rep.check("no pbuf allocation failures", end.get("pbuf_fail", 0) == 0, f"pbuf_fail={end.get('pbuf_fail')}")
-    rep.check("no aborted uploads", end.get("sink_aborts", 0) == 0, f"sink_aborts={end.get('sink_aborts')}")
+    # counters are per boot: compare with the start of this run; the stall
+    # test aborts one upload on purpose
+    expected = app_n(info, "sink_aborts") + (1 if stall_ran else 0)
+    rep.check("no unexpected aborted uploads", app_n(end, "sink_aborts") == expected,
+              f"sink_aborts={app_n(end, 'sink_aborts')}, expected {expected}")
     # TX never drops on a timeout. The counter also counts frames lwIP sends
     # while USB is not ready yet (at boot: DHCP/mDNS/ARP before the host
     # selects the data interface), so check only the change during this run.

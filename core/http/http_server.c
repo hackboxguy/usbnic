@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "http_server.h"
+#include "usbnic/http.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,6 +18,9 @@
 #define HTTP_MAX_ROUTES   16
 #define HTTP_POLL         2        /* tcp_poll interval: 2 x 500 ms */
 #define HTTP_IDLE_POLLS   10       /* close an idle keep-alive connection after ~10 s */
+#define HTTP_STALL_POLLS  20       /* close a POST body or a response that makes no
+                                      progress for ~20 s (not while the app paused it) */
+#define HTTP_HDR_MAX      400      /* response head; see start_response() */
 #define HTTP_CHUNK        TCP_MSS
 #define HTTP_DRAIN_MAX    (64 * 1024)  /* unread body still read after an error response */
 
@@ -47,7 +50,7 @@ struct usbnic_req {
     uint8_t idle;
     /* response */
     bool resp_set;
-    char hdr[224];
+    char hdr[HTTP_HDR_MAX];
     uint16_t hdr_len, hdr_off;
     const uint8_t *body;
     uint32_t body_len, body_off;
@@ -136,20 +139,43 @@ static err_t conn_close(usbnic_req_t *c) {
 
 /* ---------------------------------------------------------------- send */
 
-static void start_response(usbnic_req_t *c, int status, const char *ctype, uint32_t len) {
+/* Every response: no caching, no MIME sniffing, never framed by another
+ * page (clickjacking: X-Frame-Options for old browsers, CSP for new ones). */
+#define SEC_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" \
+                    "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+#define HEAD_500    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n" SEC_HEADERS \
+                    "Connection: close\r\n\r\n"
+/* fixed text + longest reason/Allow + 10-digit length leaves >= 120 bytes for
+ * the content type; the core's own types are < 40 */
+_Static_assert(sizeof "HTTP/1.1 999 Request Header Fields Too Large\r\nContent-Type: \r\n"
+               "Content-Length: 4294967295\r\n" SEC_HEADERS "Allow: GET, POST\r\n"
+               "Connection: keep-alive\r\n\r\n" + 120 <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small");
+
+/* false: the head did not fit (an app passed an absurd content type). Then
+ * the response becomes a bodyless 500 and the connection closes; never a
+ * truncated head. */
+static bool start_response(usbnic_req_t *c, int status, const char *ctype, uint32_t len) {
     c->resp_set = true;
     c->body_len = len;
     c->body_off = 0;
+    c->hdr_off = 0;
+    c->st = S_SEND;
     int n = snprintf(c->hdr, sizeof c->hdr,
-                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
-                     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n" SEC_HEADERS
                      "%sConnection: %s\r\n\r\n",
                      status, reason(status), ctype, (unsigned long)len,
                      status == 405 ? "Allow: GET, POST\r\n" : "",
                      c->keep_alive ? "keep-alive" : "close");
-    c->hdr_len = (uint16_t)(n < (int)sizeof c->hdr ? n : (int)sizeof c->hdr - 1);
-    c->hdr_off = 0;
-    c->st = S_SEND;
+    if (n > 0 && n < (int)sizeof c->hdr) {
+        c->hdr_len = (uint16_t)n;
+        return true;
+    }
+    LOG("http: response head too long for %s, sending 500", c->h.path);
+    memcpy(c->hdr, HEAD_500, sizeof HEAD_500 - 1);
+    c->hdr_len = sizeof HEAD_500 - 1;
+    c->body_len = 0;
+    c->keep_alive = false;
+    return false;
 }
 
 /* queue as much as lwIP takes; true when everything is queued */
@@ -286,7 +312,8 @@ static void handle_head(usbnic_req_t *c) {
 
     const route_t *r = find_route(c->h.path, true);
     if (!r) { LOG("http: POST %s -> 404", c->h.path); error_resp(c, 404, "not found"); return; }
-    if (!c->h.has_len) { error_resp(c, 411, "length required"); return; }
+    /* no Content-Length (and not chunked, refused above): an empty body (RFC 9112 6.3) */
+    if (!c->h.has_len) c->h.content_len = 0;
     if (c->h.content_len > r->max_body) {
         LOG("http: POST %s refused, %lu bytes", c->h.path, (unsigned long)c->h.content_len);
         error_resp(c, 413, "too large");
@@ -302,7 +329,13 @@ static void handle_head(usbnic_req_t *c) {
     c->route = r;
     if (r->ops->begin) {
         int s = r->ops->begin(c, c->h.content_len);
-        if (s) { error_resp(c, s, s == 503 ? "busy" : "refused"); return; }
+        if (s) {
+            /* begin() may have set its own JSON (e.g. 409 with the running
+             * job); either way the body is not read */
+            if (c->resp_set) c->keep_alive = false;
+            else error_resp(c, s, s == 503 ? "busy" : "refused");
+            return;
+        }
     }
     c->st = S_BODY;
     c->body_left = c->h.content_len;
@@ -386,8 +419,15 @@ static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len) {
 static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
     usbnic_req_t *c = arg;
     if (!c) { tcp_abort(pcb); return ERR_ABRT; }
-    if (c->st == S_SEND) return kick(c);
+    /* on_recv/on_sent reset idle: it counts polls without progress */
     if ((c->st == S_HEAD || c->st == S_DRAIN) && ++c->idle > HTTP_IDLE_POLLS) return conn_close(c);
+    if (((c->st == S_BODY && !c->paused) || c->st == S_SEND) && ++c->idle > HTTP_STALL_POLLS) {
+        LOG("http: %s %s stalled for %u s, closing", c->h.method == HTTP_M_POST ? "POST" : "GET",
+            c->h.path, (unsigned)(HTTP_STALL_POLLS * HTTP_POLL / 2));
+        g_http_stats.stalled++;
+        return conn_close(c);
+    }
+    if (c->st == S_SEND) return kick(c);
     return ERR_OK;
 }
 
@@ -466,6 +506,7 @@ void usbnic_http_post(const char *path, const usbnic_post_ops_t *ops, uint32_t m
 void usbnic_http_post_resume(usbnic_req_t *r) {
     if (!r->paused) return;
     r->paused = false;
+    r->idle = 0;
     process(r);
 }
 
@@ -490,15 +531,14 @@ void *usbnic_req_ctx(const usbnic_req_t *r) { return r->ctx; }
 void usbnic_req_set_ctx(usbnic_req_t *r, void *ctx) { r->ctx = ctx; }
 
 void usbnic_resp_const(usbnic_req_t *r, int status, const char *ctype, const void *body, uint32_t len) {
-    start_response(r, status, ctype, len);
-    r->body = body;
+    r->body = start_response(r, status, ctype, len) ? body : NULL;
     r->owned = false;
 }
 
 void usbnic_resp_owned(usbnic_req_t *r, int status, const char *ctype, void *body, uint32_t len) {
-    start_response(r, status, ctype, len);
+    if (!start_response(r, status, ctype, len)) { free(body); body = NULL; }
     r->body = body;
-    r->owned = true;
+    r->owned = body != NULL;
 }
 
 void usbnic_resp_printf(usbnic_req_t *r, int status, const char *ctype, const char *fmt, ...) {
@@ -516,7 +556,6 @@ void usbnic_resp_printf(usbnic_req_t *r, int status, const char *ctype, const ch
 }
 
 void usbnic_resp_stream(usbnic_req_t *r, int status, const char *ctype, uint32_t len, usbnic_fill_fn fill) {
-    start_response(r, status, ctype, len);
     r->body = NULL;
-    r->fill = fill;
+    r->fill = start_response(r, status, ctype, len) ? fill : NULL;
 }

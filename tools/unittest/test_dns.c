@@ -101,6 +101,25 @@ int main(void) {
     len = mkquery(m, longname, DNS_T_A, 0x0100, 1);
     CHECK(parse_exact(m, len, &q)); CHECK(q.qend < 0);
 
+    /* unsafe bytes inside labels become '?' (log, recorder, /api/info) */
+    {
+        /* labels: [a"b\\c] [x\ny] [probe.usb]  (raw, length-prefixed) */
+        static const uint8_t raw[] = {5, 'a', '"', 'b', '\\', 'C', 3, 'x', '\n', 'y',
+                                      9, 'p', 'r', 'o', 'b', 'e', '.', 'u', 's', 'b', 0};
+        char nm[128];
+        CHECK_EQ_INT(dns_read_qname(raw, sizeof raw, 0, nm, sizeof nm), (int)sizeof raw);
+        CHECK_EQ_STR(nm, "a?b?c.x?y.probe?usb");
+        static const uint8_t dot[] = {9, 'p', 'r', 'o', 'b', 'e', '.', 'u', 's', 'b', 0};
+        CHECK(dns_read_qname(dot, sizeof dot, 0, nm, sizeof nm) > 0);
+        CHECK(!dns_is_own_name(nm, "fpga-probe-44ea", "probe.usb"));   /* one label, not ours */
+        static const uint8_t hi[] = {3, 0xC3, 0xA4, 0x7F, 1, 0x00, 0};
+        CHECK(dns_read_qname(hi, sizeof hi, 0, nm, sizeof nm) > 0);
+        CHECK_EQ_STR(nm, "???.?");
+        static const uint8_t ok[] = {4, 'a', '_', 'B', '-', 2, '0', '9', 0};
+        CHECK(dns_read_qname(ok, sizeof ok, 0, nm, sizeof nm) > 0);
+        CHECK_EQ_STR(nm, "a_b-.09");
+    }
+
     /* own names */
     CHECK(dns_is_own_name("fpga-probe-44ea.usb", "fpga-probe-44ea", "probe.usb"));
     CHECK(dns_is_own_name("fpga-probe-44ea.local", "fpga-probe-44ea", "probe.usb"));

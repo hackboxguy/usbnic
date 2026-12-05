@@ -9,7 +9,7 @@
 #include "tusb.h"
 
 #include "blackbox.h"
-#include "http_api.h"
+#include "core_api.h"
 #include "led.h"
 #include "logring.h"
 #include "net_glue.h"
@@ -55,7 +55,7 @@ int main(void) {
     lwip_init();
     net_glue_init();
     net_services_init();
-    http_api_init();
+    app_glue_init();                    /* core routes, the app's init(), HTTP listen */
 
     LOG("probe %s up: uid %s host %s ip %s (host gets %s) mac %02x:%02x:%02x:%02x:%02x:%02x",
         PROBE_VARIANT_STR, g_ids.uid_str, g_ids.hostname, g_ids.ip_str, g_ids.host_ip_str,
@@ -75,6 +75,7 @@ int main(void) {
         PROF(5, net_services_task());
         PROF(6, led_task());
         PROF(7, blackbox_task());
+        app_glue_task();                    /* the app's task(), net state, actions */
         watchdog_update();
         loops++;
         if (t0 - t_sec >= 1000000) { g_stats.loops_per_s = loops; loops = 0; t_sec = t0; }
@@ -82,6 +83,7 @@ int main(void) {
         t_prev = t0;
         if (g_bootsel_at_ms &&
             (int32_t)(to_ms_since_boot(get_absolute_time()) - g_bootsel_at_ms) >= 0) {
+            app_glue_shutdown();            /* pins and buses safe before the reboot */
             reset_usb_boot(0, 0);
         }
     }

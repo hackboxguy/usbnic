@@ -22,8 +22,9 @@ typedef struct {
     int      qend;          /* offset after the question, -1 if malformed */
 } dns_query_t;
 
-/* Decode the QNAME at msg[off]. Returns the offset after the name, or -1
- * (truncated, too long for out, or a compression pointer). */
+/* Decode the QNAME at msg[off] as dotted lower case; bytes outside
+ * [a-z0-9_-] within a label become '?'. Returns the offset after the name,
+ * or -1 (truncated, too long for out, or a compression pointer). */
 int dns_read_qname(const uint8_t *msg, int len, int off, char *out, int outmax);
 
 /* Parse a query. Returns false if msg is not a query to answer at all

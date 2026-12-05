@@ -55,18 +55,25 @@ function(usbnic_check_requirements result_var why_var)
 endfunction()
 
 # Static web files of an app, compiled into the image (cmake/embed_files.cmake).
-#   usbnic_embed_files(<target> <symbol> <dir> file1 file2 ...)
-function(usbnic_embed_files target symbol dir)
+#   usbnic_embed_files(<target> <symbol> /abs/file1 /abs/file2 ...)
+# Served at /<basename>; a later file replaces an earlier one of the same name.
+function(usbnic_embed_files target symbol)
     set(out ${CMAKE_CURRENT_BINARY_DIR}/generated/${symbol}.c)
-    set(deps "")
-    foreach (f IN LISTS ARGN)
-        list(APPEND deps ${dir}/${f})
-    endforeach ()
     string(REPLACE ";" "\;" files_arg "${ARGN}")
     add_custom_command(OUTPUT ${out}
-        COMMAND ${CMAKE_COMMAND} -DOUT=${out} -DSYMBOL=${symbol} -DDIR=${dir}
+        COMMAND ${CMAKE_COMMAND} -DOUT=${out} -DSYMBOL=${symbol}
                 "-DFILES=${files_arg}" -P ${USBNIC_ROOT}/cmake/embed_files.cmake
-        DEPENDS ${deps} ${USBNIC_ROOT}/cmake/embed_files.cmake
+        DEPENDS ${ARGN} ${USBNIC_ROOT}/cmake/embed_files.cmake
         COMMENT "usbnic: embedding ${symbol}")
     target_sources(${target} PRIVATE ${out})
+endfunction()
+
+# An app's web files, after the shared shell (core/ui: /usbnic.css, /usbnic.js).
+#   usbnic_app_www(<target> <symbol> <dir> file1 file2 ...)
+function(usbnic_app_www target symbol dir)
+    set(files ${USBNIC_ROOT}/core/ui/usbnic.css ${USBNIC_ROOT}/core/ui/usbnic.js)
+    foreach (f IN LISTS ARGN)
+        list(APPEND files ${dir}/${f})
+    endforeach ()
+    usbnic_embed_files(${target} ${symbol} ${files})
 endfunction()

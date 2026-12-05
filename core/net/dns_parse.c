@@ -15,7 +15,14 @@ int dns_read_qname(const uint8_t *msg, int len, int off, char *out, int outmax) 
         if (l & 0xC0) return -1;
         if (off + l > len || o + l + 1 >= outmax) return -1;
         if (o) out[o++] = '.';
-        for (int i = 0; i < l; i++) out[o++] = (char)tolower(msg[off + i]);
+        /* lower case; any byte outside [a-z0-9_-] (control bytes, quotes,
+         * a '.' inside a label, ...) becomes '?': the name goes into the log,
+         * the flight recorder and /api/info, and can never match an own name */
+        for (int i = 0; i < l; i++) {
+            int c = tolower(msg[off + i]);
+            out[o++] = ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+                       ? (char)c : '?';
+        }
         off += l;
     }
     out[o] = 0;

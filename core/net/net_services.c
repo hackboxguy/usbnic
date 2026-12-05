@@ -78,33 +78,41 @@ void probe_ids_init(void) {
 static dhcp_config_t dhcp_config;
 int usbnic_ip4_input_hook(struct pbuf *p, struct netif *inp) {
     (void)inp;
-    uint8_t b[600];
-    int n = pbuf_copy_partial(p, b, sizeof b, 0);
-    if (n < 20 || (b[0] >> 4) != 4 || b[9] != IP_PROTO_UDP) return 0;
-    int ihl = (b[0] & 0x0F) * 4;
-    if (n < ihl + 8 + 240 || ((b[ihl + 2] << 8) | b[ihl + 3]) != 67) return 0;
-    const uint8_t *d = b + ihl + 8;                 /* BOOTP */
-    int dl = n - ihl - 8;
-    if (d[236] != 99 || d[237] != 130 || d[238] != 83 || d[239] != 99) return 0;
+    /* hot path: every received IPv4 packet. Look at three header bytes, no copy. */
+    int v = pbuf_try_get_at(p, 0);
+    if (v < 0 || (v >> 4) != 4 || pbuf_try_get_at(p, 9) != IP_PROTO_UDP) return 0;
+    const u16_t udp = (u16_t)((v & 0x0F) * 4);
+    if (pbuf_try_get_at(p, udp + 2) != 0 || pbuf_try_get_at(p, udp + 3) != 67) return 0;
+    /* DHCP request: walk the BOOTP message in place (rare, a few per session) */
+    const u16_t d = udp + 8;
+#define AT(o) pbuf_try_get_at(p, (u16_t)(d + (o)))
+    if (AT(236) != 99 || AT(237) != 130 || AT(238) != 83 || AT(239) != 99) return 0;
     char vc[48] = "-";
     int type = 0;
-    for (int o = 240; o + 1 < dl && d[o] != 255;) {
-        if (d[o] == 0) { o++; continue; }
-        int l = d[o + 1];
-        if (o + 2 + l > dl) break;
-        if (d[o] == 53 && l >= 1) type = d[o + 2];
-        if (d[o] == 60) {
+    for (int o = 240, guard = 0; guard < 128; guard++) {
+        int code = AT(o);
+        if (code < 0 || code == 255) break;
+        if (code == 0) { o++; continue; }
+        int l = AT(o + 1);
+        if (l < 0 || AT(o + 1 + l) < 0) break;              /* truncated option */
+        if (code == 53 && l >= 1) type = AT(o + 2);
+        if (code == 60) {
             int m = l < (int)sizeof vc - 1 ? l : (int)sizeof vc - 1;
-            for (int i = 0; i < m; i++) vc[i] = (d[o + 2 + i] >= 32 && d[o + 2 + i] < 127) ? (char)d[o + 2 + i] : '?';
+            for (int i = 0; i < m; i++) {
+                int ch = AT(o + 2 + i);
+                vc[i] = (ch >= 32 && ch < 127) ? (char)ch : '?';
+            }
             vc[m] = 0;
         }
         o += 2 + l;
     }
+    uint8_t mac[6];
+    for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(AT(28 + i) & 0xFF);
+#undef AT
     bool android = strncmp(vc, "android-dhcp", 12) == 0;
     dhcp_config.router.addr = android ? g_ids.ip_dev : 0;
     LOG("dhcp: type %d from %02x:%02x:%02x:%02x:%02x:%02x vendor \"%s\"%s", type,
-        d[28], d[29], d[30], d[31], d[32], d[33], vc,
-        android ? " -> router option" : "");
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vc, android ? " -> router option" : "");
     return 0;                                       /* never eat the packet */
 }
 

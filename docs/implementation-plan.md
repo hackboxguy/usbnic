@@ -394,7 +394,15 @@ Owner request (2026-12-05). The owner's separate `tapster` project drives a modi
   2. *HID parity.* The tapster core runs inside usbnic behind the HID interface only, no page functions yet. The tapster project's own host tool passes its commands against it (info, status, pulse, train, abort, tip init, clock sync). Clock-sync spread and pulse width are compared with the original firmware and recorded; the network stack shares the main loop, so the report-complete timestamp is taken in the USB interrupt path if the main-loop version is worse.
   3. *Web UI.* The actions and page above, on the same pulse scheduler. One owner at a time: while a web job runs, HID pulse commands answer busy, and the other way round; status is visible from both sides.
   4. *Managed-PC and phone run* of the composite device: the network function must still bind without a driver, and the HID interface must not get the device blocked.
-- **Accept:** the tapster host tool's commands pass over HID. Hosttest for the app with a loopback wire from the pulse pin to a spare input (pulse width within 100 µs of the request, train period exact, cancel releases within 1 ms). The safety items above, each tested. The owner's bench test with a real tip on a panel: 100 of 100 taps registered at a width the panel accepts. Throughput and `probe` hosttest unchanged.
+- **Parity check for step 2 and again for step 3** (from the tapster project; original firmware 0.2.0 on the same host, port, cables and panel, nothing else on that USB hub):
+  - Protocol: `info` shows the same features and report size; `status`, `init` (also when already armed: the tip must not toggle off), `time`.
+  - Pulse timing: 10 pulses of 50 ms every 1000 ms measure 50.003-50.004 ms, rises 1000.000 ms apart. Also 50 x 20 ms every 100 ms, and an endless train stopped by `abort`.
+  - Clock sync: 20 syncs in a row all succeed; spread of the best 10 % of samples 10-30 µs; repeat syncs agree within ±40 µs; drift +23 to +33 ppm.
+  - End to end on a panel: 500 of 500 taps matched, median within 0.5 ms of the original firmware's.
+  - Under usbnic load (page in use, a recorder write): widths unchanged, sync spread within twice the baseline, no lost replies. Any pulse lengthened by a flash write is a failure of the busy rule.
+  - Both directions of the busy answer between page and HID.
+  - Safety: a held pulse is released after the maximum press time with a safety event; unplugging during an endless train releases the tip; the bootloader command switches an armed tip off first; no touch at power-on beyond the known level-shifter blip.
+- **Accept:** the parity check passes. Hosttest for the app with a loopback wire from the pulse pin to a spare input (pulse width within 100 µs of the request, train period exact, cancel releases within 1 ms). The safety items above, each tested. The owner's bench test with a real tip on a panel: 100 of 100 taps registered at a width the panel accepts. Throughput and `probe` hosttest unchanged.
 
 ### Phase 3: streaming channel
 - Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_listen()` for raw TCP services, including the HTTP-prefix rejection (§6).

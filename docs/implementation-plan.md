@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 4, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 5, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -304,6 +304,17 @@ Rules:
 
 The prototype defaults to a fixed `192.168.7.1/24`. Two usbnic devices on one PC (e.g. `jtag` and `can`) would then collide. The generic firmware uses the prototype's other scheme by default: a `/30` derived from the unique ID, `10.<200 + uid[6] % 50>.<uid[7]>.1` for the device and `.2` for the host. A fixed address stays available as a build option for the first bring-up of a new port. The shared alias `probe.usb` becomes `<app>.usb`; with two devices of the same app attached, only the `<app>-<4 hex>` names are unambiguous.
 
+### 7.4 Android hosts (found in phase 1, fix in phase 2)
+
+Observed on a current Android phone (phase 1 image, both boards): the status LED stays orange (USB configured, no DHCP lease) and the page is unreachable. The flight recorder of those sessions shows the phone's NCM driver binding normally (`GetNtbParameters`, data alt 1 selected, profile P0 accepted), but no `SetEthernetPacketFilter` and no DHCP request. So the kernel driver attached and Android never brought the interface up.
+
+Two likely causes, to be confirmed by experiment, in this order:
+
+1. **Interface name.** The host-side MAC is locally administered (first octet `02`). Linux's usbnet names a point-to-point adapter with such a MAC `usb0`, otherwise `eth0`, and Android's Ethernet service only manages interfaces matching its `eth…` pattern. Experiment: a host-side MAC with the locally-administered bit clear. Trade-off to decide with the result in hand: such a MAC sits in OUI space the project does not own.
+2. **No default route.** Android may treat an IPv4 network without a default route as not provisioned. The device never offers a router, to keep Windows and VPN routing untouched (§6). Experiment: offer DHCP option 3 only to clients whose vendor class (option 60) starts with `android-dhcp`. Windows and Linux clients get the same offer as today.
+
+Even when both work, Android may keep sending app traffic over Wi-Fi or mobile data; whether the page then needs those switched off is part of the test. Android support is "best effort": it must never change what Windows hosts see beyond the MAC.
+
 ### 7.3 License
 
 **Project license: Apache-2.0.** Every file we write starts with `SPDX-License-Identifier: Apache-2.0`. Third-party files keep their original license header (MIT, BSD-3).
@@ -337,8 +348,9 @@ Each phase ends with explicit acceptance checks. Nothing moves on until the prev
 - RAM diet to the budget in §3, with throughput re-measured after each cut. Link-time budget check enabled.
 - Final USB IDs and strings (§7.1), UID-derived addressing and `<app>.usb` alias (§7.2), per-app product string and hostname prefix.
 - `make flash` reads the board from `/api/info` (§5.3).
+- **Android host support (§7.4).** First an experiment image on the owner's phone, then the change goes into the final descriptor set before the Windows retest.
 - New `apps/wsled`: set colour/brightness/pattern of a WS2812 strip from the page (token-protected POST), status in `/api/info`. Its functions are registered as actions, as the first user of the action list.
-- **Accept:** `probe` hosttest passes (updated for the new names and addresses), including a rebinding test: GET with a foreign `Host` is rejected. A `wsled` hosttest passes. Both apps build for both rp2 boards from one tree. Core `.bss` ≤ budget. Two devices attached to one Linux PC both work. **The Windows T1–T11 checklist passes again on the managed work PC**, because the USB IDs, strings and addressing changed.
+- **Accept:** `probe` hosttest passes (updated for the new names and addresses), including a rebinding test: GET with a foreign `Host` is rejected. A `wsled` hosttest passes. Both apps build for both rp2 boards from one tree. Core `.bss` ≤ budget. Two devices attached to one Linux PC both work. Android: the owner's phone gets a lease and loads the page, or the reason it cannot is documented with recorder evidence. **The Windows T1–T11 checklist passes again on the managed work PC**, because the USB IDs, strings and addressing changed.
 
 ### Phase 3: streaming channel
 - Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_listen()` for raw TCP services, including the HTTP-prefix rejection (§6).
@@ -421,6 +433,7 @@ settings store + user-set hostnames; persisted "service enabled" state; macOS te
 | 9 | Addressing | UID-derived `/30` by default (§7.2) |
 | 11 | Apps | `uart`/`i2c`/`spi`/GPIO are one `multitool` app (phase 5, after `jtag`); the `jtag` app gets an SVF player (phase 4). Not to be built: browser-reachable file storage, keyboard/mouse emulation, Wi-Fi/Ethernet bridging, since they defeat endpoint policy on managed PCs |
 | 12 | Handheld mode | phase 6, after `multitool`. Candidates: LilyGo T-Display RP2040, Waveshare RP2350-GEEK, optionally on an owner-designed carrier board. All app functions are registered as actions from phase 2 on, so the menu needs no app changes |
+| 13 | Android hosts | best-effort support, fixed in phase 2 (§7.4) |
 | 10 | Tiers | full tier only; lite is a spike. Blue Pill and ESP32 are out (§2, §3) |
 
 Still open: HTTP server option A or B (§5.4), which the spike at the start of phase 2 closes.
@@ -434,6 +447,7 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 | Windows NCM driver changes behaviour in a future update | devices stop working on managed PCs | keep the NTB profile auto-fallback, flight recorder and `win-diag.ps1`; the RNDIS variant still exists in the prototype tree |
 | Handheld boards differ from their descriptions (pins, buttons, SD wiring) | phase 6 board files wrong | check each real board before writing its board file; carrier board as fallback |
 | Power bank switches off at low load | handheld run loses power | prefer boards with a battery connector; store must survive power loss |
+| Android fix (host MAC, conditional router option) disturbs Windows | managed-PC regression | experiment image first; the final choice is part of the phase 2 Windows retest; router option only for Android's DHCP vendor class |
 | Port abstraction designed around rp2 only | painful second port | budget phase 7 for API revision; keep port API small |
 | Lite boards can't fit NCM + lwIP | lite tier unusable | phase 7 spike with numbers before committing to lite apps |
 | RAM diet costs throughput | 128 KB STM32 parts can't be full tier | cut one buffer at a time in phase 2 and re-measure; rp2 keeps larger values per board |
@@ -475,3 +489,8 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - §8: new phase 6 handheld mode (replaces the "standalone player" candidate). Second port is now phase 7, `can` phase 8.
 - §3: handheld candidate boards, carrier board, capabilities `DISPLAY`, `BUTTONS`, `SDCARD`, `BATTERY`.
 - §10: decision 12. §11: two handheld risks.
+
+**Revision 5 (2026-12-05)**
+
+- Phase 1 closed: Linux acceptance on RP2040 and RP2350, and the owner's Windows runs on the home PC and the managed PC with both boards (download, upload, CSRF self-test pass).
+- §7.4 new: Android hosts do not bring the interface up; two experiments and the fix are part of phase 2. §10 decision 13, §11 risk.

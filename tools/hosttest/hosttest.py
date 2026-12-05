@@ -362,6 +362,7 @@ def main():
         return 2
     print(f"device: {info['hostname']} {info['board']} ({info['chip']}) fw {info['fw_variant']} "
           f"{info['fw_build']}, NCM profile {info['ncm_profile']}")
+    start = info
     test_link(rep, a.ip, info)
     token = test_page(rep, a.ip, info)
     test_dns(rep, a.ip, info)
@@ -373,8 +374,14 @@ def main():
     rep.section("device counters after the run")
     rep.check("no pbuf allocation failures", end.get("pbuf_fail", 0) == 0, f"pbuf_fail={end.get('pbuf_fail')}")
     rep.check("no aborted uploads", end.get("sink_aborts", 0) == 0, f"sink_aborts={end.get('sink_aborts')}")
-    print(f"        tx_drops={end.get('tx_drops')} txq_max={end.get('txq_max')} "
-          f"lwip_mem_max={end.get('lwip_mem_max')} usb_stalls={end.get('usb_stalls')}")
+    # TX never drops on a timeout. The counter also counts frames lwIP sends
+    # while USB is not ready yet (at boot: DHCP/mDNS/ARP before the host
+    # selects the data interface), so check only the change during this run.
+    d = end.get("tx_drops", 0) - start.get("tx_drops", 0)
+    rep.check("no TX drops during the run", d == 0, f"+{d}")
+    print(f"        tx_drops={end.get('tx_drops')} in total: frames sent before USB was ready "
+          f"(boot, re-enumeration), not drops under load; txq_max={end.get('txq_max')}")
+    print(f"        lwip_mem_max={end.get('lwip_mem_max')} usb_stalls={end.get('usb_stalls')}")
     if a.reflash:
         test_reflash(rep, a.ip, a.reflash)
 

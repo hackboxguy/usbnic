@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 3, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 4, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -41,7 +41,7 @@ Hard-won lessons that the core must keep (each cost a debugging round):
 **Goals**
 - One core, many apps, many boards. Pick at build time: `make APP=<app> BOARD=<board>`.
 - Every app inherits the proven behaviour above unchanged: driverless USB network on Windows and Linux (macOS is expected to work with its in-box NCM driver but is **untested**), DHCP, own DNS, mDNS, secure HTTP API, log, flight recorder, status LED, software BOOTSEL.
-- An app declares the capabilities it needs, and the build rejects impossible combinations. All committed boards are **full** tier. A **lite** tier for small-RAM boards is only a feasibility spike (phase 6), not a goal.
+- An app declares the capabilities it needs, and the build rejects impossible combinations. All committed boards are **full** tier. A **lite** tier for small-RAM boards is only a feasibility spike (phase 7), not a goal.
 - Reproducible builds: pinned dependencies, version stamp from the git hash and `SOURCE_DATE_EPOCH` (no `date`, `__DATE__` or `__TIME__` as in the prototype), and a CI build matrix.
 - **Apache-2.0** licensed (decided 2026-12-05, replacing the initial GPL-2.0; see §7).
 
@@ -83,7 +83,16 @@ Board-specific caveats recorded up front:
 - **SAMD21**: 32 KB RAM. Whether NCM's NTB buffers + lwIP fit must be measured first, so it's a feasibility spike, not a promise.
 - **RP2040/RP2350**: reference platform. Each chip family has one reference board; other boards of the family are config-only.
 
-Each board is a single description file (`boards/<name>/board.cmake` + `board.h`) with: chip/port, RAM/flash size and RAM budget overrides, LED type and pin (WS2812, plain GPIO, none), BOOTSEL/DFU method, available peripherals (capabilities such as `PIO`, `CAN`, `FDCAN`, `I2C`, `SPI`).
+**Handheld candidates (phase 6).** Boards with a display, for use without a PC. Details are from the vendors' descriptions and must be checked on the real boards before the board files are written.
+
+| Board | Chip | Has | Lacks |
+|---|---|---|---|
+| LilyGo T-Display RP2040 | RP2040 | 240×135 LCD, two buttons, battery connector with charger | SD slot; less RAM (text UI drawn directly, no full frame buffer) |
+| Waveshare RP2350-GEEK | RP2350 | 240×135 LCD, microSD slot, case, USB-A plug | user buttons (only BOOT: single-button menu); few exposed pins (about six) |
+
+An optional **carrier board** (owner's design) can take either dongle and add what it lacks: buttons, target connectors (JTAG, UART, I2C, SPI), level shifting and input protection, battery supply. A dongle on a carrier is its own board file (e.g. `rp2350-geek-carrier`), because the pin map and capabilities differ.
+
+Each board is a single description file (`boards/<name>/board.cmake` + `board.h`) with: chip/port, RAM/flash size and RAM budget overrides, LED type and pin (WS2812, plain GPIO, none), BOOTSEL/DFU method, available peripherals (capabilities such as `PIO`, `CAN`, `FDCAN`, `I2C`, `SPI`, and for handheld use `DISPLAY`, `BUTTONS`, `SDCARD`, `BATTERY`).
 
 ---
 
@@ -103,11 +112,12 @@ usbnic/
 │   ├── ws/                     (phase 3) minimal WebSocket endpoint for streaming
 │   ├── diag/                   log ring, stats, USB trace, flight recorder (storage via port API)
 │   ├── ui/                     shared web assets: base CSS/JS, info/log/flash widgets
+│   ├── hmi/                    (phase 6) handheld mode: menu, display text, buttons, job store
 │   └── include/usbnic/         public headers: app.h, port.h, board.h, log.h, http.h
 ├── ports/
 │   ├── rp2/                    pico-sdk: RP2040 + RP2350 (PIO WS2812, flash, unique ID, reset_usb_boot)
-│   ├── stm32/                  (phase 6) TinyUSB + CMSIS/LL, DFU bootloader entry
-│   ├── samd/                   (phase 6/7) TinyUSB + CMSIS, UF2 bootloader entry
+│   ├── stm32/                  (phase 7) TinyUSB + CMSIS/LL, DFU bootloader entry
+│   ├── samd/                   (phase 7/8) TinyUSB + CMSIS, UF2 bootloader entry
 ├── boards/
 │   ├── rp2040-zero/
 │   ├── rp2350-nologo-usb/
@@ -117,7 +127,7 @@ usbnic/
 │   ├── wsled/                  WS2812 strip control (first "real" app, proves the app API)
 │   ├── jtag/                   XVC server, SVF player + web UI (phase 4)
 │   ├── multitool/              UART, I2C, SPI (+ flash programmer), GPIO/PWM/ADC in one image (phase 5)
-│   └── can/                    slcan/cannelloni over TCP + web UI (phase 7)
+│   └── can/                    slcan/cannelloni over TCP + web UI (phase 8)
 ├── third_party/                git submodules, pinned: tinyusb, lwip, pico-sdk (see §7)
 ├── tools/
 │   ├── flash.sh                front-end: reads the board from /api/info, software BOOTSEL, calls ports/<port>/flash.sh
@@ -179,6 +189,23 @@ size_t usbnic_tcp_send(usbnic_conn_t *c, const void *data, size_t len);  /* byte
 size_t usbnic_ws_send(int ch, const void *data, size_t len);
 void   usbnic_ws_on_writable(int ch, void (*fn)(int ch));
 
+/* Actions: everything a user can trigger in an app is registered once as an
+ * action. The web page (POST /api/action/<id>, token-guarded), scripts and
+ * the handheld menu (phase 6) all call the same entry. No app feature is
+ * implemented only inside a page handler. */
+typedef struct {
+    const char *id;              /* "jtag.play_svf", "uart.capture" */
+    const char *title;           /* shown in the page and in the handheld menu */
+    uint32_t    flags;           /* USBNIC_ACT_WRITES_TARGET, USBNIC_ACT_NEEDS_SOURCE, ... */
+    int  (*start)(const usbnic_job_t *job);   /* job = parameters + optional data source */
+    void (*cancel)(void);
+} usbnic_action_t;
+void usbnic_action_register(const usbnic_action_t *a);
+/* Long actions run in task() and report through these; the page and the
+ * display both render them. */
+void usbnic_action_progress(uint8_t percent, const char *step);
+void usbnic_action_done(bool pass, const char *message);
+
 /* The app tells the core it is doing time-critical work. While busy, the
  * core does not write flash (flight recorder) -- see §5.5. */
 void usbnic_set_busy(bool busy);
@@ -186,11 +213,13 @@ void usbnic_set_busy(bool busy);
 
 Network states passed to `on_net`: `DOWN` (unplugged or suspended), `USB_MOUNTED` (configured), `LINK_UP` (host selected NCM data alt 1), `LEASED` (host took its DHCP address; the page is reachable).
 
-**No persistent settings store for now.** Nothing in phases 0–7 needs one: raw services are off after every boot, and hostnames are derived from the unique ID. A small key/value store in flash is added only when a feature needs it (e.g. user-set hostnames).
+An action reads its bulk data (an SVF file, a flash image) through a **data source** interface, not from an HTTP request directly. In phases 2–5 the only source is the streamed upload. Phase 6 adds a file on the SD card or in flash, without changes to the apps.
+
+**No persistent settings store for now.** Nothing before phase 6 (handheld mode) needs one: raw services are off after every boot, and hostnames are derived from the unique ID. A small key/value store in flash is added only when a feature needs it (e.g. user-set hostnames).
 
 ### 5.2 Port API (`core/include/usbnic/port.h`)
 
-Each chip family implements: clock/USB init, monotonic µs/ms time, unique ID, true RNG (or best effort), watchdog, reboot and reboot-to-bootloader, flight-recorder storage (below), status LED driver, critical section. The rp2 port wraps pico-sdk. The second port (STM32 or SAMD) will show where this boundary is wrong. Revising it then is expected and budgeted (phase 6).
+Each chip family implements: clock/USB init, monotonic µs/ms time, unique ID, true RNG (or best effort), watchdog, reboot and reboot-to-bootloader, flight-recorder storage (below), status LED driver, critical section. The rp2 port wraps pico-sdk. The second port (STM32 or SAMD) will show where this boundary is wrong. Revising it then is expected and budgeted (phase 7).
 
 **Flight-recorder storage is defined by the port, not the core.** The prototype reads slots straight through `XIP_BASE` and assumes four 16 KB erasable slots at the end of flash. Neither holds on STM32 (large end sectors) or on parts without memory-mapped flash. The port API is therefore slot-based: `slot_count()`, `slot_size()`, `slot_erase(n)`, `slot_write(n, off, data, len)`, `slot_read(n, off, buf, len)`. The port also reports how long an erase blocks interrupts, so the core can schedule it (§5.5).
 
@@ -302,12 +331,12 @@ Each phase ends with explicit acceptance checks. Nothing moves on until the prev
 
 ### Phase 2: HTTP server, app API, RAM diet, first real app (`wsled`)
 - **First:** the HTTP server spike and decision (§5.4). The app API is written against the chosen server.
-- Introduce `usbnic_app_t`, the HTTP route registration with streamed POST, the shared UI shell (`core/ui`) and per-app pages. Turn `probe` into a regular app.
+- Introduce `usbnic_app_t`, the action list and data-source interface (§5.1), the HTTP route registration with streamed POST, the shared UI shell (`core/ui`) and per-app pages. Turn `probe` into a regular app.
 - Apply the Host allow-list to GETs (§6).
 - RAM diet to the budget in §3, with throughput re-measured after each cut. Link-time budget check enabled.
 - Final USB IDs and strings (§7.1), UID-derived addressing and `<app>.usb` alias (§7.2), per-app product string and hostname prefix.
 - `make flash` reads the board from `/api/info` (§5.3).
-- New `apps/wsled`: set colour/brightness/pattern of a WS2812 strip from the page (token-protected POST), status in `/api/info`.
+- New `apps/wsled`: set colour/brightness/pattern of a WS2812 strip from the page (token-protected POST), status in `/api/info`. Its functions are registered as actions, as the first user of the action list.
 - **Accept:** `probe` hosttest passes (updated for the new names and addresses), including a rebinding test: GET with a foreign `Host` is rejected. A `wsled` hosttest passes. Both apps build for both rp2 boards from one tree. Core `.bss` ≤ budget. Two devices attached to one Linux PC both work. **The Windows T1–T11 checklist passes again on the managed work PC**, because the USB IDs, strings and addressing changed.
 
 ### Phase 3: streaming channel
@@ -322,6 +351,7 @@ Each phase ends with explicit acceptance checks. Nothing moves on until the prev
   - The file is **streamed** through the device (streamed POST with backpressure, §5.1), never stored. So its size is not limited by the dongle's flash; SVF for a configuration-flash write can be tens of MB.
   - Parser scope: the SVF subset Vivado writes (`SIR`, `SDR`, `RUNTEST`, `STATE`, `ENDIR`/`ENDDR`, `HIR`/`HDR`/`TIR`/`TDR`, `FREQUENCY`, `TRST`). Anything else stops the run with a clear error. The parser is pure logic with native unit tests.
   - A safety check before any write: the page shows the scanned IDCODE and the first IDCODE check in the file, and refuses to start if they differ.
+- The SVF player is an action that reads from a data source, so phase 6 can run it from a stored file.
 - Optional: OpenOCD `remote_bitbang` service.
 - **Accept:** Vivado Hardware Manager connects through XVC, detects a target FPGA, programs a bitstream (time recorded). IDCODE scan from the page matches. An SVF recorded in Vivado programs the same FPGA from the page; a deliberately wrong SVF (other device) is refused; a corrupted one stops at the right line.
 
@@ -332,14 +362,26 @@ One image instead of separate `uart`, `i2c`, `spi` and GPIO apps, because their 
 - **SPI + flash programmer**: raw transfers; read/write/verify of 25-series SPI flash with a streamed file upload. Optional: flashrom `serprog` over TCP.
 - **GPIO / PWM / ADC ("fixture")**: pin control and readings with a small REST API for scripts (`curl`), e.g. power-cycling a device under test.
 - All outputs are high-impedance after boot and after `shutdown()`. Raw TCP services follow §6.
+- Every function is an action (§5.1), e.g. "dump EEPROM", "write flash image", "capture UART for N seconds", "send UART script".
 - **Accept:** UART loopback at 115200 and 1 Mbaud without loss through page and raw TCP; I2C scan and EEPROM round-trip against a known device; SPI flash write + verify of a full chip image; GPIO/ADC readings match a meter; a conflicting pin assignment is refused.
 
-### Phase 6: second port + lite tier
+### Phase 6: handheld mode (rp2, boards with a display)
+A battery-powered field tool: the PC is only needed to prepare jobs. Target boards: LilyGo T-Display RP2040 and Waveshare RP2350-GEEK, with or without the carrier board (§3).
+- **Standalone detection:** no USB host enumerates within a few seconds of power-up, so the firmware enters handheld mode. If a host appears later it switches to normal USB-network operation.
+- **Jobs:** on the PC, the page saves named jobs: an action (§5.1), its parameters and, if needed, its data file. Examples: "Flash board A" (SVF), "Read EEPROM", "Capture UART 60 s", "Send UART setup script".
+- **Job store:** a small key/value store plus files. On the SD card where the board has one (FAT, so cards can also be prepared on a PC; the library must be permissively licensed), otherwise in spare flash, which limits data files to roughly 1–3 MB. This is the settings store deferred earlier.
+- **Menu (`core/hmi`):** job list on the display; up/down/enter with two or more buttons, short press = next and long press = run with one button. Progress, pass/fail and the failing step come from the action's progress calls. Text is drawn directly, without a full frame buffer, so it fits RP2040.
+- **Board capabilities** `DISPLAY`, `BUTTONS`, `SDCARD`, `BATTERY`, with display and button drivers in the port. Apps do not change.
+- **Results:** every run is logged with a run counter (the boards have no clock). Captures and logs are downloaded later from the page. The store only holds jobs and what the device itself produced; it is not general file storage for the PC (§10, decision 11).
+- **Safety:** an action flagged `WRITES_TARGET` checks the target's identity first (IDCODE, flash ID). Such jobs need a deliberate confirm on the device (long press), and autoplay at power-up is off unless a job is explicitly armed from the page. Without the carrier board the pins are 3.3 V with no protection; the docs say so.
+- **Accept:** on both candidate boards, powered from a battery with no PC: a stored SVF job programs an FPGA and shows pass; the same job on a different target is refused before any write; a UART capture job writes a file that the page later downloads intact; pulling power mid-run leaves the store readable; plugging into a PC afterwards gives the normal USB-network device.
+
+### Phase 7: second port + lite tier
 - Port to the **STM32F411 Black Pill** (128 KB RAM; the F401 is out, see §3). It depends on the phase 2 RAM diet. Port-defined flight-recorder slots, `dfu-util` flashing. Revise the port API from what this port shows.
 - Then a **SAMD21 (XIAO)** lite feasibility spike: lwIP/NTB/page sizes for 32 KB. No lite machinery is added to the core before the spike says it fits.
 - **Accept:** probe hosttest passes on the F411 Black Pill, with ≥ 48 KB RAM free for an app. SAMD21 either passes a reduced hosttest or is documented as not feasible, with numbers.
 
-### Phase 7: `can` app
+### Phase 8: `can` app
 - Target boards with a real CAN controller: STM32G4 (FDCAN) or F411 Black Pill + transceiver (bxCAN). For rp2: an external MCP2515/MCP251xFD over SPI. PIO-based `can2040` is GPL-3.0 and therefore excluded (see §7).
 - slcan and/or cannelloni over TCP so SocketCAN tools work. Live bus view in the page via WS.
 - Reception follows §5.5: controller FIFO + interrupt + ring buffer, `usbnic_set_busy(true)` while the bus is open, `shutdown()` leaves the bus. The slcan parser closes the connection on the first malformed command (§6).
@@ -348,13 +390,12 @@ One image instead of separate `uart`, `i2c`, `spi` and GPIO apps, because their 
 ### Later / optional
 settings store + user-set hostnames; persisted "service enabled" state; macOS test; signed images on RP2350; logic analyzer / passive bus sniffer; Modbus TCP-to-RTU gateway; SWD probe (must not use GPL code).
 
-**Standalone player (candidate, not scheduled).** The dongle runs from a power bank with no PC and plays a stored sequence on the target, started by the button (or automatically at power-up if armed). Technically it fits: the firmware sees that no USB host enumerates and enters standalone mode; the status LED shows progress and pass/fail; the result goes to the flight recorder for later reading on a PC. What it needs beyond phases 4–5: storage for the sequence (a compact binary form in spare flash, which limits size to roughly 1–3 MB on the current boards, or a board with more flash or an SD slot), the settings store, a button input, and arming rules so that plugging a dongle into the wrong board never writes to it (IDCODE check before any write, explicit arming from the page, autoplay off by default). Sequences: a compiled SVF for JTAG, a send/expect script for UART. RNDIS (Windows 10 before 2004 has no NCM driver) and ESP32-S3 are non-goals (§2) and would need their own plans.
 
 ---
 
 ## 9. Testing and quality
 
-- **Host regression test** (`tools/hosttest`): run after every flash. It's the acceptance gate for phases 1–7.
+- **Host regression test** (`tools/hosttest`): run after every flash. It's the acceptance gate for phases 1–8.
 - **Native unit tests** (`tools/unittest`): the parsers and the security verdict, compiled for the host and run in CI on every push.
 - **CI**: every push builds the full app × board matrix. Warnings are errors for core.
 - **Windows checklist** (`docs/windows-checklist.md`): T1–T11 steps + the read-only `win-diag.ps1`, run by a human on the managed PC per release, and after any change the host can see on USB (IDs, strings, descriptors, NTB profiles).
@@ -378,6 +419,7 @@ settings store + user-set hostnames; persisted "service enabled" state; macOS te
 | 8 | Raw services | off after every boot, enabled from the page, state not persisted (§6) |
 | 9 | Addressing | UID-derived `/30` by default (§7.2) |
 | 11 | Apps | `uart`/`i2c`/`spi`/GPIO are one `multitool` app (phase 5, after `jtag`); the `jtag` app gets an SVF player (phase 4). Not to be built: browser-reachable file storage, keyboard/mouse emulation, Wi-Fi/Ethernet bridging, since they defeat endpoint policy on managed PCs |
+| 12 | Handheld mode | phase 6, after `multitool`. Candidates: LilyGo T-Display RP2040, Waveshare RP2350-GEEK, optionally on an owner-designed carrier board. All app functions are registered as actions from phase 2 on, so the menu needs no app changes |
 | 10 | Tiers | full tier only; lite is a spike. Blue Pill and ESP32 are out (§2, §3) |
 
 Still open: HTTP server option A or B (§5.4), which the spike at the start of phase 2 closes.
@@ -389,11 +431,13 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 | Risk | Impact | Mitigation |
 |---|---|---|
 | Windows NCM driver changes behaviour in a future update | devices stop working on managed PCs | keep the NTB profile auto-fallback, flight recorder and `win-diag.ps1`; the RNDIS variant still exists in the prototype tree |
-| Port abstraction designed around rp2 only | painful second port | budget phase 6 for API revision; keep port API small |
-| Lite boards can't fit NCM + lwIP | lite tier unusable | phase 6 spike with numbers before committing to lite apps |
+| Handheld boards differ from their descriptions (pins, buttons, SD wiring) | phase 6 board files wrong | check each real board before writing its board file; carrier board as fallback |
+| Power bank switches off at low load | handheld run loses power | prefer boards with a battery connector; store must survive power loss |
+| Port abstraction designed around rp2 only | painful second port | budget phase 7 for API revision; keep port API small |
+| Lite boards can't fit NCM + lwIP | lite tier unusable | phase 7 spike with numbers before committing to lite apps |
 | RAM diet costs throughput | 128 KB STM32 parts can't be full tier | cut one buffer at a time in phase 2 and re-measure; rp2 keeps larger values per board |
 | Own HTTP server has parser bugs | security or stability regressions | native unit tests + fuzzing of the parser in CI; hosttest CSRF and rebinding matrix |
-| Core latency (5 ms TX spin, flash writes) disturbs real-time apps | lost CAN frames, JTAG stalls | timing model in §5.5: interrupt + ring buffer, no flash writes while busy; phase 7 acceptance runs under network load |
+| Core latency (5 ms TX spin, flash writes) disturbs real-time apps | lost CAN frames, JTAG stalls | timing model in §5.5: interrupt + ring buffer, no flash writes while busy; phase 8 acceptance runs under network load |
 | pid.codes PID not granted in time | phase 2 retest uses provisional IDs | apply during phase 1; if late, retest again when the final ID lands |
 | Full-speed USB caps throughput at ~0.5–0.7 MB/s | JTAG/streaming slower than dedicated probes | measure per app. For JTAG, bitstream programming time is the acceptance metric |
 | Patched TinyUSB file drifts from upstream | merge pain on TinyUSB updates | upstream fixes; keep patch minimal and marked |
@@ -423,3 +467,10 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - §8: SVF player added to phase 4 (`jtag`). New phase 5 `multitool` (UART, I2C, SPI + flash programmer, GPIO/PWM/ADC). Second port moved to phase 6, `can` to phase 7; all phase references renumbered.
 - §8 Later: standalone player recorded as a candidate, not scheduled.
 - §10: decision 11 (apps).
+
+**Revision 4 (2026-12-05)**, owner decisions.
+
+- §5.1: action list and data-source interface; every app function is an action, used by the page, scripts and the handheld menu. Introduced in phase 2.
+- §8: new phase 6 handheld mode (replaces the "standalone player" candidate). Second port is now phase 7, `can` phase 8.
+- §3: handheld candidate boards, carrier board, capabilities `DISPLAY`, `BUTTONS`, `SDCARD`, `BATTERY`.
+- §10: decision 12. §11: two handheld risks.

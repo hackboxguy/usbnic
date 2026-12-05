@@ -310,7 +310,7 @@ Observed on a current Android phone (phase 1 image, both boards): the status LED
 
 Two likely causes, to be confirmed by experiment, in this order:
 
-1. **Interface name.** The host-side MAC is locally administered (first octet `02`). Linux's usbnet names a point-to-point adapter with such a MAC `usb0`, otherwise `eth0`, and Android's Ethernet service only manages interfaces matching its `eth…` pattern. Experiment: a host-side MAC with the locally-administered bit clear. Trade-off to decide with the result in hand: such a MAC sits in OUI space the project does not own.
+1. **Interface name.** The host-side MAC is locally administered (first octet `02`). Linux's usbnet names a point-to-point adapter with such a MAC `usb0`, otherwise `eth0`, and Android's Ethernet service only manages interfaces matching its `eth…` pattern. Experiment: a host-side MAC with the locally-administered bit clear. Such a MAC sits in OUI space the project does not own; the owner accepted that (2026-12-05), provided the experiment shows it is what Android needs.
 2. **No default route.** Android may treat an IPv4 network without a default route as not provisioned. The device never offers a router, to keep Windows and VPN routing untouched (§6). Experiment: offer DHCP option 3 only to clients whose vendor class (option 60) starts with `android-dhcp`. Windows and Linux clients get the same offer as today.
 
 Even when both work, Android may keep sending app traffic over Wi-Fi or mobile data; whether the page then needs those switched off is part of the test. Android support is "best effort": it must never change what Windows hosts see beyond the MAC.

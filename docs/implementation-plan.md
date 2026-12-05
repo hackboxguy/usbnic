@@ -308,12 +308,23 @@ The prototype defaults to a fixed `192.168.7.1/24`. Two usbnic devices on one PC
 
 Observed on a current Android phone (phase 1 image, both boards): the status LED stays orange (USB configured, no DHCP lease) and the page is unreachable. The flight recorder of those sessions shows the phone's NCM driver binding normally (`GetNtbParameters`, data alt 1 selected, profile P0 accepted), but no `SetEthernetPacketFilter` and no DHCP request. So the kernel driver attached and Android never brought the interface up.
 
-Two likely causes, to be confirmed by experiment, in this order:
+Two causes, both confirmed (kernel and Android sources, then the experiments below):
 
 1. **Interface name.** The host-side MAC is locally administered (first octet `02`). Linux's usbnet names a point-to-point adapter with such a MAC `usb0`, otherwise `eth0`, and Android's Ethernet service only manages interfaces matching its `eth…` pattern. Experiment: a host-side MAC with the locally-administered bit clear. Such a MAC sits in OUI space the project does not own; the owner accepted that (2026-12-05), provided the experiment shows it is what Android needs.
 2. **No default route.** Android may treat an IPv4 network without a default route as not provisioned. The device never offers a router, to keep Windows and VPN routing untouched (§6). Experiment: offer DHCP option 3 only to clients whose vendor class (option 60) starts with `android-dhcp`. Windows and Linux clients get the same offer as today.
 
-Even when both work, Android may keep sending app traffic over Wi-Fi or mobile data; whether the page then needs those switched off is part of the test. Android support is "best effort": it must never change what Windows hosts see beyond the MAC.
+**Result of the experiments (owner's phone, Android 17 by its DHCP vendor class, RP2040, 2026-12-05):**
+
+| Image | Host MAC | Router option | Result |
+|---|---|---|---|
+| phase 1 | `02:…` | never | driver binds, interface never brought up, no DHCP |
+| A | `00:…` | never | lease taken, then no traffic at all (no DNS, no HTTP, no connectivity check) |
+| B | `00:…` | only for `android-dhcp*` | lease taken, Android runs its connectivity checks over the link. With Wi-Fi and mobile data **off** the page loads and download, upload and CSRF self-test pass. With them on, the page does not load |
+
+Decisions from this:
+- Both changes become the default: host-side MAC with the locally-administered bit clear, and DHCP option 3 only for clients whose vendor class starts with `android-dhcp`.
+- **Documented limitation:** on Android the page is reachable only while Wi-Fi and mobile data are off. Android sends app traffic over its default network, and a link without internet never becomes the default while another network works. The firmware will not fake Android's connectivity check to change that: it would take the phone's internet away and misrepresent the link.
+- With the router option the phone sends its connectivity-check lookups to the device (`connectivitycheck.gstatic.com`, `www.google.com`, also with the `.usb` suffix). They get REFUSED like every foreign name, and the device forwards nothing.
 
 ### 7.3 License
 

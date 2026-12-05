@@ -295,7 +295,7 @@ Rules:
 
 ### 7.1 USB IDs and names (decided)
 
-- **VID/PID from pid.codes** (open-source hardware, any MCU). Raspberry Pi's PID program only covers RP chips. Until the PID is granted, development builds keep the test VID `0xCAFE`.
+- **VID/PID from pid.codes** (open-source hardware, any MCU). Raspberry Pi's PID program only covers RP chips. Until the PID is granted, development builds keep the test VID `0xCAFE`. Owner decision (2026-12-05): the test ID stays through phase 2 and its Windows retest; the pid.codes application is filed later, and the ID change then gets its own managed-PC run.
 - **One PID for the NCM descriptor layout**, shared by all apps. The app shows in the product string, the version in `bcdDevice`. A new PID is requested only when an app changes the descriptor layout (e.g. adds a CDC-ACM interface).
 - The IDs, manufacturer string and product strings are fixed **in phase 2**, followed by one managed-PC retest, because endpoint-security rules are often VID-based.
 - Prototype leftovers to replace at the same time: manufacturer `hackboxguy-probe`, hostname `fpga-probe-xxxx`, and the TinyUSB example GUID in the MS OS 2.0 `DeviceInterfaceGUIDs` property (not needed for `WINNCM`; removing it changes a proven descriptor, so it's part of the same retest).

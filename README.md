@@ -40,6 +40,7 @@ Requirements (Linux): `arm-none-eabi-gcc` with newlib, CMake ≥ 3.13, Ninja (op
 make flash                                   # newest image for the attached device's board and app
 make flash UF2=out/usbnic-probe-rp2040-zero-<version>.uf2
 tools/hosttest/hosttest.py                   # DHCP, DNS, mDNS, page, CSRF, the app, throughput (probe)
+tools/hosttest/hosttest.py --fw A.fw B.fw   # also the firmware update, there and back
 ```
 
 `make flash` finds a running usbnic device, reads its board and app, and asks it to reboot into its bootloader (token-protected `POST /api/bootsel`). It refuses an image built for another board (`FORCE=1` overrides). A board without running usbnic firmware: hold BOOT and tap RESET (or hold BOOT while plugging it in); the image is then chosen by the chip the bootloader reports. Mounting the bootloader drive uses `sudo`. On RP2350 boards it drops only install UF2s. Older RP2350 UF2s (built before the A/B layout) hang an A/B board; recover with BOOT and an install UF2 ([details](docs/architecture.md#flash-layout-and-firmware-slots)).

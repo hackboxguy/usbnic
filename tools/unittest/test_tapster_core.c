@@ -40,6 +40,8 @@ uint32_t tapster_hal_irq_save(void) { return 0; }
 void tapster_hal_irq_restore(uint32_t s) { (void)s; }
 static bool rebooted;
 void tapster_hal_reboot_bootloader(void) { rebooted = true; }
+static bool boot_allowed = true;
+bool tapster_hal_bootloader_allowed(void) { return boot_allowed; }
 
 // ---- Clicker model -----------------------------------------------------------
 
@@ -366,6 +368,16 @@ static void test_bootloader(void)
     CHECK(r >= 0 && msgs[r][2] == TP_BAD_ARG, "bad magic accepted");
     uint8_t good[4];
     tp_put_u32(good, TP_BOOTLOADER_MAGIC);
+    // USBNIC: not allowed now (usbnic: an update or a trial): BUSY, nothing started
+    boot_allowed = false;
+    send(TP_CMD_BOOTLOADER, 4, good, 4);
+    r = find(TP_RESPONSE(TP_CMD_BOOTLOADER), 4, 0);
+    CHECK(r >= 0 && msgs[r][2] == TP_BUSY, "not answered BUSY while not allowed");
+    CHECK(!tapster_core_reboot_pending() && !tapster_core_active(), "reboot started while not allowed");
+    run_us(1000000);
+    CHECK(!rebooted, "rebooted while not allowed");
+    CHECK(clicker == C_PLAYING, "tip touched while not allowed (state %d)", clicker);
+    boot_allowed = true;
     send(TP_CMD_BOOTLOADER, 3, good, 4);
     run_us(1000000);
     CHECK(rebooted, "did not reboot");

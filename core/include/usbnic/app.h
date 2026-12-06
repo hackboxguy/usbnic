@@ -79,6 +79,10 @@ void usbnic_set_busy(bool busy);
  * main-loop pass, the app's shutdown() runs and then the reboot. */
 void usbnic_request_bootloader(void);
 
+/* Why a bootloader reboot would be ignored now (a firmware update is
+ * running, or the new image is on trial), or NULL if it may go ahead. */
+const char *usbnic_bootloader_blocked(void);
+
 /* ------------------------------------------------------------- data source
  *
  * Where an action's bulk data (an SVF file, a flash image, ...) comes from.

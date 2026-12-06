@@ -95,6 +95,12 @@ void tapster_hal_reboot_bootloader(void) {
     else usbnic_request_bootloader();
 }
 
+bool tapster_hal_bootloader_allowed(void) {
+    const char *why = usbnic_bootloader_blocked();
+    if (why) LOG("tapster: HID BOOTLOADER refused (busy): %s", why);
+    return !why;
+}
+
 /* A spurious call (port.h) is harmless: the core re-reads the time and
  * switches only edges that are due. */
 static void TP_RAMFUNC(alarm_fire)(void) { tapster_core_timer_fire(); }

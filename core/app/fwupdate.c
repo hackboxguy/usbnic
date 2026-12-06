@@ -85,7 +85,7 @@ static const char *const why_text[] = {
     "flash write failed",
     "the new image did not confirm itself (crash, reset or power loss on trial)",
     "booting the bought image failed",
-    "the new image is gone from its slot",
+    "the new image is gone from its slot (power lost while it was being accepted?)",
     "buying the image failed",
     "the image is not a trial image",
     "the app was busy for the whole trial (120 s)",

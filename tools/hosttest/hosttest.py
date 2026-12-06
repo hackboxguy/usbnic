@@ -10,6 +10,7 @@ upload throughput and, with --reflash, a software-BOOTSEL reflash.
   tools/hosttest/hosttest.py                       # all checks except reflash
   tools/hosttest/hosttest.py --runs 5 --kb 2048    # throughput: median of 5 x 2 MB
   tools/hosttest/hosttest.py --reflash out/x.uf2   # also reflash via BOOTSEL
+  tools/hosttest/hosttest.py --fw A.fw B.fw        # also firmware update: refusals, there and back
   tools/hosttest/hosttest.py --json result.json
   tools/hosttest/hosttest.py --live-tip             # tapster: tap the armed tip on purpose
 
@@ -22,6 +23,7 @@ Exit status 0 only if every check passed.
 """
 import argparse
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -579,6 +581,7 @@ class TapsterHid:
 TP_OK, TP_UNSUPPORTED, TP_BUSY = 0, 2, 3
 TP_CMD_PULSE, TP_CMD_ABORT = 0x20, 0x21
 TP_CMD_GET_STATUS, TP_CMD_SET_EVENTS, TP_CMD_SET_HOST_TIMEOUT = 0x02, 0x04, 0x06
+TP_CMD_BOOTLOADER, TP_BOOTLOADER_MAGIC = 0x3F, 0x54415053
 TP_EV_SAFETY, TP_SAFETY_USB, TP_SAFETY_HOST_TIMEOUT = 0xC4, 2, 4
 
 
@@ -1282,6 +1285,226 @@ def test_reflash(rep, ip, uf2):
     return info
 
 
+# ---------------------------------------------------------------- firmware update
+
+FW_FIELDS = ("supported", "chip", "board", "app", "version", "slot", "other", "slot_size", "trial",
+             "trial_left_s", "window_s", "updating", "blocked", "bytes", "size", "last")
+
+
+def fw_text(data, off, n):
+    return data[off:off + n].split(b"\0")[0].decode("ascii", "replace")
+
+
+def fw_patch(data, off, n, text, rehash=True):
+    """a copy of a .fw with one header text field changed; rehash=False
+    leaves the header hash stale (a damaged header)"""
+    h = bytearray(data[:512])
+    h[off:off + n] = text.encode().ljust(n, b"\0")[:n]
+    if rehash:
+        h[480:512] = hashlib.sha256(bytes(h[:480])).digest()
+    return bytes(h) + data[512:]
+
+
+def post_fw(ip, data, token, timeout=60):
+    """POST /api/fw/update; reads an answer the device sends before the
+    body is all sent (a refusal: it answers and closes). (status, dict)"""
+    s = socket.create_connection((ip, 80), timeout=timeout)
+    try:
+        head = (f"POST /api/fw/update HTTP/1.1\r\nHost: {ip}\r\nContent-Length: {len(data)}\r\n"
+                f"Connection: close\r\nOrigin: http://{ip}\r\n{TOKEN_HEADER}: {token}\r\n"
+                f"Content-Type: application/octet-stream\r\n\r\n")
+        s.sendall(head.encode())
+        sent = 0
+        try:
+            while sent < len(data):
+                if select.select([s], [], [], 0)[0]:
+                    break                           # answered early
+                sent += s.send(data[sent:sent + 4096])
+        except OSError:
+            pass                                    # closed after an early answer
+        resp = b""
+        try:
+            while True:
+                b = s.recv(4096)
+                if not b:
+                    break
+                resp += b
+        except OSError:
+            pass
+    finally:
+        s.close()
+    if not resp.startswith(b"HTTP/"):
+        return None, {}
+    status = int(resp.split(b" ", 2)[1])
+    try:
+        return status, json.loads(resp.split(b"\r\n\r\n", 1)[1] or b"{}")
+    except ValueError:
+        return status, {}
+
+
+def get_fw(ip):
+    s, _, b = req(ip, "GET", "/api/fw", timeout=3)
+    return json.loads(b) if s == 200 else None
+
+
+def fw_update(rep, ip, path, label):
+    """tools/fwupdate.py: upload, good start, outcome. Then the slots and
+    the reset reason the new image reports."""
+    before = get_fw(ip)
+    r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "fwupdate.py"), path, "--ip", ip],
+                       capture_output=True, text=True)
+    print("        " + (r.stdout + r.stderr).strip().replace("\n", "\n        "))
+    fw = get_fw(ip)
+    info = get_info(ip)
+    with open(path, "rb") as f:
+        data = f.read(512)
+    want = (fw_text(data, 72, 32), fw_text(data, 104, 48))
+    return rep.check(f"update {label}: \"updated\", the new image in the other slot, the old slot empty, "
+                     "reset reason \"reset (requested)\"",
+                     r.returncode == 0 and fw and (fw["app"], fw["version"]) == want
+                     and fw["slot"] != before["slot"] and fw["other"] == "empty"
+                     and (fw.get("last") or {}).get("state") == "updated"
+                     and info.get("reset_reason") == "reset (requested)",
+                     f"{before['app']} {before['slot']} -> {fw and fw['app']} {fw and fw['slot']}, "
+                     f"other {fw and fw['other']}, last {fw and (fw.get('last') or {}).get('state')}, "
+                     f"reset {info.get('reset_reason')}")
+
+
+def fw_update_tapster(rep, ip, path, uid, label):
+    """An update to tapster, on trial: HID keep-alives (GET_STATUS every
+    200 ms, before any HTTP) hold off the buy; meanwhile POST /api/bootsel
+    is refused and the HID BOOTLOADER command answers BUSY; the buy comes in
+    the first second of HID silence. Needs root (hidraw); None: not run."""
+    with open(path, "rb") as f:
+        data = f.read()
+    before = get_fw(ip)
+    s, _, b = req(ip, "GET", "/api/session")
+    token = json.loads(b)["token"]
+    st, body = post_fw(ip, data, token)
+    if st != 200:
+        rep.check(f"update {label}: upload accepted", False, f"{st} {body}")
+        return True
+    t0 = time.time()
+    h = None
+    while h is None and time.time() - t0 < 60:
+        p = tapster_hidraw({"uid": uid}) if time.time() - t0 > 1 else None   # the old one goes first
+        try:
+            h = TapsterHid(p) if p else None
+        except OSError as e:
+            if e.errno in (13, 1):              # no permission: not root
+                print(f"  SKIP  tapster on trial: {p} not writable (run as root); plain update instead")
+                return None
+        if h is None:
+            time.sleep(0.05)
+    if h is None:
+        rep.check(f"update {label}: tapster HID interface back", False, "not found in 60 s")
+        return True
+    stop = time.time() + 6
+    answered = n = 0
+    bootsel = hid_boot = trial_seen = None
+    try:
+        while time.time() < stop:
+            answered += h.cmd(TP_CMD_GET_STATUS) is not None
+            last_ka = time.time()
+            n += 1
+            if n == 5:                          # ~1 s in: the good-start request, then the refusals
+                f = get_fw(ip)
+                trial_seen = f and f["trial"]
+                s, _, b = req(ip, "GET", "/api/session")
+                tok = json.loads(b)["token"]
+                s, _, b = req(ip, "POST", "/api/bootsel", headers={TOKEN_HEADER: tok}, body=b"x")
+                bootsel = (s, json.loads(b or b"{}").get("why", ""))
+                hid_boot = h.cmd(TP_CMD_BOOTLOADER, TP_BOOTLOADER_MAGIC.to_bytes(4, "little"))
+            time.sleep(0.2)
+        held = get_fw(ip)
+    finally:
+        h.close()
+    quiet = last_ka
+    f = None
+    while time.time() - quiet < 10:
+        f = get_fw(ip)
+        if f and not f["trial"]:
+            break
+        time.sleep(0.1)
+    bought_after = time.time() - quiet
+    rep.check("tapster on trial, HID keep-alives every 200 ms: POST /api/bootsel refused (409, trial), "
+              "HID BOOTLOADER answers BUSY, the buy held off while they run",
+              trial_seen and bootsel and bootsel[0] == 409 and "trial" in bootsel[1] and hid_boot == TP_BUSY
+              and held and held["trial"] and answered == n,
+              f"bootsel {bootsel}, HID BOOTLOADER {hid_boot}, still on trial after 6 s: {held and held['trial']}, "
+              f"{answered}/{n} keep-alives answered")
+    info = get_info(ip)
+    return rep.check(f"update {label}: bought in the first HID gap (1-2 s after the last keep-alive), \"updated\", "
+                     "the old slot empty",
+                     f and not f["trial"] and 0.9 <= bought_after <= 2.0 and f["slot"] != before["slot"]
+                     and f["other"] == "empty" and (f.get("last") or {}).get("state") == "updated"
+                     and f["app"] == fw_text(data, 72, 32) and info.get("reset_reason") == "reset (requested)",
+                     f"bought {bought_after:.2f} s after, {before['app']} {before['slot']} -> {f and f['app']} "
+                     f"{f and f['slot']}, other {f and f['other']}, last {f and (f.get('last') or {}).get('state')}")
+
+
+def test_fwupdate(rep, ip, info, token, paths):
+    """--fw A.fw B.fw: the update API. /api/fw, files for another board or
+    chip and a damaged header refused with nothing changed, then an update
+    to the file that differs from what runs and back to the other. An
+    update to tapster also checks the trial against a HID client (root)."""
+    rep.section("firmware update (/api/fw, refusals, there and back)")
+    fw = get_fw(ip)
+    rep.check("/api/fw: every field, A/B layout supported, the device's chip and board, nothing under way",
+              fw is not None and all(k in fw for k in FW_FIELDS) and fw["supported"] is True
+              and fw["chip"] == info["chip"] and fw["board"] == info["board"] and fw["slot"] in ("A", "B")
+              and fw["trial"] is False and fw["updating"] is False and fw["blocked"] is None
+              and fw["window_s"] == 120,
+              "missing " + ",".join(k for k in FW_FIELDS if fw is None or k not in fw) if fw is None or
+              any(k not in fw for k in FW_FIELDS) else
+              f"{fw['app']} {fw['version']} slot {fw['slot']}, other {fw['other']}, blocked {fw['blocked']}")
+    if not fw or not fw.get("supported"):
+        return
+    files = []
+    for p in paths:
+        with open(p, "rb") as f:
+            files.append((p, f.read()))
+    for p, d in files:
+        if d[:8] != b"USBNICFW" or fw_text(d, 40, 32) != info["board"]:
+            rep.check(f"{os.path.basename(p)} is a .fw for {info['board']}", False, fw_text(d, 40, 32))
+            return
+    cur = (fw["app"], fw["version"])
+    there = [f for f in files if (fw_text(f[1], 72, 32), fw_text(f[1], 104, 48)) != cur]
+    if not there:
+        rep.check("one of the --fw files differs from the running firmware", False, f"running {cur}")
+        return
+    there = there[0]
+    back = [f for f in files if f is not there][0]
+    _, d = there
+
+    other_chip = "rp2040" if info["chip"] != "rp2040" else "rp2350"
+    for label, bad, codes, word in (
+            ("a file for another board", fw_patch(d, 40, 32, "not-" + info["board"]), (422,), "board"),
+            ("a file for another chip", fw_patch(d, 24, 16, other_chip), (422,), "chip"),
+            ("a damaged header (stale header hash)", fw_patch(d, 72, 32, "xx", rehash=False), (400,), "hash")):
+        i0 = get_info(ip)
+        st, body = post_fw(ip, bad, token)
+        time.sleep(0.5)
+        i1, f1 = get_info(ip), get_fw(ip)
+        why = body.get("why", "")
+        rep.check(f"{label}: refused ({'/'.join(map(str, codes))}, the reason names the {word}), "
+                  "nothing changed (no restart, record and slots as before)",
+                  st in codes and word in why.lower() and i1["uptime_s"] >= i0["uptime_s"]
+                  and f1["slot"] == fw["slot"] and f1["other"] == "empty" and f1["updating"] is False
+                  and (f1.get("last") or {}).get("seq") == (fw.get("last") or {}).get("seq"),
+                  f"{st} {why!r}, uptime {i0['uptime_s']} -> {i1['uptime_s']} s")
+
+    label = f"to {fw_text(d, 72, 32)} {fw_text(d, 104, 48)}"
+    if fw_text(d, 72, 32) == "tapster":
+        ok = fw_update_tapster(rep, ip, there[0], info["uid"], label)
+        if ok is None:
+            ok = fw_update(rep, ip, there[0], label)
+    else:
+        ok = fw_update(rep, ip, there[0], label)
+    if ok:
+        fw_update(rep, ip, back[0], f"back to {fw_text(back[1], 72, 32)} {fw_text(back[1], 104, 48)}")
+
+
 # ---------------------------------------------------------------- main
 
 # What the safety net in main() releases when the run ends, however it ends.
@@ -1334,6 +1557,9 @@ def checks():
     ap.add_argument("--skip-throughput", action="store_true")
     ap.add_argument("--skip-stall", action="store_true", help="skip the 25 s stalled-connection test")
     ap.add_argument("--reflash", metavar="UF2", help="finish with a software-BOOTSEL reflash of UF2")
+    ap.add_argument("--fw", nargs=2, metavar=("A.fw", "B.fw"),
+                    help="also test firmware update: refusals, then an update to the file that differs "
+                         "from the running firmware and back to the other (both for this board)")
     ap.add_argument("--json", metavar="FILE", help="write results as JSON")
     ap.add_argument("--live-tip", action="store_true",
                     help="tapster: the tip is armed and these tests tap the panel on purpose "
@@ -1428,6 +1654,10 @@ def checks():
         peak = max(p["lwip_mem_max"] for p in mp.peaks)
         rep.check(f"lwIP heap keeps >= {MEM_MARGIN} B free for DHCP/DNS/ARP", peak <= size - MEM_MARGIN,
                   f"peak {peak} of {size} B")
+    if a.fw and token:
+        test_fwupdate(rep, a.ip, end, token, a.fw)
+        if info.get("app", {}).get("name") == "tapster":
+            RUN["hidraw"] = tapster_hidraw(get_info(a.ip))     # re-enumerated
     if a.reflash:
         RUN["reflashing"] = True                # the device reboots: nothing left to release
         test_reflash(rep, a.ip, a.reflash)

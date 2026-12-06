@@ -48,4 +48,9 @@ void tapster_hal_irq_restore(uint32_t state);
 // Reboot into the USB bootloader (does not return).
 void tapster_hal_reboot_bootloader(void);
 
+// USBNIC: may the BOOTLOADER command start now? false: it answers TP_BUSY
+// and does nothing (usbnic: during a firmware update and while a new image
+// is on trial, when the reboot could never happen).
+bool tapster_hal_bootloader_allowed(void);
+
 #endif // TAPSTER_HAL_H

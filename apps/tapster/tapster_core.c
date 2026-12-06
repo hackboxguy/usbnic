@@ -711,6 +711,8 @@ static void handle_msg(const uint8_t *m)
             st = TP_UNSUPPORTED;
         } else if (tp_get_u32(&m[2]) != TP_BOOTLOADER_MAGIC) {
             st = TP_BAD_ARG;
+        } else if (!tapster_hal_bootloader_allowed()) {
+            st = TP_BUSY;                       // USBNIC: nothing started
         } else {
             tapster_core_disarm_for_reboot();   // USBNIC: moved into a function
         }

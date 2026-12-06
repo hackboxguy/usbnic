@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* RP2040 slot images (ports/rp2/port_post.cmake): replaces the SDK's
+ * section_boot2.incl. A slot image has no boot2 of its own (the boot stage
+ * at flash 0 has it); its first 256 bytes are the slot header
+ * (ports/rp2/stage/stage_logic.h), and the vector table follows at +0x100. */
+SECTIONS
+{
+    .boot2 : {
+        __boot2_start__ = .;
+        KEEP (*(.usbnic_slot_hdr))
+        __boot2_end__ = .;
+    } > TEXT_STORE
+
+    ASSERT(__boot2_end__ - __boot2_start__ == 256,
+        "usbnic: the RP2040 slot header must be exactly 256 bytes")
+
+    /DISCARD/ : { *(.boot2) }
+}

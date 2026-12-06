@@ -13,14 +13,26 @@
       bootable, and A is not on trial.
       --records OFF,SIZE blanks the firmware-update record as well (a fresh
       install has no update history).
+  fwtool.py install2040 --stage stage.bin --image app-slota.bin --slot-a OFF
+                        --slot-b OFF --slot-size N[K] --flash-size N
+                        [--records OFF,SIZE] --out install.uf2
+      RP2040 install UF2 (family rp2040): boot2 + the boot stage at 0, the
+      slot-A link of the app in slot A marked bought (generation 1), slot
+      B's first sector and the update record blank. From any state of the
+      board (the old single-image layout too) the stage then boots A.
   fwtool.py fw --image app.uf2 --chip C --board B --app A --version V
                --date D --boot-kb N --slot-kb N --out app.fw
+  fwtool.py fw --image-a app-slota.bin --image-b app-slotb.bin --slot-a OFF
+               --slot-b OFF --chip rp2040 ... --out app.fw
       The .fw update file for the web UI (core/app/fw_header.h): a 512-byte
       header naming chip, board, app, version and flash layout, then the
-      image with its SHA-256. RP2350: the SDK's slot-targeted UF2, which
-      must be "try before you buy" (the device runs it on trial).
+      image(s) with their SHA-256. RP2350: the SDK's slot-targeted UF2,
+      which must be "try before you buy" (the device runs it on trial).
+      RP2040: both links (payload kinds 2 and 3), never marked bought; the
+      device writes the one for its free slot.
   fwtool.py fwinfo FILE.fw    check a .fw file (header and payload hashes) and print it
   fwtool.py info FILE.uf2     blocks per family, address ranges, IMAGE_DEF flags
+  fwtool.py kind FILE.uf2     rp2350-install, rp2040-install or other (tools/flash.sh)
   fwtool.py --selftest
 
 Output is a function of the inputs only (same inputs, same bytes).
@@ -327,19 +339,35 @@ def read_fw(data):
     return meta, out
 
 
+def rp2040_payloads(img_a, img_b, slot_a, slot_b, slot_size):
+    return [(KIND_RP2040_A, rp2040_slot_image(img_a, slot_a, slot_size)),
+            (KIND_RP2040_B, rp2040_slot_image(img_b, slot_b, slot_size))]
+
+
 def cmd_fw(a):
-    with open(a.image, 'rb') as f:
-        img = f.read()
-    if a.chip != 'rp2350':
-        raise FwError('fw: only rp2350 so far')
     meta = {'chip': a.chip, 'board': a.board, 'app': a.app, 'version': a.version, 'date': a.date,
             'boot_kb': a.boot_kb, 'slot_kb': a.slot_kb}
-    payload = rp2350_payload(img, a.slot_kb * 1024)
-    data = make_fw(meta, [(KIND_RP2350_IMAGE, payload)])
+    if a.chip == 'rp2350':
+        if not a.image:
+            raise FwError('fw: rp2350 needs --image')
+        with open(a.image, 'rb') as f:
+            payloads = [(KIND_RP2350_IMAGE, rp2350_payload(f.read(), a.slot_kb * 1024))]
+    elif a.chip == 'rp2040':
+        if not (a.image_a and a.image_b and a.slot_a is not None and a.slot_b is not None):
+            raise FwError('fw: rp2040 needs --image-a, --image-b, --slot-a, --slot-b')
+        with open(a.image_a, 'rb') as f:
+            img_a = f.read()
+        with open(a.image_b, 'rb') as f:
+            img_b = f.read()
+        payloads = rp2040_payloads(img_a, img_b, a.slot_a, a.slot_b, a.slot_kb * 1024)
+    else:
+        raise FwError('fw: unknown chip %r' % a.chip)
+    data = make_fw(meta, payloads)
     read_fw(data)
     with open(a.out, 'wb') as f:
         f.write(data)
-    print('fwtool: %s: %s %s %s for %s, %d-byte image' % (a.out, a.app, a.version, a.chip, a.board, len(payload)))
+    print('fwtool: %s: %s %s %s for %s, image(s) of %s bytes' % (a.out, a.app, a.version, a.chip, a.board,
+                                                               ' + '.join(str(len(p)) for _k, p in payloads)))
 
 
 def cmd_fwinfo(a):
@@ -350,6 +378,91 @@ def cmd_fwinfo(a):
     print('layout   %d KB before the slots, %d KB slots' % (meta['boot_kb'], meta['slot_kb']))
     for kind, off, size in payloads:
         print('payload  %s: %d bytes at %d, sha256 ok' % (KIND_NAMES.get(kind, 'kind %d' % kind), size, off))
+
+
+# ---------------------------------------------------------------- RP2040
+# slot header: ports/rp2/stage/stage_logic.h
+SLOT_MAGIC, SLOT_VERSION, SLOT_HDR, BOUGHT_OFF = 0x544C5355, 1, 256, 248
+KIND_RP2040_A, KIND_RP2040_B = 2, 3
+
+
+def rp2040_slot_image(data, slot_off, slot_size, bought=False):
+    """A slot-linked image (.bin from its link address): checked like the
+    stage checks it, never already bought; bought=True marks it bought with
+    generation 1 (the install UF2)."""
+    if len(data) < SLOT_HDR + 8 or len(data) > slot_size:
+        raise FwError('image of %d bytes does not fit a %d-byte slot' % (len(data), slot_size))
+    magic, version, link = struct.unpack_from('<3I', data, 0)
+    if (magic, version) != (SLOT_MAGIC, SLOT_VERSION):
+        raise FwError('no usbnic slot header (not an RP2040 slot image)')
+    if link != XIP_BASE + slot_off:
+        raise FwError('image linked at 0x%08x, not for the slot at 0x%08x' % (link, XIP_BASE + slot_off))
+    sp, pc = struct.unpack_from('<2I', data, SLOT_HDR)
+    if not 0x20000000 <= sp <= 0x20042000 or not pc & 1 or not link + SLOT_HDR <= pc < link + slot_size:
+        raise FwError('bad vector table (sp 0x%08x, reset 0x%08x)' % (sp, pc))
+    if struct.unpack_from('<2I', data, BOUGHT_OFF) != (0xFFFFFFFF, 0xFFFFFFFF):
+        raise FwError('image is marked bought already')
+    img = bytearray(data)
+    if bought:
+        struct.pack_into('<2I', img, BOUGHT_OFF, 1, 0xFFFFFFFE)
+    return bytes(img)
+
+
+def _pad(data, to):
+    return data + b'\xff' * (-len(data) % to)
+
+
+def make_install2040(stage, image, slot_a, slot_b, slot_size, flash_size, records=None):
+    if (slot_a % SECTOR or slot_b % SECTOR or slot_a < SECTOR or slot_b < slot_a + slot_size or
+            slot_b + slot_size > flash_size):
+        raise FwError('bad layout: A 0x%x, B 0x%x, slot %d, flash %d' % (slot_a, slot_b, slot_size, flash_size))
+    if not PAGE + 8 <= len(stage) <= slot_a:
+        raise FwError('stage of %d bytes does not fit below slot A (0x%x)' % (len(stage), slot_a))
+    sp, pc = struct.unpack_from('<2I', stage, PAGE)
+    if not 0x20000000 <= sp <= 0x20042000 or not pc & 1 or not XIP_BASE + PAGE <= pc < XIP_BASE + slot_a:
+        raise FwError('stage: bad vector table at 0x100')
+    img = rp2040_slot_image(image, slot_a, slot_size, bought=True)
+    out = []
+
+    def put(off, data):
+        data = _pad(data, SECTOR)                   # whole sectors: nothing left over in them
+        out.extend((XIP_BASE + off + o, data[o:o + PAGE]) for o in range(0, len(data), PAGE))
+    put(0, _pad(stage, slot_a))                     # boot2 + stage, the rest of the boot region blank
+    put(slot_a, img)
+    put(slot_b, b'\xff' * SECTOR)
+    if records:
+        r_off, r_size = records
+        if r_off % SECTOR or r_size % SECTOR or r_off < slot_b + slot_size or r_off + r_size > flash_size:
+            raise FwError('bad update-record region 0x%x+%d' % (r_off, r_size))
+        put(r_off, b'\xff' * r_size)
+    return uf2_write(out, FAMILY_RP2040), len(image)
+
+
+def uf2_kind(data):
+    """What tools/flash.sh may drop: an install UF2 of either chip, or other."""
+    blocks = uf2_read(data)
+    fams = {fam for fam, _a, _p, _f in blocks}
+    addrs = {addr: pl for _fam, addr, pl, _f in blocks}
+    if fams == {FAMILY_ABSOLUTE} and XIP_BASE in addrs:
+        return 'rp2350-install'
+    if (fams == {FAMILY_RP2040} and XIP_BASE in addrs and
+            any(a > XIP_BASE and a % SECTOR == 0 and pl[:8] == struct.pack('<2I', SLOT_MAGIC, SLOT_VERSION)
+                and struct.unpack_from('<I', pl, 8)[0] == a for a, pl in addrs.items())):
+        return 'rp2040-install'
+    return 'other'
+
+
+def cmd_install2040(a):
+    with open(a.stage, 'rb') as f:
+        stage = f.read()
+    with open(a.image, 'rb') as f:
+        img = f.read()
+    records = tuple(int(x, 0) for x in a.records.split(',')) if a.records else None
+    data, size = make_install2040(stage, img, a.slot_a, a.slot_b, parse_size(a.slot_size), a.flash_size, records)
+    with open(a.out, 'wb') as f:
+        f.write(data)
+    print('fwtool: %s: boot stage (%d bytes) + %d-byte image at 0x%x (bought) + B blank at 0x%x'
+          % (a.out, len(stage), size, a.slot_a, a.slot_b))
 
 
 # ---------------------------------------------------------------- self-test
@@ -451,6 +564,65 @@ def selftest():
         check('fw refuses an image that is not TBYB', False)
     except FwError:
         check('fw refuses an image that is not TBYB', True)
+
+    # RP2040: boot stage + slot links (2 MB: A 0x1000, B 0xF0000, 956 KB)
+    sa, sb, ss = 0x1000, 0xF0000, 956 * 1024
+    stage = bytes(PAGE) + struct.pack('<2I', 0x20042000, XIP_BASE + 0x105) + b'\x5a' * 300
+
+    def slot_img(off, n=1000):
+        b = bytearray(b'\x11' * n)
+        struct.pack_into('<3I', b, 0, SLOT_MAGIC, SLOT_VERSION, XIP_BASE + off)
+        b[12:BOUGHT_OFF] = bytes(BOUGHT_OFF - 12)
+        struct.pack_into('<2I', b, BOUGHT_OFF, 0xFFFFFFFF, 0xFFFFFFFF)
+        struct.pack_into('<2I', b, SLOT_HDR, 0x20042000, XIP_BASE + off + 0x1C1)
+        return bytes(b)
+    ia, ib = slot_img(sa), slot_img(sb)
+    out, size = make_install2040(stage, ia, sa, sb, ss, 2 << 20, (0x1E0000, 0x2000))
+    bl = uf2_read(out)
+    pg = {a: p for _f, a, p, _fl in bl}
+    check('rp2040 install: every block family rp2040, numbered 0..n-1 of n',
+          all(f == FAMILY_RP2040 for f, _a, _p, _fl in bl) and
+          [struct.unpack_from('<2I', out, i * 512 + 20) for i in range(len(bl))] == [(i, len(bl)) for i in range(len(bl))])
+    check('rp2040 install: stage at 0, the rest of the 4 KB boot region blank',
+          b''.join(pg[XIP_BASE + o] for o in range(0, sa, PAGE)) == stage + b'\xff' * (sa - len(stage)))
+    a_img = b''.join(pg[XIP_BASE + sa + o] for o in range(0, SECTOR, PAGE))
+    check('rp2040 install: slot A holds the image, bought with generation 1, nothing else changed',
+          struct.unpack_from('<2I', a_img, BOUGHT_OFF) == (1, 0xFFFFFFFE) and
+          a_img[:BOUGHT_OFF] == ia[:BOUGHT_OFF] and a_img[BOUGHT_OFF + 8:len(ia)] == ia[BOUGHT_OFF + 8:] and
+          a_img[len(ia):] == b'\xff' * (SECTOR - len(ia)))
+    check('rp2040 install: slot B first sector and the update record blank',
+          all(pg[XIP_BASE + sb + o] == b'\xff' * PAGE for o in range(0, SECTOR, PAGE)) and
+          all(pg[XIP_BASE + 0x1E0000 + o] == b'\xff' * PAGE for o in range(0, 0x2000, PAGE)))
+    check('kind: rp2040 install UF2', uf2_kind(out) == 'rp2040-install')
+    check('kind: a plain rp2040 UF2 (old single image at 0) is other',
+          uf2_kind(uf2_write([(XIP_BASE + o, b'\x22' * PAGE) for o in range(0, 2048, PAGE)], FAMILY_RP2040)) == 'other')
+    check('kind: rp2350 install UF2', uf2_kind(make_install(uf2, pt, 0x2000, 0x1F1000, 1980 * 1024, 4 << 20)[0])
+          == 'rp2350-install')
+    check('kind: the SDK rp2350 UF2 is other', uf2_kind(uf2) == 'other')
+    check('rp2040 install: reproducible', make_install2040(stage, ia, sa, sb, ss, 2 << 20, (0x1E0000, 0x2000))[0] == out)
+    for name, args in (('the slot-B link in slot A', (stage, ib, sa, sb, ss, 2 << 20)),
+                       ('an image marked bought', (stage, rp2040_slot_image(ia, sa, ss, bought=True),
+                                                   sa, sb, ss, 2 << 20)),
+                       ('no slot header', (stage, b'\0' * 1000, sa, sb, ss, 2 << 20)),
+                       ('stage larger than the boot region', (stage + bytes(4096), ia, sa, sb, ss, 2 << 20)),
+                       ('stage without a vector table', (bytes(PAGE + 8), ia, sa, sb, ss, 2 << 20)),
+                       ('image larger than the slot', (stage, ia, sa, sb, 512, 2 << 20))):
+        try:
+            make_install2040(*args)
+            check('rp2040 install refuses: ' + name, False)
+        except FwError:
+            check('rp2040 install refuses: ' + name, True)
+    meta40 = dict(meta, chip='rp2040', board='rp2040-zero', boot_kb=4, slot_kb=956)
+    fw40 = make_fw(meta40, rp2040_payloads(ia, ib, sa, sb, ss))
+    m3, pl3 = read_fw(fw40)
+    check('rp2040 fw: both links, kinds 2 and 3, not bought',
+          m3 == meta40 and [k for k, _o, _n in pl3] == [2, 3] and fw40[512:512 + len(ia)] == ia and
+          fw40[512 + len(ia):] == ib)
+    try:
+        rp2040_payloads(ib, ia, sa, sb, ss)
+        check('rp2040 fw refuses swapped links', False)
+    except FwError:
+        check('rp2040 fw refuses swapped links', True)
     return ok
 
 
@@ -467,8 +639,21 @@ def main(argv=None):
     p.add_argument('--flash-size', required=True, type=lambda s: int(s, 0))
     p.add_argument('--records', help='OFF,SIZE of the update record to blank')
     p.add_argument('--out', required=True)
-    p = sub.add_parser('fw', help='.fw update file')
+    p = sub.add_parser('install2040', help='RP2040 install UF2')
+    p.add_argument('--stage', required=True)
     p.add_argument('--image', required=True)
+    p.add_argument('--slot-a', required=True, type=lambda s: int(s, 0))
+    p.add_argument('--slot-b', required=True, type=lambda s: int(s, 0))
+    p.add_argument('--slot-size', required=True)
+    p.add_argument('--flash-size', required=True, type=lambda s: int(s, 0))
+    p.add_argument('--records', help='OFF,SIZE of the update record to blank')
+    p.add_argument('--out', required=True)
+    p = sub.add_parser('fw', help='.fw update file')
+    p.add_argument('--image', help='RP2350: the SDK UF2')
+    p.add_argument('--image-a', help='RP2040: the slot-A link (.bin)')
+    p.add_argument('--image-b', help='RP2040: the slot-B link (.bin)')
+    p.add_argument('--slot-a', type=lambda s: int(s, 0))
+    p.add_argument('--slot-b', type=lambda s: int(s, 0))
     for k in ('chip', 'board', 'app', 'version', 'date', 'out'):
         p.add_argument('--' + k, required=True)
     p.add_argument('--boot-kb', required=True, type=int)
@@ -479,12 +664,16 @@ def main(argv=None):
     p.add_argument('out')
     p = sub.add_parser('info', help='what a UF2 holds')
     p.add_argument('file')
+    p = sub.add_parser('kind', help='rp2350-install, rp2040-install or other')
+    p.add_argument('file')
     a = ap.parse_args(argv)
     try:
         if a.selftest:
             return 0 if selftest() else 1
         if a.cmd == 'install':
             cmd_install(a)
+        elif a.cmd == 'install2040':
+            cmd_install2040(a)
         elif a.cmd == 'fw':
             cmd_fw(a)
         elif a.cmd == 'fwinfo':
@@ -497,6 +686,9 @@ def main(argv=None):
                 f.write(make_fw(meta, [(KIND_RP2350_IMAGE, rp2350_payload(uf2, 1980 * 1024))]))
         elif a.cmd == 'info':
             cmd_info(a)
+        elif a.cmd == 'kind':
+            with open(a.file, 'rb') as f:
+                print(uf2_kind(f.read()))
         else:
             ap.print_help()
             return 2

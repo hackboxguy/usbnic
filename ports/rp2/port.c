@@ -23,6 +23,9 @@
 #include "pico/unique_id.h"
 
 #include "usbnic_version.h"
+#if !PICO_RP2350
+#include "stage/stage_logic.h"
+#endif
 
 /* Identity in the image, for `picotool info -a <file.uf2>` (plan 7.1): the
  * core's "usbnic-id:" string (core/main.c) carries the same for any port. */
@@ -189,13 +192,11 @@ void port_console_write(const char *s, size_t len) {
 }
 
 /* ---- flash layout ----
- * RP2040: [image | image2 | jobstore 64 KB | recorder 4 x 16 KB]
- *   image and image2 split the rest evenly (64 KB aligned): 960 KB each on
- *   2 MB flash. (Phase 6 step 5 adds the boot stage in front.)
- * RP2350: [partition table 8 KB | A | B | update record 8 KB | jobstore 56 KB |
- *          recorder 4 x 16 KB]
- *   The boot ROM's two boot slots (4 KB each) hold the partition table; A
- *   and B are its linked A/B partitions, 4 KB aligned: 1980 KB each on 4 MB.
+ * [boot | A | B | update record 8 KB | jobstore 56 KB | recorder 4 x 16 KB]
+ * RP2040: boot = boot2 + the boot stage, 4 KB (ports/rp2/stage/); A and B
+ *   956 KB each on 2 MB. Every image is linked for one of them.
+ * RP2350: boot = the partition table, 8 KB: the boot ROM's two boot slots
+ *   (4 KB each); A and B are its linked A/B partitions: 1980 KB each on 4 MB.
  *   The ROM maps the booted partition to XIP_BASE (address translation), so
  *   flash outside it is read through the untranslated alias (slot_read).
  *   ports/rp2/partition_table.json.in is the same table for picotool.
@@ -204,17 +205,15 @@ void port_console_write(const char *s, size_t len) {
 #define KB            1024u
 #define RECORDER_SIZE (4 * 16 * KB)
 #define JOBSTORE_SIZE (64 * KB)
+#define FWREC_SIZE    (8 * KB)
 #if PICO_RP2350
 #define BOOT_SIZE     (8 * KB)
-#define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - BOOT_SIZE - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (4 * KB)) * (4 * KB))
 #define FLASH_READ_BASE XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE
-#define FWREC_SIZE    (8 * KB)
 #else
-#define FWREC_SIZE    0u
-#define BOOT_SIZE     0u
-#define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (64 * KB)) * (64 * KB))
+#define BOOT_SIZE     (4 * KB)
 #define FLASH_READ_BASE XIP_BASE
 #endif
+#define IMAGE_SIZE    ((((PICO_FLASH_SIZE_BYTES - BOOT_SIZE - RECORDER_SIZE - JOBSTORE_SIZE) / 2) / (4 * KB)) * (4 * KB))
 
 static const port_flash_layout_t layout = {
     .flash_size = PICO_FLASH_SIZE_BYTES,
@@ -229,7 +228,7 @@ static const port_flash_layout_t layout = {
 };
 _Static_assert(BOOT_SIZE + 2 * IMAGE_SIZE + JOBSTORE_SIZE + RECORDER_SIZE <= PICO_FLASH_SIZE_BYTES, "flash layout");
 _Static_assert(IMAGE_SIZE == USBNIC_IMAGE_KB * KB, "image slot differs from the budget in port_post.cmake");
-_Static_assert(BOOT_SIZE == USBNIC_BOOT_KB * KB, "boot region differs from port_post.cmake (partition table)");
+_Static_assert(BOOT_SIZE == USBNIC_BOOT_KB * KB, "boot region differs from port_post.cmake");
 
 const port_flash_layout_t *port_flash_layout(void) { return &layout; }
 
@@ -284,7 +283,7 @@ static bool overlaps(uint32_t off, uint32_t len, port_region_t r) {
 static bool flash_ok(uint32_t off, uint32_t len) {
     if (off > PICO_FLASH_SIZE_BYTES || len > PICO_FLASH_SIZE_BYTES - off) return false;
     int run = port_fw_running();
-    port_region_t own = run == 1 ? layout.image2 : layout.image;   /* RP2040: always A */
+    port_region_t own = run == 1 ? layout.image2 : layout.image;
     return !overlaps(off, len, layout.boot) && !overlaps(off, len, own);
 }
 
@@ -395,13 +394,63 @@ void port_reboot(void) {
     for (;;) {}
 }
 #else
-int port_fw_running(void) { return -1; }
-uint32_t port_fw_payload_kind(int slot) { (void)slot; return 0; }
-bool port_fw_on_trial(void) { return false; }
-uint32_t port_fw_boot_flags(void) { return 0; }
-bool port_fw_buy(void) { return false; }
-port_fw_slot_t port_fw_slot_state(int slot) { (void)slot; return PORT_FW_EMPTY; }
-bool port_fw_boot_slot(int slot) { (void)slot; return false; }
+/* RP2040: the boot stage (ports/rp2/stage/stage_logic.h) picks the slot:
+ * a one-shot request in watchdog scratch 2/3 boots a slot on trial once,
+ * otherwise the bought image (of two, the generation bought last). The buy
+ * programs the generation into this image's own slot header. */
+extern const stage_slot_hdr_t usbnic_slot_hdr;     /* ports/rp2/slot_hdr.c */
+
+static uint32_t fw_slot_off(int slot) { return slot ? layout.image2.offset : layout.image.offset; }
+
+static stage_slot_t fw_slot_read(int slot) {
+    uint32_t xip = XIP_BASE + fw_slot_off(slot);
+    const volatile uint32_t *vt = (const volatile uint32_t *)(uintptr_t)(xip + STAGE_HDR_SIZE);
+    return stage_slot_read((const stage_slot_hdr_t *)(uintptr_t)xip, vt[0], vt[1], xip, IMAGE_SIZE);
+}
+
+int port_fw_running(void) {
+    uint32_t link = (uint32_t)(uintptr_t)&usbnic_slot_hdr;
+    return link == XIP_BASE + layout.image.offset ? 0 : link == XIP_BASE + layout.image2.offset ? 1 : -1;
+}
+
+uint32_t port_fw_payload_kind(int slot) { return slot == 0 ? 2u : slot == 1 ? 3u : 0u; }
+
+bool port_fw_on_trial(void) {
+    int run = port_fw_running();
+    return run >= 0 && watchdog_hw->scratch[2] == STAGE_RAN_TRIAL + (uint32_t)run;
+}
+
+uint32_t port_fw_boot_flags(void) { return port_fw_on_trial() ? 0x01 : 0; }   /* as RP2350's "buy pending" */
+
+port_fw_slot_t port_fw_slot_state(int slot) {
+    if (slot != 0 && slot != 1) return PORT_FW_EMPTY;
+    stage_slot_t s = fw_slot_read(slot);
+    return !s.valid ? PORT_FW_EMPTY : s.bought ? PORT_FW_BOUGHT : PORT_FW_TRIAL;
+}
+
+bool port_fw_buy(void) {
+    int run = port_fw_running();
+    if (run < 0) return false;
+    stage_slot_t other = fw_slot_read(run ^ 1);
+    uint32_t gen = stage_next_gen(&other);
+    uint8_t page[FLASH_PAGE_SIZE];
+    memset(page, 0xff, sizeof page);        /* 0xff leaves a byte as it is */
+    uint32_t w[2] = {gen, ~gen};
+    memcpy(page + STAGE_BOUGHT_OFFSET, w, sizeof w);
+    uint32_t irq = save_and_disable_interrupts();
+    flash_range_program(fw_slot_off(run), page, sizeof page);
+    restore_interrupts(irq);
+    return port_fw_slot_state(run) == PORT_FW_BOUGHT;
+}
+
+/* never returns: the request, then a watchdog reset into the stage */
+bool port_fw_boot_slot(int slot) {
+    watchdog_hw->scratch[2] = STAGE_REQ_TRIAL + (uint32_t)(slot & 1);
+    watchdog_hw->scratch[3] = ~watchdog_hw->scratch[2];
+    watchdog_reboot(0, 0, 10);
+    for (;;) {}
+}
+
 void port_reboot(void) {
     watchdog_reboot(0, 0, 10);
     for (;;) {}

@@ -366,6 +366,17 @@ static void trial_task(void) {
         FAULT(1, "bought, before the record says so");
         rec_set(REC_BOUGHT, WHY_NONE);              /* until the old slot is verified empty */
         FAULT(2, "bought and recorded, before the old slot is erased");
+#ifdef USBNIC_FW_PAUSE_AFTER_BUY
+        /* owner hand test (experiment builds only): unplug while the LED is
+         * magenta, i.e. between the buy and the old slot's erase */
+        LOG("fw: PAUSE: bought, old slot not erased yet: unplug now (LED magenta, %d s)", USBNIC_FW_PAUSE_AFTER_BUY);
+        blackbox_snapshot_now();
+        port_status_led_override(true, 40, 0, 40);
+        for (uint32_t t0 = port_time_ms(); port_time_ms() - t0 < USBNIC_FW_PAUSE_AFTER_BUY * 1000u;)
+            port_watchdog_feed();
+        port_status_led_override(false, 0, 0, 0);
+        LOG("fw: PAUSE over: not unplugged, going on");
+#endif
         int other = running ^ 1;
         bool killed = slot_kill(other);
         FAULT(3, "old slot erased, before \"updated\"");

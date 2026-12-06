@@ -42,6 +42,10 @@ usbnic_unittest(test_usb_layout test_usb_layout.c ${CORE}/usb/usb_layout.c ${COR
 target_include_directories(test_usb_layout BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub)
 target_include_directories(test_usb_layout PRIVATE ${CORE}/usb ${CORE}/include ${TUSB})
 
+# RP2040 boot stage: slot checks and the stage's choice (ports/rp2/stage/stage_logic.h)
+usbnic_unittest(test_stage test_stage.c)
+target_include_directories(test_stage PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../ports/rp2/stage)
+
 # tapster core (apps/tapster), with the tapster project's fake HAL and clicker model
 set(TAPSTER ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/tapster)
 usbnic_unittest(test_tapster_core test_tapster_core.c ${TAPSTER}/tapster_core.c)

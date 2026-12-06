@@ -61,7 +61,7 @@ endfunction()
 #   usbnic_embed_files(<target> <symbol> /abs/file1 /abs/file2 ...)
 # Served at /<basename>; a later file replaces an earlier one of the same name.
 function(usbnic_embed_files target symbol)
-    set(out ${CMAKE_CURRENT_BINARY_DIR}/generated/${symbol}.c)
+    set(out ${CMAKE_CURRENT_BINARY_DIR}/generated/${target}_${symbol}.c)   # per image (RP2040: two links)
     string(REPLACE ";" "\;" files_arg "${ARGN}")
     add_custom_command(OUTPUT ${out}
         COMMAND ${CMAKE_COMMAND} -DOUT=${out} -DSYMBOL=${symbol}

@@ -28,22 +28,27 @@ _rp2_families() {
     od -An -v -t x4 -j 28 -w512 "$1" | awk '{print $1}' | sort -u
 }
 
+# is $1 a UF2 that may be dropped on chip $2? (FORCE=1 skips it)
+port_check() {
+    # out/ holds install UF2s (tools/fwtool.py): RP2350 partition table + slot
+    # A, all "absolute" blocks; RP2040 boot stage + slot A. Anything else is
+    # refused: a plain SDK UF2 on an RP2350 goes into whichever A/B slot the
+    # boot ROM picks (one built before the A/B layout crashes there), and an
+    # old single-image RP2040 UF2 overwrites the boot stage.
+    _kind=$(python3 -I "$ROOT/tools/fwtool.py" kind "$1" 2>/dev/null || echo other)
+    if [ "$_kind" != "$2-install" ] && [ "${FORCE:-0}" != 1 ]; then
+        echo "refusing: $1 is not an $2 install UF2 (fwtool.py kind: $_kind)." \
+             "FORCE=1 drops it anyway." >&2
+        return 1
+    fi
+}
+
 port_flash() {        # $1 = uf2, $2 = chip (after port_wait_bootloader)
-    case "$2" in
-        rp2040)
-            _rp2_families "$1" | grep -qx e48bff56 ||
-                { echo "refusing: $1 has no UF2 blocks for rp2040 (family e48bff56)" >&2; exit 1; } ;;
-        rp2350)
-            # out/ holds install UF2s: partition table + slot A, all "absolute"
-            # blocks (tools/fwtool.py). A plain SDK UF2 (rp2350-arm-s) would go
-            # into whichever A/B slot the boot ROM picks, and one built before
-            # the A/B layout crashes there (it reads flash past its partition).
-            if [ "$(_rp2_families "$1")" != e48bff57 ] && [ "${FORCE:-0}" != 1 ]; then
-                echo "refusing: $1 is not an RP2350 install UF2 (only \"absolute\" blocks:" \
-                     "partition table + slot A). FORCE=1 drops it anyway." >&2
-                exit 1
-            fi ;;
-    esac
+    port_check "$1" "$2" || exit 1
+    if [ "$2" = rp2040 ]; then
+        _rp2_families "$1" | grep -qx e48bff56 ||
+            { echo "refusing: $1 has no UF2 blocks for rp2040 (family e48bff56)" >&2; exit 1; }
+    fi
     echo "board: $2 ($(sed -n 's/^Model: //p' "$MNT/INFO_UF2.TXT" 2>/dev/null))"
     echo "flashing $1 -> $DEV"
     sudo cp "$1" "$MNT/"

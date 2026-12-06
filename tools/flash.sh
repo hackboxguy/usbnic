@@ -65,6 +65,12 @@ if ! port_bootloader_present; then
         fi
         BOARD=${BOARD:-$dev_board}
         APP=${APP:-$dev_app}
+        # refuse a wrong file before the device leaves its firmware (the same
+        # check as port_flash, which runs again once the drive is up)
+        dev_chip=$(curl -s -m 3 "http://$IP/api/info" | json_str chip)
+        if [ -n "$UF2" ] && [ -n "$dev_chip" ] && [ "$FORCE" != 1 ] && command -v port_check >/dev/null; then
+            port_check "$UF2" "$dev_chip" || exit 1
+        fi
         sess=$(curl -s -m 3 "http://$IP/api/session")
         token=$(echo "$sess" | json_str token)
         hdr=$(echo "$sess" | json_str token_header)

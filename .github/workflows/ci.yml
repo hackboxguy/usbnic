@@ -44,10 +44,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: usbnic-${{ matrix.app }}-${{ matrix.board }}
-          # out/ only: for RP2350 boards that is the install UF2 and the .fw
-          # update file, never the SDK's slot-targeted UF2 from build/ (on an
-          # A/B board that one erases the other slot without a trial).
-          # RP2040 builds have no .fw yet (phase 6 step 6).
+          # out/ only: the install UF2 and the .fw update file, never the
+          # SDK's UF2s from build/ (RP2350: slot-targeted, on an A/B board it
+          # erases the other slot without a trial; RP2040: one slot link,
+          # never bought, the stage would not boot it).
           path: |
             out/*.uf2
             out/*.fw

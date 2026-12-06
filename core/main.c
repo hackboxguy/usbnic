@@ -14,6 +14,7 @@
 #include "net_services.h"
 #include "usbnic_config.h"
 #include "stats.h"
+#include "tcp_service.h"
 #include "usbtrace.h"
 #include "usbnic_version.h"
 #include "usbnic/app.h"
@@ -125,6 +126,7 @@ int main(void) {
         PROF(6, led_task());
         PROF(7, blackbox_task());
         app_glue_task();                    /* the app's task(), net state, actions */
+        tcp_services_flush();               /* raw TCP: this pass's sends as one segment */
 #ifdef USBNIC_EXP_POWERLOG
         { void port_exp_task(void); port_exp_task(); }
 #endif

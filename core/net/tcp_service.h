@@ -19,6 +19,7 @@ typedef struct {
     uint32_t undecided;         /* no decisive first bytes in time: closed */
     uint32_t silent;            /* no byte at all for 30 s: closed */
     uint32_t replaced;          /* a silent connection gave way to a new one */
+    uint32_t held_refused;      /* a segment refused for now: the input held was at its limit */
     uint32_t rx, tx;            /* bytes passed to / acknowledged from the app's connection */
 } tcp_svc_stats_t;
 
@@ -32,6 +33,7 @@ typedef struct {
 /* the USB link went down: close every connection (services stay on) */
 void tcp_services_net_down(void);
 int tcp_services_count(void);
+void tcp_services_flush(void);       /* main loop, after the app's task: send what was queued */
 void tcp_service_info(int i, tcp_svc_info_t *out);
 
 #endif

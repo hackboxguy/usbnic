@@ -18,6 +18,15 @@
 
 #define TCP_POLL           1        /* tcp_poll interval: 500 ms */
 #define TCP_UNDECIDED_POLLS 4       /* still ambiguous ~2 s after its first byte: closed */
+/* Input the app has not taken yet is held as the receive buffers it came
+ * in. Those come from the small pool every received packet needs
+ * (PBUF_POOL_SIZE): a peer sending tiny segments while the app waits
+ * (e.g. for reply space, which needs the peer's ACKs) would hold them all,
+ * and then nothing, not even those ACKs, could be received any more.
+ * Past this many buffers a new segment is refused (ERR_MEM): lwIP keeps
+ * that one and offers it again later, drops further data until then, and
+ * the peer sends it again. */
+#define TCP_HELD_PBUFS_MAX 3
 #define TCP_SILENT_POLLS   60       /* no byte at all for 30 s: closed (python-can connects,
                                        then sleeps 2 s before its first command); a silent
                                        connection also gives way to a new one */
@@ -122,6 +131,10 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
         if (p) pbuf_free(p);
         conn_end(c, "closed by the peer", false);
         return cb_ret(c);
+    }
+    if (c->rx && pbuf_clen(c->rx) >= TCP_HELD_PBUFS_MAX) {
+        c->svc->st.held_refused++;
+        return ERR_MEM;                            /* lwIP keeps p and offers it again */
     }
     if (c->rx) pbuf_cat(c->rx, p);
     else {
@@ -271,8 +284,7 @@ size_t usbnic_tcp_send(usbnic_tcp_conn_t *c, const void *data, size_t len) {
     if (n > 0xFFFF) n = 0xFFFF;
     if (!n) return 0;
     if (tcp_write(c->pcb, data, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK) return 0;
-    tcp_output(c->pcb);
-    return n;
+    return n;                                      /* sent by tcp_services_flush() (or lwIP after input) */
 }
 
 void usbnic_tcp_recv_resume(usbnic_tcp_conn_t *c) {
@@ -289,6 +301,15 @@ void tcp_services_net_down(void) {
 }
 
 int tcp_services_count(void) { return nsvcs; }
+
+/* Once per main-loop pass, after the app's task: what the app queued in
+ * this pass goes out as one segment. Nagle is off (an answer must not wait
+ * for the peer's delayed ACK), so without this every usbnic_tcp_send()
+ * would be a segment of its own: a received CAN frame or a 2-byte "z\r". */
+void tcp_services_flush(void) {
+    for (int i = 0; i < nsvcs; i++)
+        if (svcs[i].conn.pcb && svcs[i].conn.pcb->unsent) tcp_output(svcs[i].conn.pcb);
+}
 
 void tcp_service_info(int i, tcp_svc_info_t *out) {
     svc_t *s = &svcs[i];

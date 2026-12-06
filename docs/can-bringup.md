@@ -132,14 +132,22 @@ slcan `O` (python-can without `listen_only`), the same rate.
 
 ## 10. SocketCAN on Linux
 
+Switch slcan on (the page, or `can.slcan` `on=1`: it is off after every boot), then start socat and slcand together. slcand must follow within 30 s, or the silent-connection rule closes socat's connection and socat ends. slcand prefixes `/dev/` to a path that does not start with it, so give it the pty itself, not socat's link:
+
 ```
-socat pty,link=/tmp/cantty,raw tcp:<ip>:3333 &
-sudo slcand -s6 -o /tmp/cantty can0 && sudo ip link set can0 up
-candump can0 & cansend can0 123#AABB
+socat pty,link=/tmp/cantty,raw,echo=0 tcp:<ip>:3333 &
+sleep 0.5
+sudo slcand -o -c -s6 "$(readlink -f /tmp/cantty)" slcan0    # -s6 500k, -s8 1M
+sudo ip link set slcan0 up
+candump -L slcan0 &
+cangen slcan0 -I i -L i -D i -n 300 -g 1       # also -e (extended), -R (RTR)
+cansend slcan0 123#AABB
 ```
 
-- Proves: the slcan dialect against slcand (its `C`, `S`, `O` sequence) and can-utils.
-- Not yet run: the first session's PC had no can-utils.
+Tear-down: kill socat first (the bus closes, slcan0 goes away), then slcand (`sudo kill`; it stays on the dead pty otherwise). Killing only slcand does not release anything: socat keeps the pty open, so slcan0, the connection and the open bus stay. After a reset of the board (power, update) the chain notices only at its next frame (socat ends on the reset); kill slcand, switch slcan on again and restart both.
+
+- Seen on the first board: slcand sends `C`, `S6`/`S8`, `O` (in one write) and frames; nothing is answered with BEL. Both ways at 500k and 1M, standard, extended and RTR frames arrive identical and in order; 60 s at 1M: into the PC the full bus (8253 frames/s), out of the PC 1842 frames/s, none lost either way. The second is our limit (each frame is answered on its own); the host chain alone moves about 46 000 frames/s.
+- Proves: the slcan dialect against slcand and can-utils, the tear-down, and the input limit under tiny segments (with socat `nodelay` the earlier firmware stopped receiving altogether).
 
 ## Afterwards
 

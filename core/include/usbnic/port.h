@@ -38,7 +38,7 @@ uint32_t port_random32(void);               /* hardware entropy, best effort */
 /* ---- watchdog, reset ---- */
 void        port_watchdog_start(uint32_t timeout_ms);
 void        port_watchdog_feed(void);
-const char *port_reset_reason(void);        /* "watchdog", "power-on/run", ... */
+const char *port_reset_reason(void);        /* "power-on/run", "watchdog" (timeout), "reset (requested)" */
 /* two words that survive a watchdog reset (not power-on): the firmware
  * update's boot check marks itself there, so a hang in it is seen next boot */
 uint32_t    port_boot_mark(int i);          /* i: 0 or 1 */

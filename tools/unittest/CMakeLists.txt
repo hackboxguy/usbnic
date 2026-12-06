@@ -64,7 +64,8 @@ add_test(NAME hosttest_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${HOSTTEST
 # firmware files (install UF2, later the .fw update file): build-time tool
 set(FWTOOL ${CMAKE_CURRENT_SOURCE_DIR}/../fwtool.py)
 add_test(NAME fwtool_selftest COMMAND ${PYTHON3} -I ${FWTOOL} --selftest)
-add_test(NAME fwtool_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${FWTOOL} ${CMAKE_CURRENT_SOURCE_DIR}/../fwupdate.py)
+add_test(NAME fwtool_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${FWTOOL} ${CMAKE_CURRENT_SOURCE_DIR}/../fwupdate.py
+         ${CMAKE_CURRENT_SOURCE_DIR}/../powercut.py)
 
 # .fw header (core/app): SHA-256 vectors, and a file written by fwtool, so the
 # C reader and the Python writer agree on the format

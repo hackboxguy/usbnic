@@ -74,11 +74,19 @@ void port_unique_id(uint8_t id[8]) {
 
 uint32_t port_random32(void) { return get_rand_32(); }
 
-/* watchdog_enable_caused_reboot() tells our watchdog from a reboot request by
- * a mark that watchdog_enable() sets: read it once, before the first enable */
+/* Read once, before the first watchdog_enable(). The watchdog's REASON is
+ * cleared only at power-on / RUN. A reset through the watchdog is either a
+ * timeout of a watchdog armed by watchdog_enable(), which leaves its mark in
+ * scratch 4 (as watchdog_enable_caused_reboot() checks), or a requested reset
+ * (watchdog_reboot(), the boot ROM's reboot calls: an update's restart, the
+ * bootloader and back, a UF2 drop), which write scratch 4 themselves. */
+#define SDK_WATCHDOG_NON_REBOOT_MAGIC 0x6ab73121u    /* hardware_watchdog/watchdog.c */
 static const char *reset_reason;
 const char *port_reset_reason(void) {
-    if (!reset_reason) reset_reason = watchdog_enable_caused_reboot() ? "watchdog" : "power-on/run";
+    if (!reset_reason)
+        reset_reason = !watchdog_hw->reason ? "power-on/run"
+                     : watchdog_hw->scratch[4] == SDK_WATCHDOG_NON_REBOOT_MAGIC ? "watchdog"
+                     : "reset (requested)";
     return reset_reason;
 }
 void port_watchdog_start(uint32_t timeout_ms) {

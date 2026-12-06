@@ -57,7 +57,7 @@ void port_power_init(void) {
 const char *port_power_detail(void) {
 #ifdef USBNIC_BOARD_SMPS_MODE_PIN
     static char s[64];
-    snprintf(s, sizeof s, "regulator PWM mode (GPIO%u high) %lu us after the reset",
+    snprintf(s, sizeof s, "regulator PWM mode (GPIO%u high), timer at %lu us",
              (unsigned)USBNIC_BOARD_SMPS_MODE_PIN, (unsigned long)power_init_us);
     return s;
 #else

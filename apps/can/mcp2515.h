@@ -54,10 +54,12 @@ typedef struct {
     can_frame_t held;           /* RXB1's frame, read right after RXB0's */
     bool has_held;
     uint32_t rx_overflow;
+    uint8_t probe[3];           /* mcp_reset(): CANSTAT, CNF1 after 0x55, after 0xAA */
 } mcp_t;
 
 /* RESET, then check the chip answers (configuration mode, CNF1 reads back
- * what was written). false: no controller on the bus. */
+ * what was written). false: no controller on the bus; m->probe then holds
+ * what was read (CANSTAT, then CNF1 after writing 0x55 and 0xAA). */
 bool mcp_reset(mcp_t *m);
 /* In configuration mode: bit timing, both receive buffers take every frame
  * (filters off, rollover), receive interrupts on INT, flags cleared. */
@@ -75,6 +77,8 @@ bool mcp_rx(mcp_t *m, can_frame_t *f);
 bool mcp_tx(mcp_t *m, const can_frame_t *f);
 /* buffers loaded and not yet sent (0..3) */
 unsigned mcp_tx_pending(mcp_t *m);
+/* a received frame waits in RXB0 or RXB1 (what drives INT low) */
+bool mcp_rx_waiting(mcp_t *m);
 /* error flags and counters; clears and counts receive overflows */
 void mcp_status(mcp_t *m, mcp_status_t *st);
 

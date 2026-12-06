@@ -6,14 +6,16 @@
  *     through a token-guarded action) and off again; nothing is persisted;
  *   - it listens on the USB link only, and only the PC that holds the DHCP
  *     lease may connect (any other peer gets a reset);
- *   - one connection at a time; a second one gets a reset;
+ *   - one connection at a time; a second one gets a reset (unless the
+ *     first has never sent a byte, below);
  *   - the first bytes are held back until they are known not to start an
  *     HTTP request ("GET ", "POST ", ...). A connection that does is closed
  *     before the app sees a byte: a web page cannot make the browser talk to
  *     the service (a blind cross-origin POST). The app's accept callback runs
  *     only then, so a service cannot speak first. A connection still
- *     undecided 2 s after its first byte is closed; a silent one is left
- *     open (python-can waits 2 s after connecting);
+ *     undecided 2 s after its first byte is closed. One that sends nothing
+ *     is closed after 30 s (python-can waits 2 s after connecting), and
+ *     gives way at once when a new connection arrives;
  *   - the app's protocol closes the connection on the first malformed
  *     command and never resynchronises on garbage.
  * The documented level is: while a service is on, any local process on the

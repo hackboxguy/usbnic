@@ -17,7 +17,8 @@
 #   USBNIC_APP_PORT_FEATURES  optional port parts the app uses: SPI (port_spi_*),
 #                          CORE1 (port_core1_*); others are not linked (the rp2
 #                          second core's stack alone is 2 KB of RAM)
-#   USBNIC_APP_RAM_KB      the app's own static RAM budget (default 8), added to
+#   USBNIC_APP_RAM_KB      the app's own static RAM budget (default 8; tools/budget.py
+#                          checks the app's objects against it), added to
 #                          the core's for the link-time check
 # and defines function(usbnic_app_configure target).
 

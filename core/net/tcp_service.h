@@ -17,6 +17,8 @@ typedef struct {
     uint32_t refused_busy;      /* a second connection: reset */
     uint32_t http_rejected;     /* started like an HTTP request: closed */
     uint32_t undecided;         /* no decisive first bytes in time: closed */
+    uint32_t silent;            /* no byte at all for 30 s: closed */
+    uint32_t replaced;          /* a silent connection gave way to a new one */
     uint32_t rx, tx;            /* bytes passed to / acknowledged from the app's connection */
 } tcp_svc_stats_t;
 

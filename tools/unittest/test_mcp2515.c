@@ -64,12 +64,15 @@ int main(void) {
     setup();
     F.absent = true;
     CHECK(!mcp_reset(&M));
+    CHECK(M.probe[0] == 0xFF && M.probe[1] == 0xFF && M.probe[2] == 0xFF);   /* MISO pulled high */
 
     /* configuration */
     setup();
     can_timing_t t;
     CHECK(can_timing_mcp2515(16000000, 250000, &t));
     CHECK(mcp_reset(&M));
+    CHECK(M.probe[0] == 0x80 && M.probe[1] == 0x55 && M.probe[2] == 0xAA);
+    CHECK_EQ_INT(F.reg[MCP_CNF1], 0);
     CHECK_EQ_INT(mcp_mode(&M), MCP_MODE_CONFIG);
     CHECK(mcp_configure(&M, &t));
     CHECK_EQ_INT(F.reg[MCP_CNF1], 0x01);
@@ -211,6 +214,10 @@ int main(void) {
     CHECK(mcp_rx(&M, &g) && seq(&g) == 0);
     CHECK(mcp_rx(&M, &g) && seq(&g) == 1);
     CHECK(!mcp_rx(&M, &g));
+    CHECK(!mcp_rx_waiting(&M));
+    can_frame_t w = seqframe(9);
+    fake_inject(&F, &w);
+    CHECK(mcp_rx_waiting(&M));
     F.reg[MCP_TEC] = 130;
     F.reg[MCP_EFLG] = MCP_EFLG_TXEP | MCP_EFLG_EWARN;
     mcp_status(&M, &st);

@@ -41,7 +41,9 @@
 #include "usbnic/tcp.h"
 
 #define SLCAN_PORT     3333
-#define CAN_SPI_HZ     10000000u           /* MCP2515 maximum */
+#ifndef CAN_SPI_HZ
+#define CAN_SPI_HZ     10000000u           /* MCP2515 maximum; lower for a bring-up build */
+#endif
 #define STATUS_US      10000u              /* core 1 reads the error state */
 #define TX_STALL_MS    1000u               /* frames queued, none sent: "tx stalled" */
 #define CORE1_STALL_MS 100u                /* core 1 made no loop: the bus is closed */
@@ -58,6 +60,8 @@ static struct {
     volatile uint32_t loops, rx, tx, seq;
     mcp_status_t st;                     /* written between two seq increments */
     volatile uint8_t pending;            /* buffers loaded and not sent */
+    volatile uint32_t int_missed;        /* a frame waited, INT high (before and after): wrong pin */
+    volatile uint32_t int_stuck;         /* INT low, nothing waited (before and after): wrong pin */
 } K;
 
 /* ---- core 0 ---- */
@@ -115,6 +119,16 @@ static void core1_main(void) {
         uint32_t now = port_time_us();
         if ((int32_t)(now - next_status) >= 0) {
             next_status = now + STATUS_US;
+            /* INT check (bring-up): the pin against the receive flags,
+             * the pin read before and after, so an arrival in between
+             * does not count */
+            if (!M.has_held) {
+                bool hi0 = port_pin_read(USBNIC_CAN_INT);
+                bool waiting = mcp_rx_waiting(&M);
+                bool hi1 = port_pin_read(USBNIC_CAN_INT);
+                if (waiting && hi0 && hi1) K.int_missed++;
+                if (!waiting && !hi0 && !hi1) K.int_stuck++;
+            }
             mcp_status_t st;
             mcp_status(&M, &st);
             uint8_t p = (uint8_t)mcp_tx_pending(&M);
@@ -389,7 +403,14 @@ static void can_init(void) {
     if (!port_spi_init(USBNIC_CAN_SPI, CAN_SPI_HZ, USBNIC_CAN_SCK, USBNIC_CAN_MOSI, USBNIC_CAN_MISO))
         LOG("can: SPI%u pins %u/%u/%u refused", USBNIC_CAN_SPI, USBNIC_CAN_SCK, USBNIC_CAN_MOSI, USBNIC_CAN_MISO);
     A.controller_ok = mcp_reset(&M);               /* reset leaves it in configuration mode: off the bus */
-    LOG("can: controller %s", A.controller_ok ? "answers (configuration mode, bus closed)" : "does not answer on SPI");
+    if (A.controller_ok)
+        LOG("can: controller answers (configuration mode, bus closed)");
+    else
+        LOG("can: controller does not answer on SPI%u (SCK %u MOSI %u MISO %u CS %u): CANSTAT %02x (want 80), "
+            "CNF1 %02x/%02x (want 55/aa)%s", USBNIC_CAN_SPI, USBNIC_CAN_SCK, USBNIC_CAN_MOSI, USBNIC_CAN_MISO,
+            USBNIC_CAN_CS, M.probe[0], M.probe[1], M.probe[2],
+            M.probe[0] == 0xFF ? ": nothing drives MISO (CS, MISO, power?)"
+            : M.probe[0] == 0x00 ? ": MISO stays low (no clock at the controller, or MOSI/SCK?)" : "");
     usbnic_action_register(&act_bus);
     usbnic_action_register(&act_slcan);
     sl_svc = usbnic_tcp_service("slcan", SLCAN_PORT, &sl_ops);
@@ -445,6 +466,11 @@ static void can_info(json_t *j) {
     json_u32(j, "bitrate", A.bitrate);
     json_u32(j, "osc_hz", USBNIC_CAN_OSC_HZ);
     json_bool(j, "controller_ok", A.controller_ok);
+    char pr[8];
+    snprintf(pr, sizeof pr, "%02x%02x%02x", M.probe[0], M.probe[1], M.probe[2]);
+    json_str(j, "controller_probe", pr);          /* CANSTAT, CNF1 after 55, after aa: 8055aa */
+    json_u32(j, "int_missed", K.int_missed);      /* both stay 0 with INT on the right pin */
+    json_u32(j, "int_stuck", K.int_stuck);
     json_bool(j, "slcan_on", usbnic_tcp_enabled(sl_svc));
     json_bool(j, "slcan_connected", S.c != NULL);
     json_u32(j, "slcan_port", SLCAN_PORT);

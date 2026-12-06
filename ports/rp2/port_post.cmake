@@ -51,14 +51,29 @@ function(_usbnic_image_common target)
         USBNIC_BOOT_KB=${_boot_kb}
         USBNIC_IMAGE_KB=${_img_kb})
     pico_add_extra_outputs(${target})
-    # budget (cmake/check_budget.cmake): the image must fit one slot
-    math(EXPR _ram_kb "${USBNIC_CORE_RAM_KB} + ${USBNIC_APP_RAM_KB}")
+    # budget (tools/budget.py, core/core.cmake): static RAM split into core
+    # and app, a total per chip; the image must fit one slot
+    if (USBNIC_BOARD_CHIP STREQUAL "rp2040")
+        math(EXPR _ram_kb "${USBNIC_CORE_RAM_KB} + ${USBNIC_APP_RAM_KB}")
+        set(_ram_why "core + app")
+    else ()
+        math(EXPR _ram_kb "${USBNIC_BOARD_RAM_KB} - ${USBNIC_RAM_RESERVE_KB}")
+        set(_ram_why "${USBNIC_BOARD_RAM_KB} KB less ${USBNIC_RAM_RESERVE_KB} KB for heap and stacks")
+    endif ()
+    set(_also)                          # the port parts the app asked for count as the app's
+    if (SPI IN_LIST USBNIC_APP_PORT_FEATURES)
+        list(APPEND _also --also /ports/rp2/port_spi.c --also /hardware_spi/)
+    endif ()
+    if (CORE1 IN_LIST USBNIC_APP_PORT_FEATURES)
+        list(APPEND _also --also /ports/rp2/port_core1.c --also /pico_multicore/)   # incl. its 2 KB stack
+    endif ()
     get_filename_component(_tc_dir ${CMAKE_C_COMPILER} DIRECTORY)
     find_program(USBNIC_SIZE arm-none-eabi-size HINTS ${_tc_dir} REQUIRED)
     add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -DSIZE=${USBNIC_SIZE} -DELF=$<TARGET_FILE:${target}>
-                -DRAM_KB=${_ram_kb} -DIMAGE_KB=${_img_kb} -DNAME=${USBNIC_APP}/${USBNIC_BOARD}
-                -P ${USBNIC_ROOT}/cmake/check_budget.cmake
+        COMMAND ${Python3_EXECUTABLE} -I ${USBNIC_ROOT}/tools/budget.py --size ${USBNIC_SIZE}
+                --elf $<TARGET_FILE:${target}> --map $<TARGET_FILE:${target}>.map --app ${USBNIC_APP}
+                --core-kb ${USBNIC_CORE_RAM_KB} --app-kb ${USBNIC_APP_RAM_KB} --total-kb ${_ram_kb}
+                --total-why ${_ram_why} --image-kb ${_img_kb} --name ${USBNIC_APP}/${USBNIC_BOARD} ${_also}
         VERBATIM)
 endfunction()
 

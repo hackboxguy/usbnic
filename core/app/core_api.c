@@ -151,6 +151,8 @@ static void info_core(json_t *j) {
         json_u32(j, "refused_busy", t.st.refused_busy);
         json_u32(j, "http_rejected", t.st.http_rejected);
         json_u32(j, "undecided", t.st.undecided);
+        json_u32(j, "silent", t.st.silent);
+        json_u32(j, "replaced", t.st.replaced);
         json_u32(j, "rx", t.st.rx);
         json_u32(j, "tx", t.st.tx);
         json_obj_end(j);

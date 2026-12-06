@@ -4,11 +4,18 @@
 # own-name DNS, mDNS, diagnostics, HTTP and the app API. Chip-specific calls
 # go through the port API (core/include/usbnic/port.h, ports/<port>/).
 set(USBNIC_CORE_DIR ${CMAKE_CURRENT_LIST_DIR})
-# Static RAM budget of the core (.data + .bss, everything except the app's own
-# variables), checked at link time with the app's USBNIC_APP_RAM_KB
-# (cmake/check_budget.cmake). Plan section 3 aims at 64 KB for 128 KB parts;
-# the measured core is ~74 KB (architecture.md, memory table).
+# Static RAM budgets (.data + .bss, RAM functions included), checked after
+# every link by tools/budget.py, which splits the image's static RAM by the
+# link map into the app's part (objects under apps/<app>/) and the rest:
+#   USBNIC_CORE_RAM_KB  the core with the SDK, TinyUSB and lwIP; the same on
+#                       every chip. Plan section 3 aims at 64 KB for 128 KB
+#                       parts; measured ~78 KB (architecture.md, memory table).
+#   USBNIC_APP_RAM_KB   the app's own part (app.cmake, default 8).
+#   total per chip      RP2040: core + app, as before. Larger chips: the
+#                       chip's RAM less USBNIC_RAM_RESERVE_KB for the C heap
+#                       (12 KB peak in hosttest) and the stacks.
 set(USBNIC_CORE_RAM_KB 80)
+set(USBNIC_RAM_RESERVE_KB 128)
 set(USBNIC_TINYUSB_NET ${USBNIC_ROOT}/third_party/tinyusb/lib/networking)
 
 function(usbnic_core_configure target)

@@ -17,9 +17,10 @@
 #include "usbnic_config.h"
 
 #define TCP_POLL           1        /* tcp_poll interval: 500 ms */
-#define TCP_UNDECIDED_POLLS 4       /* still ambiguous ~2 s after its first byte: closed.
-                                       A silent connection is left alone: python-can
-                                       connects, then sleeps 2 s before its first command. */
+#define TCP_UNDECIDED_POLLS 4       /* still ambiguous ~2 s after its first byte: closed */
+#define TCP_SILENT_POLLS   60       /* no byte at all for 30 s: closed (python-can connects,
+                                       then sleeps 2 s before its first command); a silent
+                                       connection also gives way to a new one */
 /* as the HTTP server (http_server.c): copied writes stop while less than
  * this would remain free in the lwIP heap (DHCP, DNS, ARP need it) */
 #define TCP_MEM_RESERVE    4096
@@ -31,7 +32,8 @@ struct usbnic_tcp_conn {
     struct pbuf *rx;                /* received, not yet consumed */
     bool passed;                    /* the HTTP check passed: the app knows it */
     bool delivering;
-    uint8_t undecided;
+    uint8_t undecided;              /* polls since the first byte, before the check passed */
+    uint8_t silent;                 /* polls without any byte */
 };
 
 typedef struct svc {
@@ -148,6 +150,11 @@ static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
         conn_end(c, "no decisive first bytes within 2 s of the first", true);
         return cb_ret(c);
     }
+    if (!c->passed && !c->rx && ++c->silent > TCP_SILENT_POLLS) {
+        c->svc->st.silent++;
+        conn_end(c, "no byte within 30 s", true);
+        return cb_ret(c);
+    }
     return ERR_OK;
 }
 
@@ -167,6 +174,12 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
         LOG("tcp: %s:%u: connection from a peer that is not the leasing host: reset", s->name, s->port);
         tcp_abort(pcb);
         return ERR_ABRT;
+    }
+    if (s->conn.pcb && !s->conn.passed && !s->conn.rx) {
+        /* the open one never sent a byte (a browser's preconnect, a stuck
+         * client): it gives way, the new one gets the slot */
+        s->st.replaced++;
+        conn_end(&s->conn, "replaced by a new connection (it never sent a byte)", true);
     }
     if (s->conn.pcb) {
         s->st.refused_busy++;

@@ -33,13 +33,13 @@ bool mcp_reset(mcp_t *m) {
     m->bus.delay_us(m->bus.ctx, 200);          /* oscillator start-up after reset (128 OSC cycles + margin) */
     memset(m->prio, 0, sizeof m->prio);
     m->has_held = false;
-    if ((rd(m, MCP_CANSTAT) & 0xE0) != 0x80) return false;
+    m->probe[0] = rd(m, MCP_CANSTAT);
     wr(m, MCP_CNF1, 0x55);
-    if (rd(m, MCP_CNF1) != 0x55) return false;
+    m->probe[1] = rd(m, MCP_CNF1);
     wr(m, MCP_CNF1, 0xAA);
-    if (rd(m, MCP_CNF1) != 0xAA) return false;
+    m->probe[2] = rd(m, MCP_CNF1);
     wr(m, MCP_CNF1, 0);
-    return true;
+    return (m->probe[0] & 0xE0) == 0x80 && m->probe[1] == 0x55 && m->probe[2] == 0xAA;
 }
 
 bool mcp_configure(mcp_t *m, const can_timing_t *t) {
@@ -117,6 +117,8 @@ bool mcp_rx(mcp_t *m, can_frame_t *f) {
     }
     return false;
 }
+
+bool mcp_rx_waiting(mcp_t *m) { return read_status(m) & 0x03; }
 
 unsigned mcp_tx_pending(mcp_t *m) {
     uint8_t st = read_status(m);

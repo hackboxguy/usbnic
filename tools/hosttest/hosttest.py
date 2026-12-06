@@ -1263,6 +1263,42 @@ def test_tcp_service(rep, ip, token):
     except OSError as e:
         rep.check("silent connection", False, str(e))
 
+    # a connection that never sent a byte gives way to a new one
+    before = tcp_svc(ip, "echo")
+    try:
+        c1 = tcp_connect(ip, ECHO_PORT)
+        time.sleep(0.3)
+        c2 = tcp_connect(ip, ECHO_PORT)
+        c2.sendall(b"new one\n")
+        c2.settimeout(2)
+        got = c2.recv(64)
+        data1, closed1 = tcp_read_until_closed(c1)
+        c1.close()
+        c2.close()
+        after = tcp_svc(ip, "echo")
+        rep.check("a silent connection gives way to a new one (the new one works, the silent one is reset)",
+                  got == b"new one\n" and closed1 is True and not data1
+                  and after["replaced"] == before["replaced"] + 1
+                  and after["refused_busy"] == before["refused_busy"],
+                  f"new got {got!r}, silent closed {closed1}, replaced +{after['replaced'] - before['replaced']}")
+    except OSError as e:
+        rep.check("silent connection replaced", False, str(e))
+
+    # a connection that never sends a byte is closed after 30 s
+    before = tcp_svc(ip, "echo")
+    try:
+        c = tcp_connect(ip, ECHO_PORT)
+        t0 = time.monotonic()
+        data, closed = tcp_read_until_closed(c, 40.0)
+        dt = time.monotonic() - t0
+        c.close()
+        after = tcp_svc(ip, "echo")
+        rep.check("a connection that sends nothing is closed after 30 s",
+                  closed is True and not data and 29.0 <= dt <= 32.0 and after["silent"] == before["silent"] + 1,
+                  f"closed {closed} after {dt:.1f} s, silent +{after['silent'] - before['silent']}")
+    except OSError as e:
+        rep.check("silent connection closed", False, str(e))
+
     before = tcp_svc(ip, "echo")
     try:
         c = tcp_connect(ip, ECHO_PORT)

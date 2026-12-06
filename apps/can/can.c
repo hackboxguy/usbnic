@@ -389,8 +389,10 @@ static const usbnic_action_t act_slcan = {
 /* ---- the app ---- */
 
 static void can_early_init(void) {
+#ifndef CAN_EXP_NO_CONTROLLER
     port_pin_output(USBNIC_CAN_CS, true);          /* deselected */
     port_pin_input(USBNIC_CAN_INT);
+#endif
 }
 
 extern const usbnic_file_t can_files[];
@@ -400,9 +402,14 @@ static void can_init(void) {
     usbnic_http_static(can_files, can_files_count);
     M.bus.xfer = spi_xfer;
     M.bus.delay_us = spi_delay;
+#ifdef CAN_EXP_NO_CONTROLLER
+    /* experiment (bring-up): no pin, SPI or controller touched */
+    LOG("can: EXPERIMENT: controller not touched (CAN_EXP_NO_CONTROLLER)");
+#else
     if (!port_spi_init(USBNIC_CAN_SPI, CAN_SPI_HZ, USBNIC_CAN_SCK, USBNIC_CAN_MOSI, USBNIC_CAN_MISO))
         LOG("can: SPI%u pins %u/%u/%u refused", USBNIC_CAN_SPI, USBNIC_CAN_SCK, USBNIC_CAN_MOSI, USBNIC_CAN_MISO);
     A.controller_ok = mcp_reset(&M);               /* reset leaves it in configuration mode: off the bus */
+#endif
     if (A.controller_ok)
         LOG("can: controller answers (configuration mode, bus closed)");
     else

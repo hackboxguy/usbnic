@@ -5,11 +5,11 @@ which order, and what each step proves. The `can` app and its pure parts are
 unit-tested (`make test`); everything below is what only the hardware can
 show. Steps 1–6 need the board alone, steps 7–10 a second CAN node.
 
-Board facts to confirm (from the design, not yet measured): RP2350A, 4 MB
+Board facts (from the vendor schematic, confirmed on the first board on 2026-12-06): RP2350A, 4 MB
 flash (P25Q32SH), MCP2515-compatible controller (XL2515) with a 16 MHz crystal
 on SPI1 (SCK GP10, MOSI GP11, MISO GP12, CS GP9), INT on GP8 (active low), no
 reset line, CLKOUT and RXnBF not connected, transceiver Rs to GND through
-1 kΩ, termination by a DIP switch, a plain red LED on GP25.
+1 kΩ, termination by a DIP switch, a plain green LED on GP25.
 
 Every pin can be overridden for a test build without editing the board file:
 `make exp APP=can BOARD=rp2350-can EXP_TAG=int7 EXP_DEFS="USBNIC_CAN_INT=7"`.
@@ -39,6 +39,7 @@ bootloader drive and copies the install UF2: partition table + slot A).
 - Expect the drive to go away and, within ~5 s, a new network interface with a `10.2xx.yyy.2/30` address on this PC (`ip -4 addr`).
 - The LED: blinking 1 Hz = USB not mounted; a short flash every second = no lease yet; steady = lease given; flicker = HTTP traffic. One 300 ms flash at boot.
 - Proves: the flash is at least as large as the partition table assumes for slot A, the image boots from it, USB-NCM and DHCP work on this board, the LED is on GP25 (active high).
+- **Board vanishes for about 17 s when idle** (seen on the first board): the device drops off USB with no traffic, after 2–80 s up, and comes back about 17 s later with `reset_reason` `power-on/run` and `boot: chip_reset 0x00010000 POR` in its log (no BOR or RUN-low bit). Cause: the 3V3 buck-boost in power-save mode (its MODE pin, GPIO23, has a 100k pull-down); VSYS, measured on ADC3, stayed at about 4.5 V up to each drop, so the regulator's output went, not its input. The boot ROM (pin low) was stable; our firmware drops at 4–6 times per 10 minutes with the pin low and not at all with it high. Fix: `USBNIC_BOARD_SMPS_MODE_PIN 23` in `boards/rp2350-can/board.h`, driven high (PWM mode) first thing in `main()`; the boot log says `boot: regulator PWM mode (GPIO23 high) N us after the reset`. If drops come back, the experiment switches help: `USBNIC_EXP_POWERLOG=1` (VBUS sense and VSYS once a second in the log), `USBNIC_EXP_LED_OFF=1`, `CAN_EXP_NO_CONTROLLER=1`.
 - If the interface never comes up: BOOT again, check that the drive still says RP2350 and copy the install UF2 once more. A wrong LED pin does not stop the network; a dark LED with a working link means `USBNIC_LED_PIN` (override it in a `make exp` build). Once any image runs, `/api/bb1.txt` holds the previous boot's log.
 
 ## 3. Core regression on the new board
@@ -104,8 +105,15 @@ Connect CANH, CANL and GND to the second node (a USB-CAN adapter on a Linux PC i
 - python-can, listen-only (the page's line): `can.Bus(interface="slcan", channel="socket://<ip>:3333", bitrate=500000, listen_only=True)`; `bus.recv()` gets the frames.
 - Expect the page `OPEN · LISTEN-ONLY`, frames counted, `tec`/`rec` 0.
 - The second node sees no acknowledgement from us (listen-only never acks): alone with us on the bus, its own TEC rises and it goes error-passive. That proves listen-only really is silent.
-- Wrong rate in listen-only (e.g. 250k against 500k): no frames, our REC may rise, the other node is not disturbed (its error counters stay).
+- Wrong rate in listen-only (e.g. 250k against 500k): the other node is not disturbed. **Seen on the first board:** the XL2515 does not stay silent here (not compared with a real MCP2515 on the same bus); at 250k on a 500k bus it delivered a wrong frame for each one sent (`t123 2 1122` arrived as `T1124355E 2 1122`), whatever the receive-buffer mode (RXM 11 or 00 with open filters). So listen-only at a guessed rate is no way to find a bus's bit rate with this controller. In normal mode at a wrong rate it reports errors and delivers nothing (step 9).
+- The other node keeps a frame nobody acknowledged and sends it again as soon as there is a receiver: a CANable (candleLight, `gs_usb`) kept its queue across `ip link set can0 down`/`up`. Before the next step, open the board in normal mode once so that it acknowledges them. `gs_usb` also has no `restart-ms` (bus-off needs `down`/`up`).
 - Proves: the transceiver's receive side, the crystal (16 MHz: the rate matches), the bit timing, Rs to GND (high-speed mode).
+
+Notes from the first session, for the test scripts:
+
+- python-can's slcan opens the channel twice (`set_bitrate` ends with `O`/`L`, then `__init__` sends it again); the second answers BEL and the log says "slcan O refused: the bus is already open". Harmless; a Lawicel adapter answers the same.
+- `z`/`Z` acknowledges a frame entering the 256-frame send queue, not leaving on the bus; with the queue full the answer is BEL and the frame is dropped. python-can's `send()` ignores BEL, so a sender faster than the bus loses frames: pace it (or wait for the answers) at low bit rates.
+- On the PC, read can0 while sending to it from the board: a CAN socket's default receive buffer holds only about 230 frames.
 
 ## 8. Normal mode, both directions
 
@@ -131,6 +139,7 @@ candump can0 & cansend can0 123#AABB
 ```
 
 - Proves: the slcan dialect against slcand (its `C`, `S`, `O` sequence) and can-utils.
+- Not yet run: the first session's PC had no can-utils.
 
 ## Afterwards
 

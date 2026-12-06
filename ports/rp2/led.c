@@ -31,7 +31,9 @@ static void led_put(uint8_t r, uint8_t g, uint8_t b) {
     if (rgb == last_rgb) return;
     last_rgb = rgb;
 #if !USBNIC_LED_WS2812
+#ifndef USBNIC_EXP_LED_OFF
     gpio_put(USBNIC_LED_PIN, rgb != 0);             /* a plain LED: any colour is on */
+#endif
     return;
 #endif
 #if USBNIC_LED_ORDER_RGB
@@ -52,6 +54,9 @@ static void pio_load(void) {
 void led_init(void) {
     const uint8_t L = USBNIC_LED_LEVEL;
 #if !USBNIC_LED_WS2812
+#ifdef USBNIC_EXP_LED_OFF
+    return;                                         /* experiment: the LED pin is never driven */
+#endif
     gpio_init(USBNIC_LED_PIN);
     gpio_set_dir(USBNIC_LED_PIN, GPIO_OUT);
     led_put(L, 0, 0); sleep_ms(300);                /* one 300 ms flash: the LED works */

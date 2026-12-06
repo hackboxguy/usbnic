@@ -82,6 +82,7 @@ void tud_resume_cb(void) {
 }
 
 int main(void) {
+    port_power_init();                  /* before anything else: see boards/rp2350-can */
     if (usbnic_app.early_init) usbnic_app.early_init();   /* safe pin state first */
     port_watchdog_start(8000);          /* a hang during start-up resets (the update check: 4 s) */
     port_init();
@@ -91,6 +92,7 @@ int main(void) {
     LOG("boot: session %lu, reset reason %s, fw %s %s", (unsigned long)g_bb_session,
         g_ids.reset_reason, PROBE_VARIANT_STR, usbnic_id);   /* keeps usbnic_id in the image */
     if (*port_reset_detail()) LOG("boot: %s", port_reset_detail());
+    if (*port_power_detail()) LOG("boot: %s", port_power_detail());
     fwupd_boot();                       /* the last firmware update: finish or report it */
     led_init();                         /* 0.9 s R/G/B self-test */
 
@@ -123,6 +125,9 @@ int main(void) {
         PROF(6, led_task());
         PROF(7, blackbox_task());
         app_glue_task();                    /* the app's task(), net state, actions */
+#ifdef USBNIC_EXP_POWERLOG
+        { void port_exp_task(void); port_exp_task(); }
+#endif
         fwupd_task();                       /* firmware update: trial window, reboots */
         port_watchdog_feed();
         loops++;

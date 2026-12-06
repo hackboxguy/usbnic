@@ -192,6 +192,10 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
     c->svc = s;
     c->pcb = pcb;
     tcp_setprio(pcb, TCP_PRIO_NORMAL);
+    /* a byte stream that answers each command (slcan: "z\r" per frame):
+     * with Nagle, every answer after the first waits for the host's
+     * delayed ACK (~40 ms on Linux) */
+    tcp_nagle_disable(pcb);
     tcp_arg(pcb, c);
     tcp_recv(pcb, on_recv);
     tcp_sent(pcb, on_sent);

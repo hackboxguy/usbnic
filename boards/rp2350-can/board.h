@@ -9,7 +9,17 @@
 #define USBNIC_LED_WS2812     0
 #endif
 #ifndef USBNIC_LED_PIN
-#define USBNIC_LED_PIN        25     /* plain red LED, active high */
+#define USBNIC_LED_PIN        25     /* plain green LED (Led1, 470 ohm to GND), active high */
+#endif
+
+/* The buck-boost's MODE pin (100k to GND: power-save mode at light load).
+ * Driven high (PWM mode) first thing in main(). Observed on one board:
+ * in power-save mode it lost its 3V3 every 10-80 s when idle under our
+ * firmware (a power-on reset, off for about 17 s, VSYS steady up to the
+ * drop); with the pin high, no drop (docs/can-bringup.md). The boot ROM,
+ * which leaves it low, was stable. */
+#ifndef USBNIC_BOARD_SMPS_MODE_PIN
+#define USBNIC_BOARD_SMPS_MODE_PIN 23
 #endif
 
 /* CAN controller: MCP2515-compatible (XL2515) */

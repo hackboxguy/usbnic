@@ -23,6 +23,7 @@
 #include "pico/unique_id.h"
 
 #include "usbnic_version.h"
+#include "board.h"
 #if !PICO_RP2350
 #include "stage/stage_logic.h"
 #endif
@@ -42,6 +43,27 @@ static bool boot_info_ok;
 #endif
 volatile bool g_port_core1_on;         /* port_core1.c: while set, flash writes refuse */
 #define core1_on g_port_core1_on
+
+static uint32_t power_init_us;
+void port_power_init(void) {
+    power_init_us = time_us_32();           /* the timer counts from the reset */
+#ifdef USBNIC_BOARD_SMPS_MODE_PIN
+    /* the board's buck-boost MODE pin high: PWM mode (see board.h) */
+    gpio_init(USBNIC_BOARD_SMPS_MODE_PIN);
+    gpio_put(USBNIC_BOARD_SMPS_MODE_PIN, 1);
+    gpio_set_dir(USBNIC_BOARD_SMPS_MODE_PIN, GPIO_OUT);
+#endif
+}
+const char *port_power_detail(void) {
+#ifdef USBNIC_BOARD_SMPS_MODE_PIN
+    static char s[64];
+    snprintf(s, sizeof s, "regulator PWM mode (GPIO%u high) %lu us after the reset",
+             (unsigned)USBNIC_BOARD_SMPS_MODE_PIN, (unsigned long)power_init_us);
+    return s;
+#else
+    return "";
+#endif
+}
 
 void port_init(void) {
 #if PICO_RP2350
@@ -489,3 +511,38 @@ void port_reboot(void) {
 }
 #endif
 
+
+#ifdef USBNIC_EXP_POWERLOG
+/* experiment (CAN board bring-up): VBUS sense (GPIO24) at boot and on
+ * change, VSYS/3 (GPIO29, ADC3) min/avg/max once a second, into the log */
+#include "hardware/adc.h"
+#include "logring.h"
+void port_exp_task(void) {
+    static bool init, vbus;
+    static uint32_t next_ms, n, sum, mn = 0xFFFF, mx;
+    if (!init) {
+        init = true;
+        gpio_init(24);
+        gpio_set_dir(24, GPIO_IN);
+        gpio_disable_pulls(24);
+        adc_init();
+        adc_gpio_init(29);
+        adc_select_input(3);
+        vbus = gpio_get(24);
+        LOG("pwr: EXPERIMENT power log; vbus sense %d", vbus);
+        next_ms = port_time_ms() + 1000;
+    }
+    if (gpio_get(24) != vbus) { vbus = !vbus; LOG("pwr: vbus sense now %d", vbus); }
+    uint32_t r = adc_read();                       /* 12 bit, 3.3 V reference */
+    n++; sum += r;
+    if (r < mn) mn = r;
+    if (r > mx) mx = r;
+    if ((int32_t)(port_time_ms() - next_ms) >= 0) {
+        /* VSYS = 3 x pin; mV = raw * 3 * 3300 / 4096 */
+        LOG("pwr: vsys mV min %lu avg %lu max %lu (%lu samples)", (unsigned long)(mn * 9900u / 4096u),
+            (unsigned long)(sum / n * 9900u / 4096u), (unsigned long)(mx * 9900u / 4096u), (unsigned long)n);
+        n = sum = mx = 0; mn = 0xFFFF;
+        next_ms += 1000;
+    }
+}
+#endif

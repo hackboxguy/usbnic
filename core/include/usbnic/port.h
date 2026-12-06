@@ -24,6 +24,9 @@
 #endif
 
 /* ---- start-up ---- */
+/* first thing in main(): board power settings (a regulator mode pin) */
+void port_power_init(void);
+const char *port_power_detail(void);        /* for the boot log; "" if nothing was set */
 void port_init(void);                       /* clocks done by the SDK; console if enabled */
 
 /* ---- time (monotonic since boot) ---- */

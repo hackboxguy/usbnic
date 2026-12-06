@@ -333,6 +333,7 @@ void fwupd_http_request(uint32_t peer) {
 }
 
 static uint32_t reboot_at_ms;                       /* 0: none */
+static bool trial_app_down;                         /* the trial timeout shut the app down */
 static int reboot_slot = -1;                        /* -1: plain reset */
 
 static void trial_task(void) {
@@ -387,6 +388,10 @@ static void trial_task(void) {
     if (port_time_ms() - trial_start_ms < TRIAL_WINDOW_MS) return;
     uint32_t why = !mounted ? WHY_NO_MOUNT : !leased ? WHY_NO_LEASE : !host_seen ? WHY_NO_REQUEST : WHY_APP_BUSY;
     LOG("fw: trial over, %s: reverting to slot %c", why_text[why], slot_name(running ^ 1));
+    /* the app may still be busy (WHY_APP_BUSY: a second core running from
+     * flash, a pulse on its way): shut it down before the record write */
+    app_glue_shutdown();
+    trial_app_down = true;
     rec_set(REC_TRIAL, why);                        /* the old image reports it */
     trial = false;
     reboot_at_ms = port_time_ms() | 1;
@@ -710,7 +715,7 @@ void fwupd_task(void) {
     if (reboot_at_ms && (int32_t)(port_time_ms() - reboot_at_ms) >= 0) {
         if (reboot_slot >= 0) LOG("fw: rebooting into slot %c (trial)", slot_name(reboot_slot));
         else LOG("fw: rebooting");
-        if (!U.shut) app_glue_shutdown();           /* trial revert: pins safe first */
+        if (!U.shut && !trial_app_down) app_glue_shutdown();   /* trial revert: pins safe first */
         blackbox_snapshot_now();
         if (reboot_slot >= 0 && !port_fw_boot_slot(reboot_slot))
             LOG("fw: the boot call for slot %c returned: plain reboot (the update reverts)", slot_name(reboot_slot));

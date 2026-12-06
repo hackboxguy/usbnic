@@ -11,7 +11,9 @@
  *     HTTP request ("GET ", "POST ", ...). A connection that does is closed
  *     before the app sees a byte: a web page cannot make the browser talk to
  *     the service (a blind cross-origin POST). The app's accept callback runs
- *     only then, so a service cannot speak first;
+ *     only then, so a service cannot speak first. A connection still
+ *     undecided 2 s after its first byte is closed; a silent one is left
+ *     open (python-can waits 2 s after connecting);
  *   - the app's protocol closes the connection on the first malformed
  *     command and never resynchronises on garbage.
  * The documented level is: while a service is on, any local process on the

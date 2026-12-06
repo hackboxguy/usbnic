@@ -40,6 +40,8 @@ bi_decl(bi_program_build_attribute("chip=" USBNIC_CHIP_NAME))
 static boot_info_t boot_info;           /* how the ROM started us (read once) */
 static bool boot_info_ok;
 #endif
+volatile bool g_port_core1_on;         /* port_core1.c: while set, flash writes refuse */
+#define core1_on g_port_core1_on
 
 void port_init(void) {
 #if PICO_RP2350
@@ -252,7 +254,7 @@ uint32_t port_slot_size(void) { return SLOT_SIZE; }
 static uint32_t slot_off(unsigned slot) { return layout.recorder.offset + slot * SLOT_SIZE; }
 
 bool port_slot_erase_range(unsigned slot, uint32_t off, uint32_t len) {
-    if (slot >= SLOT_COUNT || off % FLASH_SECTOR_SIZE || len % FLASH_SECTOR_SIZE || off > SLOT_SIZE ||
+    if (core1_on || slot >= SLOT_COUNT || off % FLASH_SECTOR_SIZE || len % FLASH_SECTOR_SIZE || off > SLOT_SIZE ||
         len > SLOT_SIZE - off)
         return false;
     /* one 4 KB sector at a time (~50 ms each, interrupts off, USB NAKs),
@@ -268,7 +270,7 @@ bool port_slot_erase_range(unsigned slot, uint32_t off, uint32_t len) {
 bool port_slot_erase(unsigned slot) { return port_slot_erase_range(slot, 0, SLOT_SIZE); }
 
 bool port_slot_write(unsigned slot, uint32_t off, const void *data, size_t len) {
-    if (slot >= SLOT_COUNT || off % FLASH_PAGE_SIZE || len % FLASH_PAGE_SIZE || off + len > SLOT_SIZE)
+    if (core1_on || slot >= SLOT_COUNT || off % FLASH_PAGE_SIZE || len % FLASH_PAGE_SIZE || off + len > SLOT_SIZE)
         return false;
     uint32_t irq = save_and_disable_interrupts();
     flash_range_program(slot_off(slot) + off, data, len);
@@ -289,6 +291,7 @@ static bool overlaps(uint32_t off, uint32_t len, port_region_t r) {
 }
 
 static bool flash_ok(uint32_t off, uint32_t len) {
+    if (core1_on) return false;                     /* port.h: second core */
     if (off > PICO_FLASH_SIZE_BYTES || len > PICO_FLASH_SIZE_BYTES - off) return false;
     int run = port_fw_running();
     port_region_t own = run == 1 ? layout.image2 : layout.image;
@@ -341,6 +344,7 @@ bool port_fw_on_trial(void) {
 uint32_t port_fw_boot_flags(void) { return boot_info_ok ? boot_info.tbyb_and_update_info : 0; }
 
 bool port_fw_buy(void) {
+    if (core1_on) return false;
     uint8_t *buf = malloc(FLASH_SECTOR_SIZE);      /* the ROM rewrites the image's first sector */
     if (!buf) return false;
     int rc = rom_explicit_buy(buf, FLASH_SECTOR_SIZE);
@@ -438,7 +442,7 @@ port_fw_slot_t port_fw_slot_state(int slot) {
 
 bool port_fw_buy(void) {
     int run = port_fw_running();
-    if (run < 0) return false;
+    if (run < 0 || core1_on) return false;
     stage_slot_t other = fw_slot_read(run ^ 1);
     uint32_t gen = stage_next_gen(&other);
     uint8_t page[FLASH_PAGE_SIZE];
@@ -464,3 +468,4 @@ void port_reboot(void) {
     for (;;) {}
 }
 #endif
+

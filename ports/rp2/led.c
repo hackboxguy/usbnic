@@ -15,8 +15,13 @@
 
 #include "usbnic/port.h"
 
+#if !USBNIC_LED_WS2812 && !defined(USBNIC_LED_PIN)
+#error "board.h: USBNIC_LED_WS2812 (WS2812 status LED) or USBNIC_LED_PIN (a plain LED, active high)"
+#endif
+
 static PIO led_pio = pio0;
 static uint led_sm, led_offset;
+static bool pio_loaded;
 static uint32_t last_rgb = 0xFFFFFFFF;
 static bool override_on;
 static uint8_t override_rgb[3];
@@ -25,6 +30,10 @@ static void led_put(uint8_t r, uint8_t g, uint8_t b) {
     uint32_t rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
     if (rgb == last_rgb) return;
     last_rgb = rgb;
+#if !USBNIC_LED_WS2812
+    gpio_put(USBNIC_LED_PIN, rgb != 0);             /* a plain LED: any colour is on */
+    return;
+#endif
 #if USBNIC_LED_ORDER_RGB
     uint32_t w = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 #else
@@ -34,11 +43,25 @@ static void led_put(uint8_t r, uint8_t g, uint8_t b) {
         pio_sm_put(led_pio, led_sm, w << 8u);
 }
 
-void led_init(void) {
+static void pio_load(void) {
+    if (pio_loaded) return;
     led_offset = pio_add_program(led_pio, &ws2812_program);
+    pio_loaded = true;
+}
+
+void led_init(void) {
+    const uint8_t L = USBNIC_LED_LEVEL;
+#if !USBNIC_LED_WS2812
+    gpio_init(USBNIC_LED_PIN);
+    gpio_set_dir(USBNIC_LED_PIN, GPIO_OUT);
+    led_put(L, 0, 0); sleep_ms(300);                /* one 300 ms flash: the LED works */
+    led_put(0, 0, 0);
+    return;
+#else
+    pio_load();
     led_sm = pio_claim_unused_sm(led_pio, true);
     ws2812_program_init(led_pio, led_sm, led_offset, PICO_DEFAULT_WS2812_PIN, 800000);
-    const uint8_t L = USBNIC_LED_LEVEL;
+#endif
     led_put(L, 0, 0); sleep_ms(300);
     led_put(0, L, 0); sleep_ms(300);
     led_put(0, 0, L); sleep_ms(300);
@@ -48,6 +71,20 @@ void led_init(void) {
 void led_task(void) {
     const uint8_t L = USBNIC_LED_LEVEL;
     uint32_t now = to_ms_since_boot(get_absolute_time());
+#if !USBNIC_LED_WS2812
+    /* a plain LED: blink 1 Hz = not mounted; a short flash every second =
+     * no lease; on = lease (an app's colour: on, black: off); off
+     * briefly = HTTP traffic */
+    bool on;
+    if (override_on && tud_mounted() && g_stats.lease_active)
+        on = override_rgb[0] || override_rgb[1] || override_rgb[2];
+    else if (!tud_mounted()) on = (now / 500) & 1;
+    else if (!g_stats.lease_active) on = now % 1000 < 100;
+    else if (now - g_stats.last_http_ms < 150) on = (now / 40) & 1;
+    else on = true;
+    led_put(on ? L : 0, 0, 0);
+    return;
+#endif
 
     /* an app's colour (port_status_led_override) is shown only while the
      * link is fine: "not mounted" and "no lease" always win, so a dead
@@ -80,6 +117,7 @@ static int strip_dma = -1;
 
 bool port_ws2812_strip_init(unsigned pin, unsigned max_leds) {
     if (strip_dma >= 0 || max_leds == 0 || max_leds > STRIP_MAX) return false;
+    pio_load();
     strip_buf = malloc(max_leds * sizeof *strip_buf);
     if (!strip_buf) return false;
     int sm = pio_claim_unused_sm(led_pio, false);

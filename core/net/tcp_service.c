@@ -17,7 +17,9 @@
 #include "usbnic_config.h"
 
 #define TCP_POLL           1        /* tcp_poll interval: 500 ms */
-#define TCP_UNDECIDED_POLLS 4       /* a connection still ambiguous after ~2 s is closed */
+#define TCP_UNDECIDED_POLLS 4       /* still ambiguous ~2 s after its first byte: closed.
+                                       A silent connection is left alone: python-can
+                                       connects, then sleeps 2 s before its first command. */
 /* as the HTTP server (http_server.c): copied writes stop while less than
  * this would remain free in the lwIP heap (DHCP, DNS, ARP need it) */
 #define TCP_MEM_RESERVE    4096
@@ -119,7 +121,11 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
         conn_end(c, "closed by the peer", false);
         return cb_ret(c);
     }
-    if (c->rx) pbuf_cat(c->rx, p); else c->rx = p;
+    if (c->rx) pbuf_cat(c->rx, p);
+    else {
+        if (!c->passed) c->undecided = 0;          /* the 2 s start at the first byte */
+        c->rx = p;
+    }
     if (!c->passed && !check(c)) return cb_ret(c);
     if (c->passed) deliver(c);
     return cb_ret(c);
@@ -137,9 +143,9 @@ static err_t on_sent(void *arg, struct tcp_pcb *pcb, u16_t len) {
 static err_t on_poll(void *arg, struct tcp_pcb *pcb) {
     usbnic_tcp_conn_t *c = arg;
     if (!c) { tcp_abort(pcb); return ERR_ABRT; }
-    if (!c->passed && ++c->undecided > TCP_UNDECIDED_POLLS) {
+    if (!c->passed && c->rx && ++c->undecided > TCP_UNDECIDED_POLLS) {
         c->svc->st.undecided++;
-        conn_end(c, "no decisive first bytes within 2 s", true);
+        conn_end(c, "no decisive first bytes within 2 s of the first", true);
         return cb_ret(c);
     }
     return ERR_OK;

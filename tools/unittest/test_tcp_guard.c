@@ -39,6 +39,12 @@ int main(void) {
     CHECK_EQ_INT(V("T"), TCP_PREFIX_MORE);           /* could still be TRACE */
     CHECK_EQ_INT(V("T1"), TCP_PREFIX_OK);
     CHECK_EQ_INT(V("V\r"), TCP_PREFIX_OK);
+    /* slcan's single letters that start a method: undecided until the CR */
+    CHECK_EQ_INT(V("O"), TCP_PREFIX_MORE);           /* OPTIONS */
+    CHECK_EQ_INT(V("C"), TCP_PREFIX_MORE);           /* CONNECT */
+    CHECK_EQ_INT(V("L\r"), TCP_PREFIX_OK);
+    CHECK_EQ_INT(V("P\r"), TCP_PREFIX_OK);
+    CHECK_EQ_INT(V("\r"), TCP_PREFIX_OK);           /* python-can's empty data-bitrate command */
     CHECK_EQ_INT(V("getinfo:"), TCP_PREFIX_OK);     /* XVC: "GET" then 'i', not ' ' */
     CHECK_EQ_INT(V("shift:"), TCP_PREFIX_OK);
     CHECK_EQ_INT(V("PING\n"), TCP_PREFIX_OK);

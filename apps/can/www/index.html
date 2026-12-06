@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>can</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/usbnic.css">
+</head>
+<body>
+<header id="top"></header>
+<main>
+  <section class="card stack">
+    <h2>CAN bus</h2>
+    <p id="c_state" class="mono" style="font-size:20px;font-weight:650;margin:0">…</p>
+    <p class="hint" id="c_statehint"></p>
+    <p class="hint bad" id="c_ctrl" hidden>The CAN controller does not answer on SPI.</p>
+    <p class="hint warn" id="c_stall" hidden></p>
+    <div class="row">
+      <label class="field">Bit rate <select id="c_rate">
+        <option value="10000">10 kbit/s</option><option value="20000">20 kbit/s</option>
+        <option value="50000">50 kbit/s</option><option value="100000">100 kbit/s</option>
+        <option value="125000">125 kbit/s</option><option value="250000">250 kbit/s</option>
+        <option value="500000" selected>500 kbit/s</option><option value="800000">800 kbit/s</option>
+        <option value="1000000">1 Mbit/s</option></select></label>
+      <label class="field">Mode <select id="c_mode">
+        <option value="listen" selected>listen-only</option>
+        <option value="normal">normal</option>
+        <option value="loopback">loopback (self-test)</option></select></label>
+    </div>
+    <p class="hint" id="c_modehint"></p>
+    <div class="row">
+      <button class="btn wide" id="c_open">Open</button>
+      <button class="btn ghost wide" id="c_close">Close</button>
+    </div>
+    <p class="hint">Listen-only is the default: it receives every frame but never sends, not even an
+      acknowledgement. A node in normal mode at the wrong bit rate sends error frames and can disturb a
+      working bus, so choose normal only when the rate is known.</p>
+    <p class="hint">Termination: the board's DIP switch adds the 120 &Omega; resistor. The firmware cannot read
+      it. Switch it on only when this board is at one end of the bus (a bus has exactly two terminations).</p>
+  </section>
+
+  <section class="card stack">
+    <div class="switchrow">
+      <div class="lbl"><b>slcan on TCP port <span id="c_port">3333</span></b><span class="hint" id="c_slstate">…</span></div>
+      <button class="switch" id="c_slcan" role="switch" aria-checked="false" aria-label="slcan service on"></button>
+    </div>
+    <p class="hint">Off after every start of the device. While it is on, any program on this PC can use the
+      bus through it (one connection at a time). slcan's <code>O</code> opens the bus in normal mode,
+      <code>L</code> in listen-only, <code>C</code> closes it; a bus the slcan client opened closes when it
+      disconnects.</p>
+    <p class="hint">python-can: <code id="c_py"></code></p>
+    <p class="hint">Linux (SocketCAN): <code id="c_linux"></code></p>
+  </section>
+
+  <section class="card stack">
+    <h2>Counters</h2>
+    <table class="kv" id="c_kv"></table>
+  </section>
+</main>
+<script src="/usbnic.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

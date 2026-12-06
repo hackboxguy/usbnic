@@ -27,6 +27,18 @@ target_include_directories(test_dns PRIVATE ${CORE}/net)
 usbnic_unittest(test_http_guard test_http_guard.c ${CORE}/http/http_guard.c)
 target_include_directories(test_http_guard PRIVATE ${CORE}/http)
 
+set(CANAPP ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/can)
+usbnic_unittest(test_can_timing test_can_timing.c ${CANAPP}/can_timing.c)
+target_include_directories(test_can_timing PRIVATE ${CANAPP})
+usbnic_unittest(test_slcan test_slcan.c ${CANAPP}/slcan.c)
+target_include_directories(test_slcan PRIVATE ${CANAPP})
+usbnic_unittest(test_can_ring test_can_ring.c)
+target_include_directories(test_can_ring PRIVATE ${CANAPP})
+find_package(Threads REQUIRED)
+target_link_libraries(test_can_ring PRIVATE Threads::Threads)
+usbnic_unittest(test_mcp2515 test_mcp2515.c fake_mcp2515.c ${CANAPP}/mcp2515.c ${CANAPP}/can_timing.c)
+target_include_directories(test_mcp2515 PRIVATE ${CANAPP})
+
 usbnic_unittest(test_tcp_guard test_tcp_guard.c ${CORE}/net/tcp_guard.c)
 target_include_directories(test_tcp_guard PRIVATE ${CORE}/net)
 

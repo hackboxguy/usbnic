@@ -1,0 +1,167 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include "mcp2515.h"
+
+#include <string.h>
+
+static void xfer(mcp_t *m, const uint8_t *tx, uint8_t *rx, size_t n) { m->bus.xfer(m->bus.ctx, tx, rx, n); }
+
+static uint8_t rd(mcp_t *m, uint8_t a) {
+    uint8_t tx[3] = {MCP_READ, a, 0}, rx[3];
+    xfer(m, tx, rx, 3);
+    return rx[2];
+}
+
+static void wr(mcp_t *m, uint8_t a, uint8_t v) {
+    uint8_t tx[3] = {MCP_WRITE, a, v};
+    xfer(m, tx, NULL, 3);
+}
+
+static void bitmod(mcp_t *m, uint8_t a, uint8_t mask, uint8_t v) {
+    uint8_t tx[4] = {MCP_BITMOD, a, mask, v};
+    xfer(m, tx, NULL, 4);
+}
+
+static uint8_t read_status(mcp_t *m) {
+    uint8_t tx[2] = {MCP_READ_STATUS, 0}, rx[2];
+    xfer(m, tx, rx, 2);
+    return rx[1];
+}
+
+bool mcp_reset(mcp_t *m) {
+    uint8_t c = MCP_RESET;
+    xfer(m, &c, NULL, 1);
+    m->bus.delay_us(m->bus.ctx, 200);          /* oscillator start-up after reset (128 OSC cycles + margin) */
+    memset(m->prio, 0, sizeof m->prio);
+    m->has_held = false;
+    if ((rd(m, MCP_CANSTAT) & 0xE0) != 0x80) return false;
+    wr(m, MCP_CNF1, 0x55);
+    if (rd(m, MCP_CNF1) != 0x55) return false;
+    wr(m, MCP_CNF1, 0xAA);
+    if (rd(m, MCP_CNF1) != 0xAA) return false;
+    wr(m, MCP_CNF1, 0);
+    return true;
+}
+
+bool mcp_configure(mcp_t *m, const can_timing_t *t) {
+    if (mcp_mode(m) != MCP_MODE_CONFIG) return false;
+    uint8_t tx[5] = {MCP_WRITE, MCP_CNF3, t->cnf3, t->cnf2, t->cnf1};   /* CNF3, CNF2, CNF1 are consecutive */
+    xfer(m, tx, NULL, sizeof tx);
+    wr(m, MCP_RXB0CTRL, 0x64);                 /* RXM = 11 (any frame), BUKT rollover */
+    wr(m, MCP_RXB1CTRL, 0x60);                 /* RXM = 11 */
+    wr(m, MCP_CANINTE, 0x03);                  /* RX0IE, RX1IE: INT low while a frame waits */
+    wr(m, MCP_CANINTF, 0x00);
+    bitmod(m, MCP_EFLG, MCP_EFLG_RX0OVR | MCP_EFLG_RX1OVR, 0);
+    return rd(m, MCP_CNF1) == t->cnf1 && rd(m, MCP_CNF2) == t->cnf2 && rd(m, MCP_CNF3) == t->cnf3;
+}
+
+mcp_mode_t mcp_mode(mcp_t *m) { return (mcp_mode_t)(rd(m, MCP_CANSTAT) >> 5); }
+
+bool mcp_set_mode(mcp_t *m, mcp_mode_t mode) {
+    wr(m, MCP_CANCTRL, (uint8_t)(mode << 5));  /* CLKOUT off, one-shot off, ABAT 0 */
+    for (int i = 0; i < 100; i++) {
+        if (mcp_mode(m) == mode) return true;
+        m->bus.delay_us(m->bus.ctx, 100);
+    }
+    return false;
+}
+
+void mcp_abort_tx(mcp_t *m) {
+    uint8_t ctrl = rd(m, MCP_CANCTRL);
+    wr(m, MCP_CANCTRL, ctrl | 0x10);           /* ABAT */
+    for (int i = 0; i < 100 && (read_status(m) & 0x54); i++) m->bus.delay_us(m->bus.ctx, 100);
+    wr(m, MCP_CANCTRL, ctrl & (uint8_t)~0x10);
+}
+
+static void decode(const uint8_t *b, can_frame_t *f) {
+    uint32_t sid = (uint32_t)b[0] << 3 | b[1] >> 5;
+    memset(f, 0, sizeof *f);
+    if (b[1] & 0x08) {                         /* IDE */
+        f->flags = CAN_EXT;
+        f->id = sid << 18 | (uint32_t)(b[1] & 3) << 16 | (uint32_t)b[2] << 8 | b[3];
+        if (b[4] & 0x40) f->flags |= CAN_RTR;
+    } else {
+        f->id = sid;
+        if (b[1] & 0x10) f->flags = CAN_RTR;   /* SRR */
+    }
+    uint8_t dlc = b[4] & 0x0F;
+    f->dlc = dlc > 8 ? 8 : dlc;
+    if (!(f->flags & CAN_RTR)) memcpy(f->data, b + 5, f->dlc);
+}
+
+static void read_rxb(mcp_t *m, int b, can_frame_t *f) {
+    uint8_t tx[14] = {b ? MCP_READ_RXB1 : MCP_READ_RXB0}, rx[14];
+    xfer(m, tx, rx, sizeof tx);                /* raising CS clears RXnIF */
+    decode(rx + 1, f);
+}
+
+bool mcp_rx(mcp_t *m, can_frame_t *f) {
+    if (m->has_held) {
+        *f = m->held;
+        m->has_held = false;
+        return true;
+    }
+    uint8_t st = read_status(m);
+    if (st & 0x01) {
+        read_rxb(m, 0, f);
+        /* a frame in RXB1 now arrived while RXB0 still held f: it is next,
+         * before anything that lands in the emptied RXB0 */
+        if ((st & 0x02) || (read_status(m) & 0x02)) {
+            read_rxb(m, 1, &m->held);
+            m->has_held = true;
+        }
+        return true;
+    }
+    if (st & 0x02) {
+        read_rxb(m, 1, f);
+        return true;
+    }
+    return false;
+}
+
+unsigned mcp_tx_pending(mcp_t *m) {
+    uint8_t st = read_status(m);
+    return !!(st & 0x04) + !!(st & 0x10) + !!(st & 0x40);
+}
+
+bool mcp_tx(mcp_t *m, const can_frame_t *f) {
+    static const uint8_t req[3] = {0x04, 0x10, 0x40};   /* TXREQ of TXB0..2 in READ STATUS */
+    uint8_t st = read_status(m);
+    int lowest = 4, freeb = -1;
+    for (int i = 0; i < 3; i++) {
+        if (st & req[i]) { if (m->prio[i] < lowest) lowest = m->prio[i]; }
+        else if (freeb < 0) freeb = i;
+    }
+    if (freeb < 0 || lowest == 0) return false;
+    uint8_t p = (uint8_t)(lowest - 1);         /* 3 when none is pending */
+    uint8_t b[16] = {MCP_WRITE, (uint8_t)(MCP_TXB0CTRL + 0x10 * freeb), p};
+    if (f->flags & CAN_EXT) {
+        b[3] = (uint8_t)(f->id >> 21);
+        b[4] = (uint8_t)(((f->id >> 18) & 7) << 5 | 0x08 | ((f->id >> 16) & 3));
+        b[5] = (uint8_t)(f->id >> 8);
+        b[6] = (uint8_t)f->id;
+    } else {
+        b[3] = (uint8_t)(f->id >> 3);
+        b[4] = (uint8_t)((f->id & 7) << 5);
+    }
+    uint8_t dlc = f->dlc > 8 ? 8 : f->dlc;
+    b[7] = (uint8_t)(dlc | ((f->flags & CAN_RTR) ? 0x40 : 0));
+    if (!(f->flags & CAN_RTR)) memcpy(b + 8, f->data, dlc);
+    xfer(m, b, NULL, 8 + ((f->flags & CAN_RTR) ? 0 : dlc));   /* TXBnCTRL (TXREQ 0) .. data */
+    m->prio[freeb] = p;
+    uint8_t rts = (uint8_t)(MCP_RTS | (1u << freeb));
+    xfer(m, &rts, NULL, 1);
+    return true;
+}
+
+void mcp_status(mcp_t *m, mcp_status_t *s) {
+    uint8_t tx[4] = {MCP_READ, MCP_TEC, 0, 0}, rx[4];
+    xfer(m, tx, rx, 4);
+    s->tec = rx[2];
+    s->rec = rx[3];
+    s->eflg = rd(m, MCP_EFLG);
+    if (s->eflg & (MCP_EFLG_RX0OVR | MCP_EFLG_RX1OVR)) {
+        m->rx_overflow += !!(s->eflg & MCP_EFLG_RX0OVR) + !!(s->eflg & MCP_EFLG_RX1OVR);
+        bitmod(m, MCP_EFLG, MCP_EFLG_RX0OVR | MCP_EFLG_RX1OVR, 0);
+    }
+    s->rx_overflow = m->rx_overflow;
+}

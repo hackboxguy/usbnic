@@ -183,7 +183,8 @@ void usbnic_http_post_resume(usbnic_req_t *r);
  * Off after every boot until enabled from the page (§6). The core closes any
  * connection whose first bytes look like an HTTP request (§6). ops has
  * accept / recv / writable / closed callbacks. */
-void   usbnic_tcp_listen(uint16_t port, const usbnic_tcp_ops_t *ops);
+int    usbnic_tcp_service(const char *name, uint16_t port, const usbnic_tcp_ops_t *ops);  /* registered off */
+bool   usbnic_tcp_enable(int svc, bool on);          /* from a token-guarded action */
 size_t usbnic_tcp_send(usbnic_conn_t *c, const void *data, size_t len);  /* bytes accepted */
 
 /* Streaming to the page (phase 3). Returns bytes accepted (0 = try again
@@ -279,7 +280,7 @@ Rules:
 - No CORS headers ever. A per-boot 128-bit token is embedded in the page. Every state-changing request is a POST that must carry `X-Probe-Token` (to be renamed `X-Usbnic-Token`) **and** an allowed `Host` **and** (if present) an allowed `Origin`. This also defeats DNS rebinding.
 - **New:** apply the Host allow-list to GET requests too, so a rebinding page cannot read `/api/info` or app data. This needs the HTTP server decision in §5.4.
 - Raw TCP services (XVC, slcan) are only reachable over the USB link from the attached PC. They are documented as "any local process can connect". Each app can turn them on or off from the page. They are **off after every boot** until enabled from the page; the state is not persisted (owner decision: no settings store just for this).
-- **New: raw TCP services reject browsers.** A web page can send a blind cross-origin POST to `http://<device>:3333/`. slcan is line-based ASCII, so a body line such as `t1232AABB\r` would be executed as "transmit this CAN frame" after the HTTP header lines are skipped as garbage. So `usbnic_tcp_listen()` inspects the first bytes of every connection and closes it if they look like an HTTP request (`GET `, `POST `, `PUT `, `HEAD `, `OPTIONS `, …). App protocols must also close the connection on the first malformed command and never resynchronise on garbage.
+- **New: raw TCP services reject browsers.** A web page can send a blind cross-origin POST to `http://<device>:3333/`. slcan is line-based ASCII, so a body line such as `t1232AABB\r` would be executed as "transmit this CAN frame" after the HTTP header lines are skipped as garbage. So `usbnic_tcp_service()` and `usbnic_tcp_enable()` (built with the `can` app) inspects the first bytes of every connection and closes it if they look like an HTTP request (`GET `, `POST `, `PUT `, `HEAD `, `OPTIONS `, …). App protocols must also close the connection on the first malformed command and never resynchronise on garbage.
 - DNS: answer own names only, REFUSED otherwise. Never forward. DHCP never offers a router (no default route).
 - BOOTSEL/reboot endpoints are token-protected. The UI shows the token nowhere; the page reads it from the SSI-embedded value (or from same-origin `GET /api/session` with option A in §5.4).
 
@@ -405,7 +406,7 @@ Owner request (2026-12-05). The owner's separate `tapster` project drives a modi
 - **Accept:** the parity check passes. Hosttest for the app with a loopback wire from the pulse pin to a spare input (pulse width within 100 µs of the request, train period exact, cancel releases within 1 ms). The safety items above, each tested. The owner's bench test with a real tip on a panel: 100 of 100 taps registered at a width the panel accepts. Throughput and `probe` hosttest unchanged.
 
 ### Phase 3: streaming channel
-- Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_listen()` for raw TCP services, including the HTTP-prefix rejection (§6).
+- Minimal WebSocket server in `core/ws/` (single connection, text and binary frames, ping/pong, backpressure into the app through the return value of `usbnic_ws_send()`), plus `usbnic_tcp_service()` / `usbnic_tcp_enable()` (built with the `can` app, see `usbnic/tcp.h`) for raw TCP services, including the HTTP-prefix rejection (§6).
 - Probe app gets a live log and a throughput test over WS.
 - **Accept:** sustained WS streaming ≥ 400 KB/s on rp2 with no frame loss. Reconnect after page reload works. No RAM regression beyond budget. A cross-origin browser POST to a raw TCP test service is closed without any byte reaching the app.
 

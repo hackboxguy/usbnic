@@ -1225,6 +1225,44 @@ def test_tcp_service(rep, ip, token):
     except OSError as e:
         rep.check("PING echoed", False, str(e))
 
+    # slcan's single-letter commands that also start a method name (O: OPTIONS,
+    # C: CONNECT, P: POST/PUT/PATCH/PRI), in one segment and split before the CR
+    for cmd in (b"O\r", b"C\r", b"P\r", b"L\r"):
+        for split in (False, True):
+            try:
+                c = tcp_connect(ip, ECHO_PORT)
+                c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if split:
+                    c.sendall(cmd[:1])
+                    time.sleep(0.3)
+                    c.sendall(cmd[1:])
+                else:
+                    c.sendall(cmd)
+                c.settimeout(2)
+                got = b""
+                while len(got) < len(cmd):
+                    b = c.recv(64)
+                    if not b:
+                        break
+                    got += b
+                c.close()
+            except OSError as e:
+                got = f"error {e}".encode()
+            rep.check(f"{cmd!r} {'split before the CR' if split else 'in one segment'} is passed on",
+                      got == cmd, repr(got))
+
+    try:
+        c = tcp_connect(ip, ECHO_PORT)
+        time.sleep(3)                       # python-can waits 2 s after connecting
+        c.sendall(b"C\r")
+        c.settimeout(2)
+        got = c.recv(64)
+        c.close()
+        rep.check("a connection silent for 3 s, then a command, is passed on (python-can's start)",
+                  got == b"C\r", repr(got))
+    except OSError as e:
+        rep.check("silent connection", False, str(e))
+
     before = tcp_svc(ip, "echo")
     try:
         c = tcp_connect(ip, ECHO_PORT)
@@ -1234,7 +1272,7 @@ def test_tcp_service(rep, ip, token):
     except OSError as e:
         data, closed = b"", f"error {e}"
     after = tcp_svc(ip, "echo")
-    rep.check("a connection still ambiguous after ~2 s (\"P\") is closed, nothing passed on",
+    rep.check("a connection still ambiguous ~2 s after its first byte (\"P\") is closed, nothing passed on",
               closed is True and not data and after["undecided"] == before["undecided"] + 1, f"closed {closed}")
 
     # backpressure: small buffers on this side; a writer that does not read stalls

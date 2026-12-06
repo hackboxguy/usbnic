@@ -95,6 +95,29 @@ bool port_ws2812_strip_busy(void);
  * still being sent (try again next pass) or n > max_leds. */
 bool port_ws2812_strip_write(const uint8_t *rgb, unsigned n);
 
+/* ---- SPI master (boards with capability SPI; the app lists SPI in
+ * USBNIC_APP_PORT_FEATURES, otherwise it is not linked) ----
+ * Mode 0, 8-bit, MSB first, blocking. bus is the chip's SPI block; the
+ * pins must belong to it (false otherwise). Chip select is a plain pin
+ * (port_pin_output). Callable from the second core. */
+bool port_spi_init(unsigned bus, uint32_t hz, unsigned sck, unsigned mosi, unsigned miso);
+/* n bytes each way; tx NULL sends zeros, rx NULL discards */
+void port_spi_xfer(unsigned bus, const uint8_t *tx, uint8_t *rx, size_t n);
+void port_spi_deinit(unsigned bus);         /* its pins back to inputs */
+
+/* ---- second core (the app lists CORE1 in USBNIC_APP_PORT_FEATURES) ----
+ * An app may run one function on the second core (a controller that needs
+ * a reply within microseconds). Flash cannot be written while it runs:
+ * the code it executes is read from flash. Rule: the app stops the second
+ * core before anything writes flash. It holds usbnic_set_busy() while the
+ * core runs (no flight-recorder write, no update start, no buy), and its
+ * shutdown() stops the core (before an update's first erase and before the
+ * snapshot that precedes every reboot). The port's flash writes refuse
+ * (return false) while the second core runs, as a last guard. */
+bool port_core1_start(void (*fn)(void));    /* false: no second core, or it already runs */
+void port_core1_stop(void);                 /* reset the second core: it stops at once */
+bool port_core1_running(void);
+
 /* ---- flash layout ----
  * Every port describes its flash as a fixed table, so later features (a
  * second image for web-UI updates in phase 6, the job store in phase 7) have

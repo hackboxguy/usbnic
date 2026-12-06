@@ -14,6 +14,9 @@
 # apps/<name>/app.cmake sets:
 #   USBNIC_APP_REQUIRES    list of capabilities the app needs
 #   USBNIC_APP_MIN_RAM_KB  minimum board RAM
+#   USBNIC_APP_PORT_FEATURES  optional port parts the app uses: SPI (port_spi_*),
+#                          CORE1 (port_core1_*); others are not linked (the rp2
+#                          second core's stack alone is 2 KB of RAM)
 #   USBNIC_APP_RAM_KB      the app's own static RAM budget (default 8), added to
 #                          the core's for the link-time check
 # and defines function(usbnic_app_configure target).
@@ -34,6 +37,7 @@ macro(usbnic_load_app name)
     endif ()
     unset(USBNIC_APP_REQUIRES)
     unset(USBNIC_APP_MIN_RAM_KB)
+    unset(USBNIC_APP_PORT_FEATURES)
     set(USBNIC_APP_RAM_KB 8)
     set(USBNIC_APP_DIR ${USBNIC_ROOT}/apps/${name})
     include(${USBNIC_ROOT}/apps/${name}/app.cmake)

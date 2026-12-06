@@ -55,6 +55,7 @@ Then open `http://probe.usb/` or `http://probe-xxxx.local/` (`xxxx`: the last 4 
 |---|---|
 | `probe` | diagnostics: link, names, throughput and CSRF self-tests, flight recorder; the regression reference |
 | `wsled` | WS2812 LEDs: colour, brightness and patterns from the page or `POST /api/action/wsled.set` (the board's LED, plus a strip on GP14 of the RP2040-Zero) |
+| `can` | CAN interface for the attached PC: slcan over TCP port 3333 (python-can `socket://`, SocketCAN through socat + slcand), the bus state on the page; MCP2515-compatible controller on SPI (rp2350-can, compile-only until the board is tested) |
 | `tapster` | touch-tip driver for touch-panel latency tests (from the tapster project): taps and trains from the page or `POST /api/action/tapster.repeat`, and its HID interface next to the network for the tapster host tool; RP2040-Zero |
 
 ## Boards
@@ -63,6 +64,7 @@ Then open `http://probe.usb/` or `http://probe-xxxx.local/` (`xxxx`: the last 4 
 |---|---|---|
 | `rp2040-zero` | RP2040 (Waveshare RP2040-Zero) | reference board |
 | `rp2350-nologo-usb` | RP2350A (USB-A stick, 4 MB flash) | reference board |
+| `rp2350-can` | RP2350A with an MCP2515-compatible CAN controller (XL2515, 16 MHz) and transceiver, 4 MB flash | builds; not yet tested on hardware |
 | STM32F411 "Black Pill" | STM32F411 | planned (phase 8) |
 
 A board is described by `boards/<name>/board.cmake` (port, chip, RAM/flash, capabilities) and `board.h`. An app lists the capabilities and RAM it needs in `apps/<name>/app.cmake`, and the build refuses combinations that cannot work.

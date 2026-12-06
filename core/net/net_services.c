@@ -11,6 +11,9 @@
 #include "logring.h"
 #include "net_glue.h"
 #include "net_services.h"
+#include "rx_hold.h"
+#include "tcp_service.h"
+#include "usbnic/http.h"
 #include "usbnic_config.h"
 #include "stats.h"
 
@@ -143,7 +146,30 @@ void net_services_init(void) {
         LOG("mdns: %s.local + _http._tcp:80", g_ids.hostname);
 }
 
+/* The safety net under rx_hold.h: whatever the cause, a device that cannot
+ * receive must not need a power cycle. While no receive buffer could be had
+ * for RX_RESCUE_MS on end (each try is a datagram the host sent and NCM
+ * offers again), release what connections hold: the raw TCP ones first,
+ * HTTP after another RX_RESCUE_MS, and so on in turn. Bursts empty the
+ * pool for milliseconds; the host gives up on its own queue after 5 s. */
+#define RX_RESCUE_MS 3000
+
+static void rx_rescue(void) {
+    static uint32_t step;
+    uint32_t ms = net_glue_rx_starved_ms();
+    if (!ms) { step = 0; return; }
+    if (ms < RX_RESCUE_MS * (step + 1)) return;
+    int pool = rx_hold_pool_free();
+    bool raw = (step++ & 1) == 0;
+    int n = raw ? tcp_services_abort_all("no receive buffer (rescue)")
+                : usbnic_http_abort_all("no receive buffer (rescue)");
+    g_stats.rx_rescues++;
+    LOG("net: no receive buffer for %u ms (pool %d free): %d %s connection(s) aborted",
+        (unsigned)ms, pool, n, raw ? "raw TCP" : "HTTP");
+}
+
 void net_services_task(void) {
+    rx_rescue();
     const uint8_t *mac = dhcp_entries[0].mac;
     if (memcmp(mac, last_lease_mac, 6) != 0) {
         memcpy(last_lease_mac, mac, 6);

@@ -13,6 +13,7 @@
 #include "core_api.h"
 #include "http_parse.h"
 #include "logring.h"
+#include "rx_hold.h"
 #include "stats.h"
 
 #define HTTP_MAX_CONN     5
@@ -460,7 +461,10 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
         return conn_close(c);                       /* peer closed */
     }
     c->idle = 0;
-    if (c->rx) pbuf_cat(c->rx, p); else c->rx = p;
+    if (!rx_hold_add(&c->rx, p)) {                 /* input held is bounded: rx_hold.h */
+        g_http_stats.held_refused++;
+        return ERR_MEM;                            /* lwIP keeps p and offers it again */
+    }
     return process(c);
 }
 
@@ -548,6 +552,27 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err) {
 }
 
 /* ---------------------------------------------------------------- API */
+
+int usbnic_http_abort_all(const char *why) {
+    int n = 0;
+    for (int i = 0; i < HTTP_MAX_CONN; i++) {
+        usbnic_req_t *c = &conns[i];
+        if (!c->pcb) continue;
+        LOG("http: %s %s aborted: %s", c->h.method == HTTP_M_POST ? "POST" : "GET",
+            c->head_fill ? c->h.path : "-", why);
+        post_abort(c);
+        struct tcp_pcb *pcb = c->pcb;
+        tcp_arg(pcb, NULL);
+        tcp_recv(pcb, NULL);
+        tcp_sent(pcb, NULL);
+        tcp_err(pcb, NULL);
+        tcp_poll(pcb, NULL, 0);
+        tcp_abort(pcb);
+        conn_free(c);
+        n++;
+    }
+    return n;
+}
 
 void usbnic_http_init(const http_guard_t *g, uint16_t port) {
     guard = g;

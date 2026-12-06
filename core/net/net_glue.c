@@ -128,6 +128,15 @@ void net_glue_init(void) {
     netif_set_up(&g_netif);
 }
 
+/* when receiving started to fail for want of a pool buffer (0: it does
+ * not); NCM offers the same datagram again on every renew, so any success
+ * clears it */
+static uint32_t rx_starved_at;
+
+uint32_t net_glue_rx_starved_ms(void) {
+    return rx_starved_at ? port_time_ms() - rx_starved_at : 0;
+}
+
 bool tud_network_recv_cb(const uint8_t *src, uint16_t size) {
     if (rx_frame) return false;          /* still busy: NCM retries on renew */
     rx_need_renew = true;
@@ -147,9 +156,11 @@ bool tud_network_recv_cb(const uint8_t *src, uint16_t size) {
     struct pbuf *p = pbuf_alloc(PBUF_RAW, size, PBUF_POOL);
     if (!p) {
         g_stats.pbuf_fail++;
+        if (!rx_starved_at) { rx_starved_at = port_time_ms(); if (!rx_starved_at) rx_starved_at = 1; }
         rx_need_renew = false;           /* NCM retries later; ECM/RNDIS re-arms itself */
         return false;
     }
+    rx_starved_at = 0;
     pbuf_take(p, src, size);
     rx_frame = p;
     return true;

@@ -33,7 +33,8 @@ typedef struct {
 /* the USB link went down: close every connection (services stay on) */
 void tcp_services_net_down(void);
 int tcp_services_count(void);
-void tcp_services_flush(void);       /* main loop, after the app's task: send what was queued */
+void tcp_services_flush(void);
+int tcp_services_abort_all(const char *why);   /* every connection, now; returns how many */       /* main loop, after the app's task: send what was queued */
 void tcp_service_info(int i, tcp_svc_info_t *out);
 
 #endif

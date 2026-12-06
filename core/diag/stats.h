@@ -5,6 +5,7 @@
 
 typedef struct {
     uint32_t rx_pkts, tx_pkts, tx_drops, rx_drops, pbuf_fail, ipv6_drops;
+    uint32_t rx_rescues;    /* receiving failed for RX_RESCUE_MS: connections aborted */
     uint32_t dhcp_leases;         /* total leases given */
     uint8_t  lease_active;        /* host holds a lease right now */
     uint32_t dns_q_total, dns_q_own, dns_q_other;

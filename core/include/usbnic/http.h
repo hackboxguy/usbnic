@@ -52,6 +52,7 @@ typedef struct {
 
 /* guard: Host allow-list + token for POST; kept by pointer */
 void usbnic_http_init(const http_guard_t *guard, uint16_t port);
+int usbnic_http_abort_all(const char *why);   /* core: every connection, now; returns how many */
 
 /* exact path, or a prefix if the registered path ends with '*' */
 void usbnic_http_get(const char *path, usbnic_get_fn fn);
@@ -87,7 +88,7 @@ typedef size_t (*usbnic_fill_fn)(usbnic_req_t *r, uint8_t *dst, size_t max, uint
 void usbnic_resp_stream(usbnic_req_t *r, int status, const char *ctype, uint32_t len, usbnic_fill_fn fill);
 
 /* counters for /api/info */
-typedef struct { uint32_t conns, conns_max, refused, evicted, reqs, host_reject, stalled, mem_waits; } usbnic_http_stats_t;
+typedef struct { uint32_t conns, conns_max, refused, evicted, reqs, host_reject, stalled, mem_waits, held_refused; } usbnic_http_stats_t;
 extern usbnic_http_stats_t g_http_stats;
 
 #endif /* USBNIC_HTTP_H */

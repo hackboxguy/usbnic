@@ -106,6 +106,7 @@ static void info_core(json_t *j) {
     json_u32(j, "tx_pkts", g_stats.tx_pkts);
     json_u32(j, "tx_drops", g_stats.tx_drops);
     json_u32(j, "pbuf_fail", g_stats.pbuf_fail);
+    json_u32(j, "rx_rescues", g_stats.rx_rescues);
     json_u32(j, "lwip_mem_used", lwip_stats.mem.used);
     json_u32(j, "lwip_mem_max", lwip_stats.mem.max);
     json_u32(j, "lwip_mem_avail", lwip_stats.mem.avail);
@@ -133,6 +134,7 @@ static void info_core(json_t *j) {
     json_u32(j, "http_refused", g_http_stats.refused);
     json_u32(j, "http_evicted", g_http_stats.evicted);   /* idle keep-alive closed for a new connection */
     json_u32(j, "http_host_reject", g_http_stats.host_reject);
+    json_u32(j, "http_held_refused", g_http_stats.held_refused);   /* a segment refused for now: input held at its limit */
     json_u32(j, "http_stalled", g_http_stats.stalled);
     json_u32(j, "http_mem_waits", g_http_stats.mem_waits);
     json_u32(j, "log_irq_drops", g_log_irq_drops);

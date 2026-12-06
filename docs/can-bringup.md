@@ -112,7 +112,7 @@ Connect CANH, CANL and GND to the second node (a USB-CAN adapter on a Linux PC i
 Notes from the first session, for the test scripts:
 
 - python-can's slcan opens the channel twice (`set_bitrate` ends with `O`/`L`, then `__init__` sends it again); the second answers BEL and the log says "slcan O refused: the bus is already open". Harmless; a Lawicel adapter answers the same.
-- `z`/`Z` acknowledges a frame entering the 256-frame send queue, not leaving on the bus; with the queue full the answer is BEL and the frame is dropped. python-can's `send()` ignores BEL, so a sender faster than the bus loses frames: pace it (or wait for the answers) at low bit rates.
+- `z`/`Z` acknowledges a frame entering the 256-frame send queue, not leaving on the bus. While the queue is full, input waits (TCP slows the sender down; `tx_full_holds` counts the waits), so a sender faster than the bus loses nothing. Only if the queue stays full for 200 ms (no acknowledgement, bus-off) are frames answered BEL and dropped, so `C` and `F` still get through; python-can's `send()` and slcand ignore BEL.
 - On the PC, read can0 while sending to it from the board: a CAN socket's default receive buffer holds only about 230 frames.
 
 ## 8. Normal mode, both directions
@@ -146,7 +146,7 @@ cansend slcan0 123#AABB
 
 Tear-down: kill socat first (the bus closes, slcan0 goes away), then slcand (`sudo kill`; it stays on the dead pty otherwise). Killing only slcand does not release anything: socat keeps the pty open, so slcan0, the connection and the open bus stay. After a reset of the board (power, update) the chain notices only at its next frame (socat ends on the reset); kill slcand, switch slcan on again and restart both.
 
-- Seen on the first board: slcand sends `C`, `S6`/`S8`, `O` (in one write) and frames; nothing is answered with BEL. Both ways at 500k and 1M, standard, extended and RTR frames arrive identical and in order; 60 s at 1M: into the PC the full bus (8253 frames/s), out of the PC 1842 frames/s, none lost either way. The second is our limit (each frame is answered on its own); the host chain alone moves about 46 000 frames/s.
+- Seen on the first board: slcand sends `C`, `S6`/`S8`, `O` (in one write) and frames; nothing is answered with BEL. Both ways at 500k and 1M, standard, extended and RTR frames arrive identical and in order; 60 s at 1M: into the PC the full bus (8254 frames/s), out of the PC 7738 frames/s with socat `nodelay` and 6172 without, none lost either way (the TX queue was full most of the time: input waited). The first firmware managed 1842 frames/s out of the PC (one segment per answer); the host chain alone moves about 46 000 frames/s.
 - Proves: the slcan dialect against slcand and can-utils, the tear-down, and the input limit under tiny segments (with socat `nodelay` the earlier firmware stopped receiving altogether).
 
 ## Afterwards

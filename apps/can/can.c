@@ -71,7 +71,7 @@ static struct {
     uint32_t bitrate;
     can_timing_t timing;
     bool controller_ok;
-    uint32_t opens, no_client, net_drops, malformed;
+    uint32_t opens, no_client, net_drops, malformed, tx_full_holds;
     uint32_t last_loops, loops_ms, last_tx, tx_ms;
     bool tx_stalled;
     const char *last_close;
@@ -83,7 +83,14 @@ static struct {
     slcan_lines_t lines;
     bool ts;
     uint8_t flags;                       /* F: sticky until read */
+    uint32_t full_since;                 /* TX queue full since (ms, 0: it is not) */
 } S;
+
+/* While the TX queue is full, input waits (TCP slows the client down: slcand
+ * and python-can ignore BEL, so a refused frame would be lost). Full this
+ * long on end means the bus does not take frames (no ACK, bus-off): then
+ * frames are answered BEL again, so C, F and the rest still get through. */
+#define SL_FULL_HOLD_MS 200
 
 static void cs(bool high) { port_pins_write(1u << USBNIC_CAN_CS, high ? 1u << USBNIC_CAN_CS : 0); }
 
@@ -283,6 +290,13 @@ static size_t sl_recv(usbnic_tcp_conn_t *c, const void *p, size_t len) {
     size_t done = 0;
     while (done < len) {
         if (usbnic_tcp_send_space(c) < 8) break;      /* room for any reply first */
+        if (A.mode != BUS_CLOSED && can_ring_count(&txq) >= CAN_RING_SIZE) {
+            uint32_t now = port_time_ms();
+            if (!S.full_since) { S.full_since = now ? now : 1; A.tx_full_holds++; }
+            if (now - S.full_since < SL_FULL_HOLD_MS) break;   /* resumed from task() */
+        } else {
+            S.full_since = 0;
+        }
         size_t used, n;
         const char *line;
         int r = slcan_feed(&S.lines, (const uint8_t *)p + done, len - done, &used, &line, &n);
@@ -492,6 +506,7 @@ static void can_info(json_t *j) {
     json_u32(j, "overflow_network", A.net_drops);
     json_u32(j, "no_client", A.no_client);
     json_u32(j, "malformed", A.malformed);
+    json_u32(j, "tx_full_holds", A.tx_full_holds);   /* input waited for the TX queue */
     json_str(j, "error_state", open ? error_state(&st) : NULL);
     json_u32(j, "tec", st.tec);
     json_u32(j, "rec", st.rec);

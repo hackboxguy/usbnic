@@ -108,8 +108,18 @@ static void spi_delay(void *ctx, uint32_t us) {
 
 /* ---- core 1: owns the controller while the bus is open ---- */
 
+#ifdef CAN_EXP_RXDIAG
+static volatile uint32_t exp_pass_max, exp_pass_n200;   /* longest pass (us), passes over 200 us */
+static volatile uint32_t exp_plain_max, exp_plain_n200;  /* the same for passes without the status read */
+static bool exp_status_pass;
+#endif
+
 static void core1_main(void) {
     uint32_t next_status = port_time_us();
+#ifdef CAN_EXP_RXDIAG
+    uint32_t exp_t = port_time_us();
+    exp_pass_max = exp_pass_n200 = exp_plain_max = exp_plain_n200 = 0;
+#endif
     while (!K.stop) {
         can_frame_t f;
         /* up to 4 frames per pass; INT is low while a frame waits (the
@@ -126,6 +136,9 @@ static void core1_main(void) {
         uint32_t now = port_time_us();
         if ((int32_t)(now - next_status) >= 0) {
             next_status = now + STATUS_US;
+#ifdef CAN_EXP_RXDIAG
+            exp_status_pass = true;
+#endif
             /* INT check (bring-up): the pin against the receive flags,
              * the pin read before and after, so an arrival in between
              * does not count */
@@ -147,6 +160,17 @@ static void core1_main(void) {
             K.seq++;
         }
         K.loops++;
+#ifdef CAN_EXP_RXDIAG
+        uint32_t exp_now = port_time_us(), d = exp_now - exp_t;
+        exp_t = exp_now;
+        if (d > exp_pass_max) exp_pass_max = d;
+        if (d > 200) exp_pass_n200++;
+        if (!exp_status_pass) {
+            if (d > exp_plain_max) exp_plain_max = d;
+            if (d > 200) exp_plain_n200++;
+        }
+        exp_status_pass = false;
+#endif
     }
     K.stopped = true;
     for (;;) {}                          /* core 0 resets this core */
@@ -216,6 +240,12 @@ static void bus_close(const char *why) {
     LOG("can: bus closed (%s): %lu received, %lu sent, %u not sent, overflow controller %lu ring %lu, TEC %u REC %u",
         why, (unsigned long)K.rx, (unsigned long)K.tx, (unsigned)(can_ring_count(&txq) + p),
         (unsigned long)st.rx_overflow, (unsigned long)rxq.full, st.tec, st.rec);
+#ifdef CAN_EXP_RXDIAG
+    LOG("can: exp rxdiag: RX0OVR %lu RX1OVR %lu, core 1 pass max %lu us (over 200 us %lu); without status read max %lu us (over 200 us %lu)",
+        (unsigned long)M.ovr0, (unsigned long)M.ovr1, (unsigned long)exp_pass_max, (unsigned long)exp_pass_n200,
+        (unsigned long)exp_plain_max, (unsigned long)exp_plain_n200);
+    M.ovr0 = M.ovr1 = 0;
+#endif
     A.mode = BUS_CLOSED;
     A.last_close = why;
     can_ring_init(&txq);

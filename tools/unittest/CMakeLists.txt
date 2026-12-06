@@ -94,3 +94,12 @@ add_test(NAME fwtool_testfw COMMAND ${PYTHON3} -I ${FWTOOL} testfw ${CMAKE_CURRE
 set_tests_properties(fwtool_testfw PROPERTIES FIXTURES_SETUP testfw)
 add_test(NAME test_fw_header COMMAND test_fw_header ${CMAKE_CURRENT_BINARY_DIR}/test.fw)
 set_tests_properties(test_fw_header PROPERTIES FIXTURES_REQUIRED testfw)
+
+# core/net/rx_hold.c with lwIP's own pbuf and pool code (the firmware's lwipopts.h)
+set(LWIPSRC ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/lwip/src)
+set(LWIP_HOST ${LWIPSRC}/core/pbuf.c ${LWIPSRC}/core/memp.c ${LWIPSRC}/core/mem.c
+    ${LWIPSRC}/core/def.c ${LWIPSRC}/core/stats.c)
+set_source_files_properties(${LWIP_HOST} PROPERTIES COMPILE_OPTIONS "-w")
+usbnic_unittest(test_rx_hold test_rx_hold.c ${CORE}/net/rx_hold.c ${LWIP_HOST})
+target_include_directories(test_rx_hold BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub_lwip)
+target_include_directories(test_rx_hold PRIVATE ${CORE}/net ${LWIPSRC}/include)

@@ -54,6 +54,9 @@ typedef struct {
     can_frame_t held;           /* RXB1's frame, read right after RXB0's */
     bool has_held;
     uint32_t rx_overflow;
+#ifdef CAN_EXP_RXDIAG
+    uint32_t ovr0, ovr1;        /* exp: RX0OVR, RX1OVR seen separately */
+#endif
     uint8_t probe[3];           /* mcp_reset(): CANSTAT, CNF1 after 0x55, after 0xAA */
 } mcp_t;
 

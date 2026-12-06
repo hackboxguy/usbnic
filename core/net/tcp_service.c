@@ -84,7 +84,16 @@ static void conn_end(usbnic_tcp_conn_t *c, const char *why, bool abort) {
     struct tcp_pcb *pcb = c->pcb;
     bool told = c->passed;
     if (pcb) {
-        if (!abort) stage_push(c);                  /* what the app sent before closing */
+        /* what the app sent before closing; if lwIP cannot take it now
+         * (send buffer full until ACKs come) it is dropped and counted:
+         * waiting would need a closing state, and the closes so far
+         * (malformed input, service off, peer or link gone) do not need
+         * their last answer delivered */
+        if (!abort && c->staged && !stage_push(c)) {
+            s->st.close_unsent++;
+            LOG("tcp: %s:%u closing: %u staged bytes not sent (send buffer full)",
+                s->name, s->port, (unsigned)c->staged);
+        }
         if (c->rx) tcp_recved(pcb, c->rx->tot_len);     /* see http_server.c conn_close() */
         tcp_arg(pcb, NULL);
         tcp_recv(pcb, NULL);

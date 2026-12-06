@@ -163,6 +163,10 @@ void mcp_status(mcp_t *m, mcp_status_t *s) {
     s->eflg = rd(m, MCP_EFLG);
     if (s->eflg & (MCP_EFLG_RX0OVR | MCP_EFLG_RX1OVR)) {
         m->rx_overflow += !!(s->eflg & MCP_EFLG_RX0OVR) + !!(s->eflg & MCP_EFLG_RX1OVR);
+#ifdef CAN_EXP_RXDIAG
+        m->ovr0 += !!(s->eflg & MCP_EFLG_RX0OVR);
+        m->ovr1 += !!(s->eflg & MCP_EFLG_RX1OVR);
+#endif
         bitmod(m, MCP_EFLG, MCP_EFLG_RX0OVR | MCP_EFLG_RX1OVR, 0);
     }
     s->rx_overflow = m->rx_overflow;

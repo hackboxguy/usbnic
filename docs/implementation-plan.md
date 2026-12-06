@@ -1,6 +1,6 @@
 # usbnic: implementation plan
 
-Status: revision 10, 2026-12-05. Review findings accepted by the owner are merged in (see §12).
+Status: revision 11, 2026-12-06. Review findings accepted by the owner are merged in (see §12).
 Scope: turn the working `usbnic-probe` prototype (RP2040/RP2350) into a generic repository. It builds several apps (probe, wsled, jtag, multitool, can, …) for several boards (RP2040, RP2350, STM32, later perhaps SAMD) from one shared core.
 
 ---
@@ -590,3 +590,11 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - **Next: firmware update from the web UI** (the work described as phase 6), before the streaming channel. Design first, then RP2350, then RP2040; the acceptance list of phase 6 stands.
 - **After it: the `can` app** (the work described as phase 9), first on the Waveshare RP2350-CAN board, which the owner has for testing. The board's CAN controller sits on SPI, which matches the phase 9 rule for rp2 (an external controller, no PIO CAN). The parts of the streaming channel that `can` needs (a raw TCP service for slcan, a live view) are built with it.
 - Phases 3 to 5, 7 and 8 keep their content and follow afterwards; their numbers are no longer the order.
+
+**Revision 11 (2026-12-06)**, firmware update built.
+
+- Firmware update from the System page works on both chips: RP2350 with the boot ROM's A/B partitions, RP2040 with a small boot stage and images linked for both slots. Details and the table of what was verified on hardware are in `architecture.md`.
+- Tested on Linux: updates in both directions and across apps, refusals, revert after 120 s without a host, fault injection at each step, and 327 scripted power cuts on the two chips with no board left unbootable.
+- Open for acceptance: the run on Windows (home and managed PC), and touches on the bench panel after the tapster dongle's update.
+- Known limits, accepted: RP2040 does not checksum a bought image at boot; on RP2350 a power cut during the ROM's buy loses the new image (the previous one keeps running).
+- Next: the `can` app on the Waveshare RP2350-CAN board (MCP2515-compatible controller on SPI, classic CAN), with our own driver.

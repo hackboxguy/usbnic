@@ -90,6 +90,7 @@ int main(void) {
     blackbox_init();
     LOG("boot: session %lu, reset reason %s, fw %s %s", (unsigned long)g_bb_session,
         g_ids.reset_reason, PROBE_VARIANT_STR, usbnic_id);   /* keeps usbnic_id in the image */
+    if (*port_reset_detail()) LOG("boot: %s", port_reset_detail());
     fwupd_boot();                       /* the last firmware update: finish or report it */
     led_init();                         /* 0.9 s R/G/B self-test */
 

@@ -91,6 +91,26 @@ const char *port_reset_reason(void) {
                      : "reset (requested)";
     return reset_reason;
 }
+#if PICO_RP2350
+#include "hardware/structs/powman.h"
+#endif
+const char *port_reset_detail(void) {
+#if PICO_RP2350
+    /* tells a brown-out (BOR) or the RUN pin from a plain power-on (POR),
+     * which port_reset_reason() reports alike */
+    static char s[80];
+    uint32_t r = powman_hw->chip_reset;
+    snprintf(s, sizeof s, "chip_reset 0x%08lx%s%s%s%s%s", (unsigned long)r,
+             r & POWMAN_CHIP_RESET_HAD_POR_BITS ? " POR" : "",
+             r & POWMAN_CHIP_RESET_HAD_BOR_BITS ? " BOR (brown-out)" : "",
+             r & POWMAN_CHIP_RESET_HAD_RUN_LOW_BITS ? " RUN-low" : "",
+             r & POWMAN_CHIP_RESET_HAD_GLITCH_DETECT_BITS ? " glitch" : "",
+             r & POWMAN_CHIP_RESET_HAD_RESCUE_BITS ? " rescue" : "");
+    return s;
+#else
+    return "";
+#endif
+}
 void port_watchdog_start(uint32_t timeout_ms) {
     port_reset_reason();
     watchdog_enable(timeout_ms, true);

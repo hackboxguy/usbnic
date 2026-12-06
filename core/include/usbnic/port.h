@@ -39,6 +39,9 @@ uint32_t port_random32(void);               /* hardware entropy, best effort */
 void        port_watchdog_start(uint32_t timeout_ms);
 void        port_watchdog_feed(void);
 const char *port_reset_reason(void);        /* "power-on/run", "watchdog" (timeout), "reset (requested)" */
+/* what the chip itself recorded about the last reset, for the boot log
+ * (RP2350: POWMAN CHIP_RESET, e.g. "chip_reset 0x00010000 POR"); "" if none */
+const char *port_reset_detail(void);
 /* two words that survive a watchdog reset (not power-on): the firmware
  * update's boot check marks itself there, so a hang in it is seen next boot */
 uint32_t    port_boot_mark(int i);          /* i: 0 or 1 */

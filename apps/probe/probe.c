@@ -22,6 +22,7 @@
 #include "logring.h"
 #include "stats.h"
 #include "usbnic/app.h"
+#include "usbnic/tcp.h"
 
 #define SOURCE_MAX_KB   4096
 #define SINK_MAX_BYTES  (16u * 1024 * 1024)
@@ -264,6 +265,50 @@ static const usbnic_action_t act_wait = {
     .start = wait_start, .cancel = wait_cancel,
 };
 
+/* ---- raw TCP echo service (port 7): the test service for usbnic/tcp.h ----
+ * Echoes what it receives, taking only what it can send back at once: a
+ * client that writes without reading fills the send buffer, the service
+ * stops taking data and the TCP window closes (backpressure both ways).
+ * Off after every boot; the action probe.echo turns it on or off. */
+
+#define ECHO_PORT 7
+static int echo_svc = -1;
+static struct { uint32_t conns, bytes; } E;
+
+static void echo_accept(usbnic_tcp_conn_t *c) { (void)c; E.conns++; }
+
+static size_t echo_recv(usbnic_tcp_conn_t *c, const void *p, size_t len) {
+    size_t n = usbnic_tcp_send(c, p, len);
+    E.bytes += n;
+    return n;
+}
+
+static void echo_writable(usbnic_tcp_conn_t *c) { usbnic_tcp_recv_resume(c); }
+
+static const usbnic_tcp_ops_t echo_ops = {
+    .accept = echo_accept, .recv = echo_recv, .writable = echo_writable,
+};
+
+static int echo_start(const usbnic_job_t *job) {
+    char v[4];
+    if (usbnic_job_param(job, "on", v, sizeof v) <= 0 || (strcmp(v, "0") && strcmp(v, "1"))) {
+        usbnic_action_why("on=1 or on=0");
+        return 400;
+    }
+    bool on = v[0] == '1';
+    if (!usbnic_tcp_enable(echo_svc, on)) {
+        usbnic_action_why("could not listen");
+        return 500;
+    }
+    usbnic_action_done(true, on ? "echo service on (TCP port 7)" : "echo service off");
+    return 0;
+}
+
+static const usbnic_action_t act_echo = {
+    .id = "probe.echo", .title = "Raw TCP echo service on port 7 (on=1/0)",
+    .start = echo_start,
+};
+
 /* ---- the app ---- */
 
 extern const usbnic_file_t probe_files[];
@@ -275,6 +320,8 @@ static void probe_init(void) {
     usbnic_http_post("/api/sink", &sink_ops, SINK_MAX_BYTES);
     usbnic_action_register(&act_consume);
     usbnic_action_register(&act_wait);
+    usbnic_action_register(&act_echo);
+    echo_svc = usbnic_tcp_service("echo", ECHO_PORT, &echo_ops);
 }
 
 static void probe_task(void) {
@@ -288,6 +335,9 @@ static void probe_info(json_t *j) {
     json_u32(j, "sink_aborts", P.sink_aborts);
     json_u32(j, "consume_runs", P.consume_runs);
     json_u32(j, "wait_runs", P.wait_runs);
+    json_bool(j, "echo_on", usbnic_tcp_enabled(echo_svc));
+    json_u32(j, "echo_conns", E.conns);
+    json_u32(j, "echo_bytes", E.bytes);
 }
 
 const usbnic_app_t usbnic_app = {

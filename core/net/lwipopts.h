@@ -11,7 +11,7 @@
 #define MEM_SIZE                     (20 * 1024)
 #define MEMP_NUM_TCP_SEG             32
 #define MEMP_NUM_TCP_PCB             8
-#define MEMP_NUM_TCP_PCB_LISTEN      2
+#define MEMP_NUM_TCP_PCB_LISTEN      3   /* HTTP + up to two raw TCP services */
 #define MEMP_NUM_UDP_PCB             6
 #define MEMP_NUM_SYS_TIMEOUT         (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 8)
 #define PBUF_POOL_SIZE               8

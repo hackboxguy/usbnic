@@ -27,6 +27,9 @@ target_include_directories(test_dns PRIVATE ${CORE}/net)
 usbnic_unittest(test_http_guard test_http_guard.c ${CORE}/http/http_guard.c)
 target_include_directories(test_http_guard PRIVATE ${CORE}/http)
 
+usbnic_unittest(test_tcp_guard test_tcp_guard.c ${CORE}/net/tcp_guard.c)
+target_include_directories(test_tcp_guard PRIVATE ${CORE}/net)
+
 usbnic_unittest(test_ntb test_ntb.c ${CORE}/usb/ntb_validate.c)
 # stub first: its tusb_config.h must win over the firmware one in core/usb
 target_include_directories(test_ntb BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/stub)

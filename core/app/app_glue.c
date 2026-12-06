@@ -3,6 +3,7 @@
 #include "core_api.h"
 #include "logring.h"
 #include "stats.h"
+#include "tcp_service.h"
 #include "tusb.h"
 #include "usbnic/app.h"
 
@@ -24,7 +25,10 @@ bool usbnic_app_busy(void) { return busy; }
 /* The one place for the job/link policy (usbnic/app.h): until phase 7,
  * leaving LINK_UP or above cancels the running job. */
 static void jobs_on_net(usbnic_net_state_t from, usbnic_net_state_t to) {
-    if (from >= USBNIC_NET_LINK_UP && to < USBNIC_NET_LINK_UP) action_abort_job("USB link down");
+    if (from >= USBNIC_NET_LINK_UP && to < USBNIC_NET_LINK_UP) {
+        action_abort_job("USB link down");
+        tcp_services_net_down();                    /* raw TCP connections too (services stay on) */
+    }
 }
 
 static usbnic_net_state_t compute(void) {

@@ -28,6 +28,7 @@
 #include "logring.h"
 #include "net_glue.h"
 #include "stats.h"
+#include "tcp_service.h"
 #include "usbnic/app.h"
 #include "usbnic/port.h"
 #include "usbnic_config.h"
@@ -136,6 +137,25 @@ static void info_core(json_t *j) {
     json_u32(j, "http_mem_waits", g_http_stats.mem_waits);
     json_u32(j, "log_irq_drops", g_log_irq_drops);
     json_bool(j, "app_busy", usbnic_app_busy());
+    json_arr(j, "tcp");                         /* raw TCP services (usbnic/tcp.h) */
+    for (int i = 0; i < tcp_services_count(); i++) {
+        tcp_svc_info_t t;
+        tcp_service_info(i, &t);
+        json_obj(j, NULL);
+        json_str(j, "name", t.name);
+        json_u32(j, "port", t.port);
+        json_bool(j, "on", t.on);
+        json_bool(j, "connected", t.connected);
+        json_u32(j, "accepted", t.st.accepted);
+        json_u32(j, "refused_peer", t.st.refused_peer);
+        json_u32(j, "refused_busy", t.st.refused_busy);
+        json_u32(j, "http_rejected", t.st.http_rejected);
+        json_u32(j, "undecided", t.st.undecided);
+        json_u32(j, "rx", t.st.rx);
+        json_u32(j, "tx", t.st.tx);
+        json_obj_end(j);
+    }
+    json_arr_end(j);
 }
 
 static void get_info(usbnic_req_t *r) {

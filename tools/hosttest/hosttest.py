@@ -1104,6 +1104,199 @@ def test_actions(rep, ip, token):
     rep.check("next job starts after the abort", s == 200 and json.loads(b).get("state") == "done", f"{s} {b[:60]!r}")
 
 
+ECHO_PORT = 7
+
+
+def tcp_svc(ip, name):
+    return next((t for t in get_info(ip).get("tcp", []) if t["name"] == name), None)
+
+
+def echo_set(ip, token, on):
+    s, _, b = req(ip, "POST", f"/api/action/probe.echo?on={1 if on else 0}", headers={TOKEN_HEADER: token})
+    return s, b
+
+
+def tcp_connect(ip, port, rcvbuf=None, sndbuf=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if rcvbuf:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    if sndbuf:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+    s.settimeout(3)
+    s.connect((ip, port))
+    return s
+
+
+def tcp_read_until_closed(s, limit=2.0):
+    """bytes read until the peer closes or resets ("" and True), or until
+    limit s pass (data and False)"""
+    s.settimeout(limit)
+    got = b""
+    try:
+        while True:
+            b = s.recv(4096)
+            if not b:
+                return got, True
+            got += b
+    except (ConnectionResetError, BrokenPipeError):
+        return got, True
+    except socket.timeout:
+        return got, False
+
+
+def test_tcp_service(rep, ip, token):
+    """Raw TCP service (usbnic/tcp.h) through probe's echo service on port 7:
+    off after boot, on/off by action, one connection, HTTP-looking
+    connections closed before the app sees a byte, backpressure, close
+    when turned off. (The leasing-host rule needs a second host on the
+    link: not tested here.)"""
+    rep.section("raw TCP service (probe echo, port 7)")
+    t0 = tcp_svc(ip, "echo")
+    if t0 is None:
+        print("  SKIP  no echo service in /api/info (older firmware)")
+        return
+    echo_set(ip, token, False)
+    try:
+        tcp_connect(ip, ECHO_PORT).close()
+        refused = False
+    except (ConnectionRefusedError, ConnectionResetError):
+        refused = True
+    except OSError as e:
+        refused = f"other: {e}"
+    rep.check("off (the state after boot): a connection is refused", refused is True, str(refused))
+    s, b = echo_set(ip, token, True)
+    t1 = tcp_svc(ip, "echo")
+    rep.check("POST /api/action/probe.echo?on=1 turns it on (/api/info tcp[].on)", s == 200 and t1["on"], f"{s} {b[:80]!r}")
+    s, _, _ = req(ip, "POST", "/api/action/probe.echo?on=1")
+    rep.check("turning it on without the token -> 403", s == 403, str(s))
+
+    try:
+        c = tcp_connect(ip, ECHO_PORT)
+        c.sendall(b"hello raw tcp\n")
+        c.settimeout(2)
+        got = b""
+        while len(got) < 14:
+            got += c.recv(64)
+        rep.check("echo: what is sent comes back", got == b"hello raw tcp\n", repr(got))
+        before = tcp_svc(ip, "echo")
+        c2 = tcp_connect(ip, ECHO_PORT)
+        c2.sendall(b"second\n")
+        data2, closed2 = tcp_read_until_closed(c2)
+        c2.close()
+        after = tcp_svc(ip, "echo")
+        rep.check("a second connection while one is open: reset, nothing echoed",
+                  closed2 and not data2 and after["refused_busy"] == before["refused_busy"] + 1,
+                  f"closed {closed2}, got {data2!r}, refused_busy +{after['refused_busy'] - before['refused_busy']}")
+        c.sendall(b"still here\n")
+        got = c.recv(64)
+        rep.check("the first connection keeps working", got == b"still here\n", repr(got))
+        c.close()
+    except OSError as e:
+        rep.check("echo connection", False, str(e))
+
+    for label, parts in (("a browser-style POST", [b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nt1232AABB\r"]),
+                         ("GET in one piece", [b"GET / HTTP/1.1\r\n\r\n"]),
+                         ("POST split after two bytes", [b"PO", b"ST / HTTP/1.1\r\n\r\nC\r"]),
+                         ("lower-case options", [b"options * HTTP/1.1\r\n\r\n"])):
+        before, info0 = tcp_svc(ip, "echo"), get_info(ip)
+        try:
+            c = tcp_connect(ip, ECHO_PORT)
+            for p in parts:
+                c.sendall(p)
+                time.sleep(0.3)
+            data, closed = tcp_read_until_closed(c)
+            c.close()
+        except OSError as e:
+            data, closed = b"", f"error {e}"
+        after, info1 = tcp_svc(ip, "echo"), get_info(ip)
+        rep.check(f"{label}: closed before the app sees a byte (nothing echoed, app byte count unchanged)",
+                  closed is True and not data and after["http_rejected"] == before["http_rejected"] + 1
+                  and after["accepted"] == before["accepted"]
+                  and info1["app"]["echo_bytes"] == info0["app"]["echo_bytes"],
+                  f"closed {closed}, got {data!r}, http_rejected +{after['http_rejected'] - before['http_rejected']}")
+
+    try:
+        c = tcp_connect(ip, ECHO_PORT)
+        c.sendall(b"PING\n")
+        c.settimeout(2)
+        got = c.recv(64)
+        c.close()
+        rep.check("a line that only starts like a method (PING) is passed on", got == b"PING\n", repr(got))
+    except OSError as e:
+        rep.check("PING echoed", False, str(e))
+
+    before = tcp_svc(ip, "echo")
+    try:
+        c = tcp_connect(ip, ECHO_PORT)
+        c.sendall(b"P")
+        data, closed = tcp_read_until_closed(c, 4.0)
+        c.close()
+    except OSError as e:
+        data, closed = b"", f"error {e}"
+    after = tcp_svc(ip, "echo")
+    rep.check("a connection still ambiguous after ~2 s (\"P\") is closed, nothing passed on",
+              closed is True and not data and after["undecided"] == before["undecided"] + 1, f"closed {closed}")
+
+    # backpressure: small buffers on this side; a writer that does not read stalls
+    try:
+        c = tcp_connect(ip, ECHO_PORT, rcvbuf=4096, sndbuf=4096)
+        c.setblocking(False)
+        blob = pattern(1024 * 1024)
+        sent, t_last = 0, time.time()
+        while time.time() - t_last < 1.0 and sent < len(blob):
+            try:
+                n = c.send(blob[sent:sent + 4096])
+                sent += n
+                t_last = time.time()
+            except BlockingIOError:
+                time.sleep(0.01)
+        stalled_at = sent
+        rep.check("a client that writes without reading stalls (the device holds its window closed)",
+                  stalled_at < 256 * 1024, f"stalled after {stalled_at} bytes")
+        got = bytearray()
+        t0 = time.time()
+        while len(got) < len(blob) and time.time() - t0 < 30:
+            if sent < len(blob):
+                try:
+                    sent += c.send(blob[sent:sent + 4096])
+                except BlockingIOError:
+                    pass
+            try:
+                b = c.recv(65536)
+                if not b:
+                    break
+                got += b
+            except BlockingIOError:
+                time.sleep(0.001)
+        dt = time.time() - t0
+        c.close()
+        rep.check("then reading: 1 MB echoed complete and in order",
+                  bytes(got) == blob, f"{len(got)} of {len(blob)} bytes in {dt:.1f} s "
+                  f"({len(got) / dt / 1024:.0f} KB/s each way)")
+    except OSError as e:
+        rep.check("backpressure run", False, str(e))
+
+    try:
+        c = tcp_connect(ip, ECHO_PORT)
+        c.sendall(b"x")
+        c.recv(8)
+        s, b = echo_set(ip, token, False)
+        data, closed = tcp_read_until_closed(c)
+        c.close()
+        try:
+            tcp_connect(ip, ECHO_PORT).close()
+            refused = False
+        except (ConnectionRefusedError, ConnectionResetError):
+            refused = True
+        rep.check("turned off: the open connection is closed, new ones refused",
+                  s == 200 and closed is True and refused is True and not tcp_svc(ip, "echo")["on"],
+                  f"{s}, closed {closed}, refused {refused}")
+    except OSError as e:
+        rep.check("turn off", False, str(e))
+    finally:
+        echo_set(ip, token, False)
+
+
 def test_http_stall(rep, ip, token):
     """A client that stops mid-POST or never reads its response must not keep
     a connection slot (or the one-upload lock) forever."""
@@ -1614,6 +1807,7 @@ def checks():
         if token and own_server(a.ip) and "api" in info:
             if app == "probe":
                 test_actions(rep, a.ip, token)
+                test_tcp_service(rep, a.ip, token)
             elif app == "wsled":
                 test_wsled(rep, a.ip, token)
             elif app == "tapster":

@@ -83,6 +83,7 @@ void tud_resume_cb(void) {
 
 int main(void) {
     if (usbnic_app.early_init) usbnic_app.early_init();   /* safe pin state first */
+    port_watchdog_start(8000);          /* a hang during start-up resets (the update check: 4 s) */
     port_init();
     logring_init();
     probe_ids_init();

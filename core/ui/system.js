@@ -161,9 +161,18 @@
     const a = $('fwafter');
     a.textContent = '';
     if (appChanged) {
-      const b = el('button', 'Reload this page', 'btn small');
+      /* the header, the names and the app's page belong to the old app: reload */
+      const b = el('button', 'Reload now', 'btn small');
+      const note = el('span', '', 'hint');
       b.addEventListener('click', () => location.reload());
       a.appendChild(b);
+      a.appendChild(note);
+      let n = 5;
+      const tick = () => {
+        note.textContent = 'The app changed: this page reloads in ' + n + ' s.';
+        if (n-- <= 0) location.reload(); else setTimeout(tick, 1000);
+      };
+      tick();
     }
     showFw();
   }

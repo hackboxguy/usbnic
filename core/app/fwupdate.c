@@ -42,6 +42,24 @@
 #include "usbnic_version.h"
 
 #define TRIAL_WINDOW_MS 120000u
+
+/* Fault injection for the phase 6 step 4 tests (experiment builds only:
+ * make exp EXP_DEFS="USBNIC_FW_FAULT=n"). At point n the image resets at
+ * once, as a power cut would leave flash: no further slot or record write
+ * (the flight-recorder snapshot goes to its own region). With
+ * USBNIC_FW_FAULT_HANG=1 it hangs there instead. */
+#ifdef USBNIC_FW_FAULT
+#ifdef USBNIC_FW_FAULT_HANG         /* hang instead of resetting: the boot check's guard must catch it */
+#define FAULT(n, what) do { if (USBNIC_FW_FAULT == (n)) { \
+    LOG("fw: FAULT %d (%s): hanging now", (n), (what)); blackbox_snapshot_now(); for (;;) {} } } while (0)
+#else
+#define FAULT(n, what) do { if (USBNIC_FW_FAULT == (n)) { \
+    LOG("fw: FAULT %d (%s): reset now", (n), (what)); blackbox_snapshot_now(); port_boot_mark_set(0, 0); \
+    port_reboot(); } } while (0)
+#endif
+#else
+#define FAULT(n, what) do { } while (0)
+#endif
 #define SECTOR          4096u
 #define PAGE            256u
 
@@ -138,6 +156,7 @@ static bool rec_write(fwrec_t *r) {
     r->seq = rec_valid ? rec.seq + 1 : 1;
     r->session = g_bb_session;
     r->check = rec_check(r);
+    port_boot_mark_set(1, port_boot_mark(1) * 100 + 50);       /* boot check: step 50 inside the caller's */
     fwrec_t back;
     if (!port_flash_program(rec_off(s, i), r, sizeof *r) || !port_flash_read(rec_off(s, i), &back, sizeof back) ||
         memcmp(&back, r, sizeof back) != 0) {
@@ -179,7 +198,10 @@ static uint32_t slot_off(int s) {
 
 /* the slot holds no bootable image after this (checked) */
 static bool slot_kill(int s) {
-    if (port_flash_erase(slot_off(s), SECTOR) && port_fw_slot_state(s) == PORT_FW_EMPTY) return true;
+    port_boot_mark_set(1, port_boot_mark(1) * 100 + 40);       /* boot check: step 40 inside the caller's */
+    bool ok = port_flash_erase(slot_off(s), SECTOR);
+    port_boot_mark_set(1, port_boot_mark(1) + 1);
+    if (ok && port_fw_slot_state(s) == PORT_FW_EMPTY) return true;
     LOG("fw: erasing slot %c failed", slot_name(s));
     return false;
 }
@@ -190,16 +212,52 @@ static bool trial, bought;
 static uint32_t trial_start_ms;
 static bool host_seen;                              /* a request from the leasing host */
 
+/* The boot check runs before the main loop, so it guards itself: a 4 s
+ * watchdog, and a mark (with the step reached) that survives the watchdog
+ * reset. After two hung boots in a row the check is skipped, so the board
+ * comes up on USB (with the reason in the log) instead of resetting forever. */
+#define MARK_MAGIC 0x46570000u              /* "FW" | hung boots so far */
+#define STEP(n) port_boot_mark_set(1, (n))
+
+static void boot_check(void);
+static uint32_t boot_mark;                  /* this boot's mark, while the check runs */
+
 void fwupd_boot(void) {
+    uint32_t m = port_boot_mark(0), at = port_boot_mark(1);
+    unsigned hung = (m & 0xffff0000u) == MARK_MAGIC ? (unsigned)(m & 0xffffu) : 0;
+    if (hung)
+        LOG("fw: the update check hung on the last %u boot(s), at step %lu (watchdog reset)", hung,
+            (unsigned long)at);
+    if (hung >= 2) {
+        LOG("fw: update check skipped on this boot; the update record is left as it is");
+        port_boot_mark_set(0, 0);
+        return;
+    }
+    boot_mark = MARK_MAGIC | (hung + 1);
+    port_boot_mark_set(0, boot_mark);
+    STEP(0);
+    port_watchdog_start(4000);
+    boot_check();
+    port_boot_mark_set(0, 0);
+}
+
+static void boot_check(void) {
     const port_flash_layout_t *l = port_flash_layout();
     running = port_fw_running();
     supported = running >= 0 && l->fwrec.size >= 2 * SECTOR && l->erase_size == SECTOR;
     if (!supported) return;
+    STEP(1);
     rec_load();
+    STEP(2);
     int other = running ^ 1;
+    LOG("fw: booted from slot %c (ROM flags 0x%02lx), slot %c: %s", slot_name(running),
+        (unsigned long)port_fw_boot_flags(), slot_name(other),
+        (const char *const[]){"empty", "trial image", "bought image"}[port_fw_slot_state(other)]);
+    STEP(3);
     if (port_fw_on_trial()) {
         trial = true;
         trial_start_ms = port_time_ms();
+        FAULT(6, "crash at the start of a trial");
         LOG("fw: on trial in slot %c: needs USB, a lease and a request from the host within %u s",
             slot_name(running), TRIAL_WINDOW_MS / 1000);
         if (!rec_valid || rec.state != REC_TRIAL || rec.target != running) {
@@ -223,6 +281,7 @@ void fwupd_boot(void) {
          * it when booting the bought image). "updated" only once the old slot
          * is verified empty; otherwise "bought", and the next boot tries again
          * (the ROM may pick either slot then: both rules here end on the new one). */
+        STEP(10);
         if (port_fw_slot_state(other) != PORT_FW_EMPTY && !slot_kill(other)) {
             if (rec.state != REC_BOUGHT) rec_set(REC_BOUGHT, WHY_NONE);
             return;
@@ -231,7 +290,9 @@ void fwupd_boot(void) {
         rec_set(REC_DONE, WHY_NONE);
         return;
     }
+    STEP(20);
     port_fw_slot_t st = port_fw_slot_state(rec.target);
+    STEP(21);
     if (st == PORT_FW_BOUGHT && (rec.state != REC_FORWARD || rec.tries < 2)) {
         /* bought, then a reset before the old slot was erased: the ROM picks
          * this (old) slot on a tie. Boot the new one; the ROM erases this one
@@ -244,17 +305,25 @@ void fwupd_boot(void) {
         LOG("fw: slot %c holds the bought update %s: booting it (try %lu)", slot_name(rec.target), rec.version,
             (unsigned long)r.tries);
         rec_write(&r);
+        if (r.tries == 1) FAULT(7, "forwarding, before the first boot call");
+        FAULT(8, "forwarding, before every boot call");
         blackbox_snapshot_now();
+        port_boot_mark_set(0, 0);                   /* a reset on purpose, not a hang */
         port_fw_boot_slot(rec.target);              /* returns only if the ROM refused the call */
+        port_boot_mark_set(0, boot_mark);
         LOG("fw: the boot call for slot %c returned: giving the update up", slot_name(rec.target));
     }
     uint32_t why = st == PORT_FW_BOUGHT ? WHY_FORWARD               /* forwarded, came back here */
                  : st == PORT_FW_TRIAL  ? (rec.why ? rec.why : WHY_NO_CONFIRM)
                  :                        WHY_VANISHED;
+    STEP(30);
     if (st != PORT_FW_EMPTY) slot_kill(rec.target);
+    STEP(31);
     LOG("fw: update to %s %s %s: %s; running %s from slot %c", rec.app, rec.version,
         st == PORT_FW_TRIAL ? "reverted" : "failed", why_text[why], USBNIC_VERSION, slot_name(running));
+    STEP(32);
     rec_set(st == PORT_FW_TRIAL ? REC_REVERTED : REC_FAILED, why);
+    STEP(33);
 }
 
 /* ---- trial: confirm or revert ---- */
@@ -269,6 +338,12 @@ static int reboot_slot = -1;                        /* -1: plain reset */
 static void trial_task(void) {
     bool mounted = tud_mounted(), leased = g_stats.lease_active;
     if (mounted && leased && host_seen && !usbnic_app_busy()) {
+#if defined(USBNIC_FW_FAULT) && USBNIC_FW_FAULT == 9
+        /* test only: keep the old slot's first sector, so that after the buy
+         * both slots hold bought images (the state the forward path is for) */
+        static uint8_t keep[SECTOR];
+        port_flash_read(slot_off(running ^ 1), keep, SECTOR);
+#endif
         if (!port_fw_buy()) {
             LOG("fw: buy failed: reverting");
             rec_set(REC_TRIAL, WHY_BUY);
@@ -278,11 +353,23 @@ static void trial_task(void) {
         }
         bought = true;
         trial = false;
+        LOG("fw: good start (USB, lease, request from %s) after %lu ms: image bought; slot %c: %s",
+            g_ids.host_ip_str, (unsigned long)(port_time_ms() - trial_start_ms), slot_name(running ^ 1),
+            (const char *const[]){"empty", "trial image", "bought image"}[port_fw_slot_state(running ^ 1)]);
+#if defined(USBNIC_FW_FAULT) && USBNIC_FW_FAULT == 9
+        if (port_fw_slot_state(running ^ 1) == PORT_FW_EMPTY &&
+            port_flash_erase(slot_off(running ^ 1), SECTOR) && port_flash_program(slot_off(running ^ 1), keep, SECTOR))
+            LOG("fw: FAULT 9: slot %c's first sector put back: %s", slot_name(running ^ 1),
+                port_fw_slot_state(running ^ 1) == PORT_FW_BOUGHT ? "bought image" : "not a bought image");
+        FAULT(9, "both slots bought, before the record says so");
+#endif
+        FAULT(1, "bought, before the record says so");
         rec_set(REC_BOUGHT, WHY_NONE);              /* until the old slot is verified empty */
-        LOG("fw: good start (USB, lease, request from %s) after %lu ms: image bought",
-            g_ids.host_ip_str, (unsigned long)(port_time_ms() - trial_start_ms));
+        FAULT(2, "bought and recorded, before the old slot is erased");
         int other = running ^ 1;
-        if (slot_kill(other)) rec_set(REC_DONE, WHY_NONE);
+        bool killed = slot_kill(other);
+        FAULT(3, "old slot erased, before \"updated\"");
+        if (killed) rec_set(REC_DONE, WHY_NONE);
         else LOG("fw: slot %c is erased at the next boot", slot_name(other));
         return;
     }
@@ -383,6 +470,7 @@ static void sector_done(uint32_t k) {
     uint32_t off = slot_off(U.target) + k * SECTOR;
     if (!port_flash_erase(off, SECTOR) || !port_flash_program(off, U.sec, SECTOR)) fail(WHY_FLASH);
     memset(U.sec, 0xff, SECTOR);
+    if (k == 8) FAULT(4, "upload, after 8 sectors");
 }
 
 /* Why an update cannot start now (NULL: it can). Also shown by GET /api/fw,
@@ -522,6 +610,7 @@ static void up_end(usbnic_req_t *r, bool complete) {
     }
     LOG("fw: slot %c written and verified (%s %s): rebooting into it on trial", slot_name(U.target), U.fw.app,
         U.fw.version);
+    FAULT(5, "trial record written, before the reset into the slot");
     usbnic_resp_printf(r, 200, "application/json",
                        "{\"ok\":true,\"rebooting\":\"trial\",\"slot\":\"%c\",\"app\":\"%s\",\"version\":\"%s\","
                        "\"window_s\":%u}",

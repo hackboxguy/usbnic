@@ -39,6 +39,10 @@ uint32_t port_random32(void);               /* hardware entropy, best effort */
 void        port_watchdog_start(uint32_t timeout_ms);
 void        port_watchdog_feed(void);
 const char *port_reset_reason(void);        /* "watchdog", "power-on/run", ... */
+/* two words that survive a watchdog reset (not power-on): the firmware
+ * update's boot check marks itself there, so a hang in it is seen next boot */
+uint32_t    port_boot_mark(int i);          /* i: 0 or 1 */
+void        port_boot_mark_set(int i, uint32_t v);
 void        port_reboot_to_bootloader(void) __attribute__((noreturn));   /* UF2 / DFU */
 
 /* ---- interrupts (short critical sections only) ---- */
@@ -140,6 +144,7 @@ uint32_t port_fw_payload_kind(int slot);    /* .fw payload kind for that slot (f
  * you buy") or the boot stage runs the other slot at the next reset unless
  * port_fw_buy() makes it permanent. */
 bool port_fw_on_trial(void);
+uint32_t port_fw_boot_flags(void);          /* RP2350: the ROM's tbyb_and_update_info (for the log); 0 */
 bool port_fw_buy(void);
 /* What the slot's image metadata says (not a hash check): */
 typedef enum { PORT_FW_EMPTY, PORT_FW_TRIAL, PORT_FW_BOUGHT } port_fw_slot_t;

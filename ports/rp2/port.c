@@ -71,11 +71,21 @@ void port_unique_id(uint8_t id[8]) {
 
 uint32_t port_random32(void) { return get_rand_32(); }
 
-void port_watchdog_start(uint32_t timeout_ms) { watchdog_enable(timeout_ms, true); }
-void port_watchdog_feed(void) { watchdog_update(); }
+/* watchdog_enable_caused_reboot() tells our watchdog from a reboot request by
+ * a mark that watchdog_enable() sets: read it once, before the first enable */
+static const char *reset_reason;
 const char *port_reset_reason(void) {
-    return watchdog_enable_caused_reboot() ? "watchdog" : "power-on/run";
+    if (!reset_reason) reset_reason = watchdog_enable_caused_reboot() ? "watchdog" : "power-on/run";
+    return reset_reason;
 }
+void port_watchdog_start(uint32_t timeout_ms) {
+    port_reset_reason();
+    watchdog_enable(timeout_ms, true);
+}
+void port_watchdog_feed(void) { watchdog_update(); }
+/* watchdog scratch 0..1: the SDK and the boot ROM use 4..7 (reboot requests) */
+uint32_t port_boot_mark(int i) { return i == 0 || i == 1 ? watchdog_hw->scratch[i] : 0; }
+void port_boot_mark_set(int i, uint32_t v) { if (i == 0 || i == 1) watchdog_hw->scratch[i] = v; }
 
 void port_reboot_to_bootloader(void) {
     reset_usb_boot(0, 0);
@@ -321,6 +331,8 @@ bool port_fw_on_trial(void) {
     return boot_info_ok && (boot_info.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING);
 }
 
+uint32_t port_fw_boot_flags(void) { return boot_info_ok ? boot_info.tbyb_and_update_info : 0; }
+
 bool port_fw_buy(void) {
     uint8_t *buf = malloc(FLASH_SECTOR_SIZE);      /* the ROM rewrites the image's first sector */
     if (!buf) return false;
@@ -386,6 +398,7 @@ void port_reboot(void) {
 int port_fw_running(void) { return -1; }
 uint32_t port_fw_payload_kind(int slot) { (void)slot; return 0; }
 bool port_fw_on_trial(void) { return false; }
+uint32_t port_fw_boot_flags(void) { return 0; }
 bool port_fw_buy(void) { return false; }
 port_fw_slot_t port_fw_slot_state(int slot) { (void)slot; return PORT_FW_EMPTY; }
 bool port_fw_boot_slot(int slot) { (void)slot; return false; }

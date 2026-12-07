@@ -409,6 +409,221 @@ def browser_dom(url):
             return None
 
 
+class Browser:
+    """Headless Chromium driven over its DevTools WebSocket (wsclient), for
+    pages that need clicks and live state, not just a rendered DOM. None of
+    it leaves this PC: DevTools listens on 127.0.0.1 only."""
+
+    @staticmethod
+    def start():
+        import shutil
+        exe = next((shutil.which(x) for x in ("chromium", "chromium-browser", "google-chrome") if shutil.which(x)), None)
+        if not exe:
+            return None
+        try:
+            return Browser(exe)
+        except (OSError, RuntimeError, StopIteration, ValueError) as e:
+            print(f"  (headless Chromium did not start: {e!r})")
+            return None
+
+    def __init__(self, exe):
+        import shutil
+        import tempfile
+        import urllib.request
+        self.prof = tempfile.mkdtemp()
+        cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={self.prof}",
+               "--remote-debugging-port=0", "about:blank"]
+        if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+            os.chmod(self.prof, 0o777)
+            cmd = ["sudo", "-u", os.environ["SUDO_USER"]] + cmd
+        self.p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.ws = None
+        f = os.path.join(self.prof, "DevToolsActivePort")
+        for _ in range(150):
+            if os.path.exists(f) and open(f).read().count("\n") >= 1:
+                break
+            time.sleep(0.1)
+        else:
+            self.close()
+            raise RuntimeError("no DevToolsActivePort")
+        port = int(open(f).read().split("\n")[0])
+        tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5))
+        page = next(t for t in tabs if t["type"] == "page")
+        path = page["webSocketDebuggerUrl"].split(f":{port}", 1)[1]
+        self.ws = wsclient.WsClient("127.0.0.1", None, origin=False, protocols=False, host=f"127.0.0.1:{port}",
+                                    path=path, port=port, timeout=10)
+        self.n, self.events, self._rm = 0, [], shutil.rmtree
+        for m in ("Runtime.enable", "Network.enable", "Page.enable", "Log.enable"):
+            self.call(m)
+
+    def call(self, method, timeout=30, **params):
+        self.n += 1
+        my = self.n
+        self.ws.send_frame(wsclient.OP_TEXT, json.dumps({"id": my, "method": method, "params": params}).encode())
+        t_end = time.monotonic() + timeout
+        while True:
+            _, op, p, _ = self.ws.recv_frame(max(0.1, t_end - time.monotonic()))
+            m = json.loads(p)
+            if m.get("id") == my:
+                if "error" in m:
+                    raise RuntimeError(m["error"])
+                return m.get("result", {})
+            self.events.append(m)
+
+    def js(self, expr, timeout=30):
+        r = self.call("Runtime.evaluate", timeout, expression=expr, awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in r:
+            raise RuntimeError(r["exceptionDetails"].get("exception", {}).get("description", "exception"))
+        return r["result"].get("value")
+
+    def wait(self, expr, timeout=20):
+        """the first truthy value of expr within timeout, else None"""
+        t_end = time.monotonic() + timeout
+        while time.monotonic() < t_end:
+            try:
+                v = self.js(expr)
+            except RuntimeError:
+                v = None
+            if v:
+                return v
+            time.sleep(0.2)
+        return None
+
+    def errors(self):
+        """exceptions and console errors the page raised so far (not failed
+        requests: an unplug fails the poll in flight, as intended)"""
+        out = []
+        for e in self.events:
+            m, p = e.get("method"), e.get("params", {})
+            if m == "Runtime.exceptionThrown":
+                out.append(p["exceptionDetails"].get("text", "") + " " +
+                           p["exceptionDetails"].get("exception", {}).get("description", ""))
+            elif m == "Log.entryAdded" and p["entry"].get("level") == "error" and p["entry"].get("source") != "network":
+                out.append(p["entry"].get("text", ""))
+        return out
+
+    def close(self):
+        if self.ws:
+            try:
+                self.ws.sock.close()
+            except OSError:
+                pass
+        self.p.terminate()
+        try:
+            self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        import shutil
+        shutil.rmtree(self.prof, ignore_errors=True)
+
+
+def test_page_live(rep, ip, info, token, app):
+    """The page side of the stream (/usbnic-ws.js) in a real browser, on
+    probe's page: the CSP lets the page reach its own device and nothing
+    else, the token is never in a URL, the live log (text only, capped), the
+    stream test, takeover without a reconnect loop, and a reconnect by itself
+    after the device left the bus. Returns the tx_drops the unplug caused."""
+    rep.section("page: live stream in headless Chromium (/usbnic-ws.js)")
+    if app != "probe":
+        print(f"  SKIP  live page checks (probe's page; app {app!r})")
+        return 0
+    b = Browser.start()
+    if b is None:
+        print("  SKIP  live page checks (no headless Chromium on this PC)")
+        return 0
+    drops = 0
+    LIVE = "window.usbnicLive"
+    try:
+        b.call("Page.navigate", url=f"http://{ip}/")
+        st = b.wait(f"{LIVE} && usbnicLive.state === 'open' && usbnicLive.channelState().stream !== null && "
+                    "JSON.stringify(usbnicLive.channelState())", 20)
+        rep.check("the page opens the stream and subscribes to log and probe.stream (CSP connect-src 'self' "
+                  "admits ws:// to the same host in Chromium)", st == '{"log":true,"stream":true}',
+                  f"{st}; errors {b.errors()[:2]}")
+        urls = [e["params"]["url"] for e in b.events if e.get("method") == "Network.webSocketCreated"]
+        hs = [e["params"]["request"]["headers"] for e in b.events
+              if e.get("method") == "Network.webSocketWillSendHandshakeRequest"]
+        proto = next((v for h in hs for k, v in h.items() if k.lower() == "sec-websocket-protocol"), "")
+        rep.check("the WebSocket URL is ws://<host>/api/ws, without the token; the token goes as a subprotocol",
+                  urls == [f"ws://{ip}/api/ws"] and token not in "".join(urls) + b.js("location.href")
+                  and f"t.{token}" in proto, f"{urls}, protocol header {'with' if token in proto else 'WITHOUT'} the token")
+        v = b.js("new Promise((ok) => { document.addEventListener('securitypolicyviolation', "
+                 "(e) => ok(e.violatedDirective + ' ' + e.blockedURI), {once: true}); "
+                 f"try {{ new WebSocket('ws://{info['host_ip']}:9/x'); }} catch (e) {{ ok('threw ' + e.name); }} "
+                 "setTimeout(() => ok('allowed'), 3000); })")
+        rep.check("the CSP is in force: a WebSocket to any other host is refused", v != "allowed", v)
+
+        # the live log: the ring arrived; device text is never markup; the view is capped
+        rep.check("live log: the ring arrived (ws: stream open in it)",
+                  b.wait("usbnicLive.logLines().some((l) => l.includes('ws: stream open'))", 10) is True)
+        mark = "<b>usbnic-markup</b>"
+        try:
+            k = socket.create_connection((ip, 80), timeout=5)
+            k.sendall(f"GET /{mark} HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n".encode())
+            k.recv(4096)
+            k.close()
+        except OSError:
+            pass
+        shown = b.wait("usbnicLive.logLines().some((l) => l.includes('usbnic-markup')) && "
+                       "document.getElementById('lg').textContent.includes('<b>usbnic-markup</b>')", 10)
+        rep.check("live log renders device text as text: a logged '<b>' shows as characters, no element",
+                  shown is True and b.js("document.querySelector('#lg *') === null") is True, str(shown))
+        n0 = b.js("usbnicLive.logLines().length")
+        for i in range(620):
+            req(ip, "GET", f"/no-such-page-cap-{i}")
+        b.wait("usbnicLive.logLines().some((l) => l.includes('no-such-page-cap-619'))", 15)
+        n1, shown_lines = b.js("[usbnicLive.logLines().length, document.getElementById('lg').textContent.split('\\n').length]")
+        rep.check("live log keeps at most 500 lines (620 new ones logged)", n1 == 500 and shown_lines == 500,
+                  f"{n0} -> {n1} lines, {shown_lines} shown")
+
+        # the stream test button
+        b.js("document.getElementById('st_kb').value = '4096'; document.getElementById('st_run').click()")
+        res = b.wait("document.getElementById('st_res').dataset.result", 60)
+        rows = b.js("[...document.querySelectorAll('#st_res tr')].map((r) => r.textContent).join(' | ')")
+        rep.check("page stream test (4 MB): PASS (>= 400 KB/s, every message in order and intact)", res == "pass", rows)
+
+        # takeover: another client takes the stream; the page says so and does not retry
+        o0 = get_info(ip)["ws"]["opens"]
+        other = wsclient.WsClient(ip, token)
+        other.recv_control()
+        taken = b.wait("usbnicLive.state === 'taken' && usbnicLive.closeCode", 5)
+        time.sleep(8)
+        o1 = get_info(ip)["ws"]
+        rep.check("taken over (4000): the page shows it, offers 'Take it back', and does not reconnect by itself",
+                  taken == 4000 and b.js("usbnicLive.state") == "taken" and o1["opens"] == o0 + 1 and ws_alive(other)
+                  and b.js("!document.querySelector('#live button').hidden") is True,
+                  f"close {taken}, opens +{o1['opens'] - o0} in 8 s (the other client's)")
+        b.js("document.querySelector('#live button').click()")
+        back = b.wait("usbnicLive.state === 'open'", 5)
+        code = ws_close_code(other)[0]
+        rep.check("'Take it back' reopens the page's stream; the other client gets 4000",
+                  back is True and code == 4000, f"page {b.js('usbnicLive.state')}, other client {code}")
+
+        # an unplug: the stream dies without a close; the page notices and reconnects by itself
+        d0 = get_info(ip)
+        a0 = b.js("usbnicLive.attempts")
+        s, _, _ = req(ip, "POST", "/api/diag/usb-reconnect", headers={TOKEN_HEADER: token})
+        noticed = b.wait("usbnicLive.attempts > " + str(a0), 40)
+        wait_info(ip, 40)
+        again = b.wait("usbnicLive.state === 'open' && usbnicLive.opens", 40)
+        d1 = get_info(ip)
+        drops = d1["tx_drops"] - d0["tx_drops"]
+        a1 = b.js("usbnicLive.attempts")
+        fresh = b.wait("JSON.stringify(usbnicLive.channelState()) === '{\"log\":true,\"stream\":true}'", 5)
+        rep.check("after an unplug (usb-reconnect) the page reconnects by itself, with backoff (a few tries, "
+                  "not a storm), and its channels are back",
+                  s == 200 and noticed and again and fresh and 1 <= a1 - a0 <= 6 and d1["ws"]["connected"],
+                  f"tries {a1 - a0}, opens +{d1['ws']['opens'] - d0['ws']['opens']}, last retry gap "
+                  f"{b.js('usbnicLive.retryMs')} ms")
+        errs = [e for e in b.errors() if f"{info['host_ip']}:9" not in e]   # the CSP probe's own
+        rep.check("no script errors on the page", not errs, "; ".join(errs[:3]))
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("live page checks ran", False, repr(e))
+    finally:
+        b.close()
+    return drops
+
+
 def test_page_shell(rep, ip, info):
     """The shell's header and /system's version line, rendered in a real browser."""
     dom = browser_dom(f"http://{ip}/system")
@@ -2261,6 +2476,8 @@ def checks():
             ws_drops = test_ws(rep, a.ip, info, token, app, a.min_ws, min(a.kb, 4096), a.runs)
             mp.mark("websocket")
             test_page_shell(rep, a.ip, info)
+            ws_drops += test_page_live(rep, a.ip, info, token, app)
+            mp.mark("page live")
             mp.mark("page shell (browser)")
     tp = None
     if not a.skip_throughput and app == "probe":    # uses probe's /api/source and /api/sink

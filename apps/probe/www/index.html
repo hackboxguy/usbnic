@@ -29,6 +29,30 @@
   </section>
 
   <section class="card">
+    <h2>Stream test (WebSocket)</h2>
+    <p class="hint">The device sends N messages of 1 KB on the live stream (channel <code>probe.stream</code>); the page
+      checks every sequence number and byte.</p>
+    <div class="row">
+      <label class="field">Size <select id="st_kb">
+        <option value="256">256 KB</option><option value="1024">1 MB</option>
+        <option value="4096" selected>4 MB</option></select></label>
+      <button class="btn wide" id="st_run">Stream test</button>
+    </div>
+    <table class="kv" id="st_res"></table>
+  </section>
+
+  <section class="card">
+    <h2>Device log (live)</h2>
+    <div class="stream" id="live"></div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="lg_follow" checked> follow</label>
+      <button class="btn ghost small" id="lg_clear">Clear</button>
+      <span class="hint" id="lg_count"></span>
+    </div>
+    <pre class="live" id="lg"></pre>
+  </section>
+
+  <section class="card">
     <h2>Probe tests</h2>
     <p class="hint">An upload read through the data source, and a timed wait (the job machinery).</p>
     <div id="actions"></div>
@@ -56,6 +80,7 @@
   </section>
 </main>
 <script src="/usbnic.js"></script>
+<script src="/usbnic-ws.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

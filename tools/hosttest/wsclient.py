@@ -80,17 +80,18 @@ def read_head(sock, timeout):
 
 class WsClient:
     def __init__(self, ip, token, origin=None, host=None, protocols=None, key=None, version="13",
-                 extra=None, timeout=5, rcvbuf=None, path="/api/ws", request=None):
+                 extra=None, timeout=5, rcvbuf=None, path="/api/ws", request=None, port=80):
         """Open the stream. protocols/origin/host/key/version/extra replace the
         defaults (tests of the checks); origin=False leaves Origin out, and
         likewise protocols=False and version=False. request: send these bytes
-        instead of building the request. Raises WsRefused on a non-101."""
+        instead of building the request. port: another server (hosttest drives
+        headless Chromium over its DevTools WebSocket with this class). Raises WsRefused on a non-101."""
         self.ip = ip
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if rcvbuf:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         self.sock.settimeout(timeout)
-        self.sock.connect((ip, 80))
+        self.sock.connect((ip, port))
         self.buf = b""
         self.key = key or base64.b64encode(os.urandom(16)).decode()
         if request is None:

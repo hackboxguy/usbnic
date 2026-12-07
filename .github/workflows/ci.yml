@@ -61,4 +61,6 @@ jobs:
       # test_ntb needs TinyUSB's class/net/ncm.h, test_rx_hold lwIP's pbuf and pool code
       - run: git submodule update --init --depth 1 third_party/tinyusb third_party/lwip
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build gcc python3 python3-pyflakes
+      # test usbnic_ws_js runs only where node is found: the runner image has it; fail here, not skip, if it goes
+      - run: node --version
       - run: make test

@@ -57,7 +57,7 @@ function(usbnic_core_configure target)
         ${USBNIC_TINYUSB_NET}/dhserver.c)
     # the core's web files: page shell, shared styles, /system (served before the app's)
     usbnic_embed_files(${target} usbnic_core_files
-        ${USBNIC_CORE_DIR}/ui/usbnic.css ${USBNIC_CORE_DIR}/ui/usbnic.js
+        ${USBNIC_CORE_DIR}/ui/usbnic.css ${USBNIC_CORE_DIR}/ui/usbnic.js ${USBNIC_CORE_DIR}/ui/usbnic-ws.js
         ${USBNIC_CORE_DIR}/ui/system.html ${USBNIC_CORE_DIR}/ui/system.js ${USBNIC_CORE_DIR}/ui/favicon.svg)
     target_include_directories(${target} PRIVATE
         ${USBNIC_CORE_DIR}/include

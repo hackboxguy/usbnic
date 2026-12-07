@@ -96,6 +96,15 @@ set(FWTOOL ${CMAKE_CURRENT_SOURCE_DIR}/../fwtool.py)
 add_test(NAME fwtool_selftest COMMAND ${PYTHON3} -I ${FWTOOL} --selftest)
 file(GLOB PAGES ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/*/www/*.html ${CMAKE_CURRENT_SOURCE_DIR}/../../core/ui/*.html)
 add_test(NAME page_lint COMMAND ${PYTHON3} -I ${CMAKE_CURRENT_SOURCE_DIR}/page_lint.py ${PAGES})
+# the page's stream (core/ui/usbnic-ws.js): reconnect rules with fakes; node, no packages
+# (preinstalled on the CI runner; skipped where there is no node)
+find_program(NODE node)
+if (NODE)
+    add_test(NAME usbnic_ws_js COMMAND ${NODE} ${CMAKE_CURRENT_SOURCE_DIR}/test_usbnic_ws.js
+             ${CMAKE_CURRENT_SOURCE_DIR}/../../core/ui/usbnic-ws.js)
+else ()
+    message(STATUS "node not found: test usbnic_ws_js skipped")
+endif ()
 add_test(NAME budget_selftest COMMAND ${PYTHON3} -I ${CMAKE_CURRENT_SOURCE_DIR}/../budget.py --selftest)
 add_test(NAME fwtool_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${FWTOOL} ${CMAKE_CURRENT_SOURCE_DIR}/../fwupdate.py
          ${CMAKE_CURRENT_SOURCE_DIR}/../powercut.py ${CMAKE_CURRENT_SOURCE_DIR}/../budget.py

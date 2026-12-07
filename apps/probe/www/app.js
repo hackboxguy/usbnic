@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// probe page: throughput (T9), probe's test actions, results JSON. The shell
+// probe page: throughput (T9), the stream test and the live log (/usbnic-ws.js),
+// probe's test actions, results JSON. The shell
 // (header, job banner, toasts) is /usbnic.js; the CSRF self-test, log and
 // device details are on /system.
 'use strict';
@@ -139,5 +140,88 @@
     } catch (e) { kv($('tp_res'), [['Upload', 'error: ' + e.message, 'fail']]); }
     busy(false); updateResults();
   });
+
+  // ---- the live stream (/usbnic-ws.js): the device log and the stream test ----
+  let st = null;                          // the stream test running, or null
+  const live = usbnic.stream(u, {status: $('live'), onState: (state) => {
+    if (st && state !== 'open') finish({done: null, ms: null, waits: null, why: 'the stream ended: ' + state});
+  }});
+  window.usbnicLive = live;               // for scripts and the browser test (hosttest)
+
+  // log: the ring first, then every new line; shown as text only, at most LOG_MAX lines
+  const LOG_MAX = 500;
+  const lines = [];
+  let part = '', dropped = 0, drawPending = false;
+  const dec = new TextDecoder('utf-8');
+  function drawLog() {
+    drawPending = false;
+    const pre = $('lg');
+    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+    pre.textContent = lines.join('\n');
+    $('lg_count').textContent = lines.length + ' lines' + (dropped ? ', ' + dropped + ' older ones dropped' : '');
+    if ($('lg_follow').checked && atEnd) pre.scrollTop = pre.scrollHeight;
+  }
+  live.channel('log', (data) => {
+    const t = part + dec.decode(data, {stream: true});
+    const parts = t.split('\n');
+    part = parts.pop();
+    parts.forEach((l) => lines.push(l.replace(/\r$/, '')));
+    if (lines.length > LOG_MAX) { dropped += lines.length - LOG_MAX; lines.splice(0, lines.length - LOG_MAX); }
+    if (!drawPending) { drawPending = true; requestAnimationFrame(drawLog); setTimeout(() => drawPending && drawLog(), 250); }
+  });
+  live.logLines = () => lines.slice();
+  $('lg_clear').addEventListener('click', () => { lines.length = 0; dropped = 0; drawLog(); });
+
+  // stream test: N x 1 KB, each a u32 sequence number and words mix32(seq << 8 | i), i = 1..255
+  const stream = live.channel('probe.stream', (data) => {
+    if (!st) return;
+    if (typeof data === 'string') {                        // {"done":N,"ms":T,"waits":W}
+      let d; try { d = JSON.parse(data); } catch (e) { return; }
+      finish(d);
+      return;
+    }
+    if (!st.first) st.first = performance.now();
+    const n = data.length;
+    if (n !== 1024) { st.bad++; st.n++; return; }
+    const v = new DataView(data.buffer, data.byteOffset, n);
+    const seq = v.getUint32(0, true);
+    if (seq !== st.n) st.seqErr++;
+    for (let i = 1; i < 256; i++) {
+      if (v.getUint32(4 * i, true) !== mix32(((seq << 8) | i) >>> 0)) { st.bad++; break; }
+    }
+    st.n++;
+  });
+  function finish(d) {
+    const ms = performance.now() - st.t0, xfer = Math.max(1, performance.now() - (st.first || st.t0));
+    const kBps = Math.round(st.n / (ms / 1000)), streamKBps = Math.round(st.n / (xfer / 1000));
+    const ok = st.n === st.kb && d.done === st.kb && !st.seqErr && !st.bad;
+    const pass = ok && streamKBps >= 400;
+    tpResults.ws_stream = {kb: st.kb, messages: st.n, ms: Math.round(ms), kBps, stream_kBps: streamKBps,
+      seq_errors: st.seqErr, pattern_errors: st.bad, device: d, ok, pass};
+    kv($('st_res'), [
+      ['Stream (total)', kBps + ' KB/s (' + st.n + ' messages in ' + Math.round(ms) + ' ms)'],
+      ['Transfer rate (first → last message)', streamKBps + ' KB/s', streamKBps >= 400 ? 'pass' : 'fail'],
+      ['Messages in order, bytes as sent', ok ? 'yes' : 'NO: ' + st.seqErr + ' out of order, ' + st.bad + ' damaged, ' +
+        st.n + ' of ' + st.kb + ' received', ok ? 'pass' : 'fail'],
+      ['Device', d.why || d.ms + ' ms, waited for room ' + d.waits + ' times', d.why ? 'fail' : undefined],
+      ['Stream test (≥ 400 KB/s, every message intact)', pass ? 'PASS' : 'FAIL', pass ? 'pass' : 'fail']]);
+    $('st_res').dataset.result = pass ? 'pass' : 'fail';
+    st = null;
+    $('st_run').disabled = false;
+    updateResults();
+  }
+  $('st_run').addEventListener('click', () => {
+    if (live.state !== 'open' || stream.ok !== true) {
+      u.toast('The live stream is not open' + (stream.why ? ': ' + stream.why : '') + '.', 'err');
+      return;
+    }
+    const kb = +$('st_kb').value;
+    st = {kb, n: 0, seqErr: 0, bad: 0, t0: performance.now(), first: 0};
+    $('st_run').disabled = true;
+    delete $('st_res').dataset.result;
+    kv($('st_res'), [['Stream', 'running ' + kb + ' KB…']]);
+    if (!stream.send(JSON.stringify({kb}))) { st = null; $('st_run').disabled = false; u.toast('Sending failed.', 'err'); }
+  });
+  live.channelState = () => ({log: live.channels.get('log').ok, stream: stream.ok});
 
 })();

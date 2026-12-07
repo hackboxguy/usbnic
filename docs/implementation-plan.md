@@ -599,3 +599,14 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - Open for acceptance: the run on Windows (home and managed PC), and touches on the bench panel after the tapster dongle's update.
 - Known limits, accepted: RP2040 does not checksum a bought image at boot; on RP2350 a power cut during the ROM's buy loses the new image (the previous one keeps running).
 - Next: the `can` app on the Waveshare RP2350-CAN board (MCP2515-compatible controller on SPI, classic CAN), with our own driver.
+
+**Revision 12 (2026-12-07)**, `can` app built and tested on hardware.
+
+- The `can` app runs on the Waveshare RP2350-CAN board with our own driver for its MCP2515-compatible controller (classic CAN, no GPL code). slcan over a raw TCP service (port 3333), so python-can and SocketCAN (`slcand` through a pty) work; the page shows bus state and counters. Details and the result tables are in `architecture.md`.
+- Tested on Linux against a second node (a USB CAN adapter): 125 kbit/s to 1 Mbit/s in both directions, 60 s at 1 Mbit/s without loss, internal loopback at every rate. The phase 9 acceptance at 500 kbit/s and 1 Mbit/s is met on Linux.
+- Board finding: the board's regulator must be held in PWM mode (GPIO23 high, first thing in `main()`); in power-save mode the 3.3 V rail dropped while the firmware idled.
+- Core fixes that came out of the CAN tests: held TCP input is bounded for raw TCP services and HTTP (a full receive pool had stopped the device), a rescue for a starved receive pool, raw TCP sends staged and flushed once per loop pass.
+- Since revision 11, also: a soft hold-off of flight-recorder writes while an app wants quiet (tapster HID clients); the request path of the HTTP server without printf; the whole main loop profiled (`loop_part_max`, 11 steps); busy/idle log lines rate-limited.
+- Known limits, accepted: internal loopback at 1 Mbit/s and full rate may lose a frame; a client that sends thousands of frames at 1 Mbit/s before reading loses some; a HID client sending one report or more per second keeps the flight recorder from writing.
+- Open for acceptance: the Windows runs (firmware update on the home and the managed PC; python-can against the CAN board); the live bus view in the page waits for the streaming channel.
+- Next by the plan: phase 3, the streaming channel.

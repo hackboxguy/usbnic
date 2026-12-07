@@ -55,6 +55,12 @@ target_include_directories(test_ntb PRIVATE ${CORE}/usb ${TUSB})
 usbnic_unittest(test_http_parse test_http_parse.c ${CORE}/http/http_parse.c ${CORE}/http/http_guard.c)
 target_include_directories(test_http_parse PRIVATE ${CORE}/http)
 
+# WebSocket (core/ws): frame parser and builder; handshake checks, SHA-1, base64
+usbnic_unittest(test_ws_frame test_ws_frame.c ${CORE}/ws/ws_frame.c)
+target_include_directories(test_ws_frame PRIVATE ${CORE}/ws)
+usbnic_unittest(test_ws_handshake test_ws_handshake.c ${CORE}/ws/ws_handshake.c ${CORE}/http/http_guard.c)
+target_include_directories(test_ws_handshake PRIVATE ${CORE}/ws ${CORE}/http)
+
 usbnic_unittest(test_json test_json.c ${CORE}/http/json.c)
 usbnic_unittest(test_http_resp test_http_resp.c ${CORE}/http/http_resp.c)
 target_include_directories(test_http_resp PRIVATE ${CORE}/http)

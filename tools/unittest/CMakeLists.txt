@@ -41,6 +41,8 @@ target_include_directories(test_mcp2515 PRIVATE ${CANAPP})
 
 usbnic_unittest(test_quiet_gate test_quiet_gate.c ${CORE}/diag/quiet_gate.c)
 target_include_directories(test_quiet_gate PRIVATE ${CORE}/diag)
+usbnic_unittest(test_busy_log test_busy_log.c ${CORE}/diag/busy_log.c)
+target_include_directories(test_busy_log PRIVATE ${CORE}/diag)
 
 usbnic_unittest(test_tcp_guard test_tcp_guard.c ${CORE}/net/tcp_guard.c)
 target_include_directories(test_tcp_guard PRIVATE ${CORE}/net)

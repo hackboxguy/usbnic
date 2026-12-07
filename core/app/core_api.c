@@ -164,6 +164,7 @@ static void info_core(json_t *j) {
     json_u32(j, "http_mem_waits", g_http_stats.mem_waits);
     json_u32(j, "log_irq_drops", g_log_irq_drops);
     json_bool(j, "app_busy", usbnic_app_busy());
+    json_u32(j, "busy_toggles", usbnic_busy_toggles());     /* busy periods since boot; the log has a few */
     json_arr(j, "tcp");                         /* raw TCP services (usbnic/tcp.h) */
     for (int i = 0; i < tcp_services_count(); i++) {
         tcp_svc_info_t t;

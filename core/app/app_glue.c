@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Calls into the app (usbnic_app) and tracks the network state for on_net(). */
+#include "busy_log.h"
 #include "core_api.h"
 #include "logring.h"
 #include "stats.h"
 #include "tcp_service.h"
 #include "tusb.h"
 #include "usbnic/app.h"
+#include "usbnic/port.h"
 
 extern bool ncm_data_alt_active(void);
 
@@ -16,12 +18,26 @@ static const char *const names[] = {"DOWN", "USB_MOUNTED", "LINK_UP", "LEASED"};
 
 usbnic_net_state_t usbnic_net_state(void) { return net_state; }
 
+static busy_log_t busy_log;              /* what of it gets logged: busy_log.h */
+
 void usbnic_set_busy(bool b) {
-    if (b != busy) LOG("app: %s", b ? "busy (no flash writes)" : "idle");
+    uint32_t n;
+    switch (busy_log_step(&busy_log, b, port_time_ms(), &n)) {
+    case BUSY_LOG_START:
+        if (n) LOG("app: busy (no flash writes); %lu busy periods not logged since the last line", (unsigned long)n);
+        else LOG("app: busy (no flash writes)");
+        break;
+    case BUSY_LOG_END:
+        LOG("app: idle after %lu ms busy%s", (unsigned long)n, busy_log.logged ? "" : " (start not logged)");
+        break;
+    default:
+        break;
+    }
     busy = b;
 }
 
 bool usbnic_app_busy(void) { return busy; }
+uint32_t usbnic_busy_toggles(void) { return busy_log.toggles; }
 
 /* not logged: it may change every few seconds, and a growing log schedules
  * recorder writes */

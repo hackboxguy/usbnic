@@ -154,7 +154,10 @@ latency, not results.
 
 The app was already busy (no flash writes at all) while the tip is driven and for 1 s after any HID
 report. On top of that it now sets `usbnic_set_quiet_wanted()` while an OUT report came in the last
-2 s or the keep-alive is set. Recorder writes then wait. After 5 minutes of waiting, one write goes
+2 s, the tip was active in the last 2 s, or the keep-alive is set. The second condition came from
+the rig: a client that starts TIP_INIT or a slow train sends nothing until the done event, so the
+2 s after its last report ran out while the tip was busy, and a due write landed the moment the
+activity ended, while the client was reading the event (one USB event over 10 ms). Recorder writes then wait. After 5 minutes of waiting, one write goes
 ahead, but only when `tapster_core_quiet_break_ok()` agrees: no line driven or held, no job (an edge
 due, or a pulse accepted but not yet started), no TIP_INIT, disarm or reboot, and 20 ms since the
 last OUT report. Then the hold resumes. The busy rule is unchanged and has no cap: a running job,

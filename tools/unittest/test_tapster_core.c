@@ -777,6 +777,71 @@ static void test_usbnic_quiet(void)
 #undef GATE
 }
 
+// USBNIC: TIP_INIT is busy (tapster_core_active, and a capped recorder write
+// is vetoed) at every 50 us step from the command until INIT_DONE is queued,
+// through every press, settle and check, with no client report after the
+// command; and not after. Each start state of the clicker.
+static void init_busy_case(const char *name, int start, uint64_t min_us)
+{
+    printf("test_usbnic_init_busy (%s)\n", name);
+    reset(start);
+    uint8_t a[1] = {0x01};
+    send(TP_CMD_TIP_INIT, ++seqn, a, 1);
+    uint8_t q = seqn;
+    uint64_t t0 = now_us;
+    int gaps = 0, pressed_idle = 0;
+    while (find(TP_EV_INIT_DONE, q, 0) < 0 && now_us - t0 < 20000000) {
+        if (!tapster_core_active() || tapster_core_quiet_break_ok())
+            gaps++;
+        run_us(50);
+        if ((pressed[PIN_ON] || pressed[PIN_PLAY]) && !tapster_core_active())
+            pressed_idle++;
+    }
+    uint64_t took = now_us - t0;
+    CHECK(find(TP_EV_INIT_DONE, q, 0) >= 0, "no INIT_DONE within 20 s");
+    CHECK(gaps == 0, "%d steps not busy before INIT_DONE", gaps);
+    CHECK(pressed_idle == 0, "%d steps with a button pressed and not busy", pressed_idle);
+    CHECK(took >= min_us, "INIT_DONE after %llu us, expected the full sequence", (unsigned long long)took);
+    CHECK(!tapster_core_active(), "still busy after INIT_DONE");
+    printf("  INIT_DONE after %.3f s\n", took / 1e6);
+}
+
+// USBNIC: the rig's case. A HID client starts something long (TIP_INIT, a
+// slow train) and then sends nothing until the done event. The 2 s quiet
+// window after its last report runs out while the tip is busy; when the
+// activity ends the client is still there (it is reading the event and about
+// to send its next command). A recorder write due all along must not land
+// right then: quiet stays wanted for 2 s after the activity ends. Simulated
+// as the main loop does it: blackbox (gate, blocked = busy) sees the busy
+// state of the previous pass, then the app's task polls the core.
+static void quiet_after_case(const char *name, uint8_t op, const uint8_t *args, int n, uint8_t done_ev)
+{
+    printf("test_usbnic_quiet_after (%s)\n", name);
+    run_us(2100000);
+    quiet_gate_t g = {0};
+    uint32_t t_ms = 0;
+    send(op, ++seqn, args, n);
+    uint8_t q = seqn;
+    bool busy = tapster_core_active();              // update_busy() in the report callback
+    uint64_t end_us = 0, landed_us = 0, t0 = now_us;
+    while (!landed_us && now_us - t0 < 60000000ull) {
+        bool go = quiet_gate_step(&g, tapster_core_quiet_wanted(), true, busy,
+                                  tapster_core_quiet_break_ok, t_ms);
+        if (go)
+            landed_us = now_us;
+        run_us(1000);                               // the app's task: poll, then update_busy()
+        t_ms++;
+        busy = tapster_core_active();
+        if (!end_us && find(done_ev, q, 0) >= 0)
+            end_us = now_us;
+    }
+    CHECK(end_us && landed_us, "no end (%llu) or no write (%llu)",
+          (unsigned long long)end_us, (unsigned long long)landed_us);
+    CHECK(landed_us >= end_us + 1900000, "write %.3f s after the end of the activity",
+          ((double)landed_us - (double)end_us) / 1e6);
+    CHECK(g.forced_n == 0, "forced");
+}
+
 // USBNIC: a fresh core with no HID client yet: no quiet wish from the start
 // of uptime (the clock may be near 0), and a capped write is not vetoed for
 // a report that never came. Own process: the core must be fresh.
@@ -824,6 +889,17 @@ int main(int argc, char **argv)
     test_usbnic_host_timeout();
     test_usbnic_button_max_press();
     test_usbnic_quiet();
+    init_busy_case("from OFF", C_OFF, 8000000);       // PLAY, ON, PLAY with settles and checks
+    init_busy_case("from PAUSED", C_PAUSED, 3000000); // CHECK0, PLAY, settle, CHECK1
+    init_busy_case("from PLAYING", C_PLAYING, 0);     // alive: done at the first check
+    {
+        uint8_t ti[1] = {0x01};
+        reset(C_OFF);
+        quiet_after_case("TIP_INIT from OFF", TP_CMD_TIP_INIT, ti, 1, TP_EV_INIT_DONE);
+        uint8_t tr[6] = {0x01, 0xF4, 0x01, 0x10, 0x27, 10};   // 10 x 50 ms, period 1 s
+        reset(C_PLAYING);
+        quiet_after_case("10 x 50 ms every 1 s", TP_CMD_PULSE, tr, 6, TP_EV_PULSE_DONE);
+    }
     test_bootloader();      // last: it leaves the core in its reboot state, as
                             // the real device has rebooted by then
     printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);

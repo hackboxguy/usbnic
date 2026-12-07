@@ -112,6 +112,7 @@ static volatile uint32_t last_width_us;   // measured, any job
 static uint16_t host_timeout_ms;          // 0 = off
 static uint64_t last_out_us;              // last HID OUT report
 static bool     out_seen;                 // an OUT report has arrived since init
+static uint64_t quiet_ref_us;             // last OUT report, or last poll with the tip active
 static uint32_t host_timeouts;            // expiries since boot
 
 // USBNIC: web disarm (press ON on a playing tip, then check it stopped)
@@ -777,7 +778,7 @@ bool tapster_core_quiet_wanted(void)
 {
     if (host_timeout_ms != 0)
         return true;
-    return out_seen && tapster_hal_now_us() - last_out_us < ms(QUIET_OUT_MS);
+    return out_seen && tapster_hal_now_us() - quiet_ref_us < ms(QUIET_OUT_MS);
 }
 
 bool tapster_core_quiet_break_ok(void)
@@ -920,6 +921,7 @@ void tapster_core_init(const tp_board_t *board)
 void tapster_core_handle_report(const uint8_t *buf, size_t len)
 {
     last_out_us = tapster_hal_now_us(); // USBNIC: any OUT report is a keep-alive
+    quiet_ref_us = last_out_us;
     out_seen = true;
     for (size_t off = 0; off + TP_MSG_SIZE <= len; off += TP_MSG_SIZE) {
         if (buf[off] == 0)
@@ -931,6 +933,12 @@ void tapster_core_handle_report(const uint8_t *buf, size_t len)
 void tapster_core_poll(void)
 {
     uint64_t now = tapster_hal_now_us();
+
+    // USBNIC: the quiet window runs from the last report or from the end of
+    // the activity, whichever is later: a client that started TIP_INIT or a
+    // slow train sends nothing until the done event, then its next command.
+    if (tapster_core_active())
+        quiet_ref_us = now;
 
     // MCU_PULSE readback edge tracking
     for (int i = 0; i < B->ntips; i++) {

@@ -84,7 +84,8 @@ bool tapster_core_reboot_pending(void);
 // and how often it has expired since boot.
 uint16_t tapster_core_host_timeout_ms(void);
 // USBNIC: flash writes (interrupts off) are unwelcome but harmless: a HID
-// client sent an OUT report in the last 2 s, or the keep-alive is set. The
+// client sent an OUT report in the last 2 s or the tip was active in the
+// last 2 s (once any client has been seen), or the keep-alive is set. The
 // host app passes it to usbnic_set_quiet_wanted() (soft, capped), unlike
 // tapster_core_active() (usbnic_set_busy(), absolute).
 bool tapster_core_quiet_wanted(void);

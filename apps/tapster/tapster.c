@@ -16,8 +16,8 @@
  *    armed tips are switched off first.
  *  - While the tip is driven, usbnic_set_busy(): no flash writes (interrupts
  *    off for 100-250 ms would lengthen a pulse).
- *  - While a HID client is talking (OUT report in the last 2 s, keep-alive
- *    set), usbnic_set_quiet_wanted(): recorder writes wait, at most 5 min,
+ *  - While a HID client is talking (OUT report or tip activity in the last
+ *    2 s, keep-alive set), usbnic_set_quiet_wanted(): recorder writes wait, at most 5 min,
  *    and then land only where tapster_core_quiet_break_ok() allows.
  */
 #include <stdio.h>
@@ -114,7 +114,9 @@ static void TP_RAMFUNC(alarm_fire)(void) { tapster_core_timer_fire(); }
  * TIME commands, and a flash write (interrupts off for tens of ms) in the
  * middle of it would spoil the samples.
  * Quiet wanted (soft, capped: recorder writes only) while a HID client is
- * talking more slowly: an OUT report in the last 2 s, or the keep-alive set.
+ * talking more slowly: an OUT report in the last 2 s, the tip active in the
+ * last 2 s (a client waiting for INIT_DONE or PULSE_DONE sends nothing, then
+ * its next command), or the keep-alive set.
  * A capped write lands only in a 20 ms gap with the tip idle
  * (tapster_core_quiet_break_ok). */
 #define HID_QUIET_MS 1000

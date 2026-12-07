@@ -5,11 +5,13 @@
 #include <string.h>
 
 #include "tusb.h"
+#include "usbnic/app.h"
 #include "usbnic/port.h"
 
 #include "logring.h"
 #include "stats.h"
 #include "core_api.h"
+#include "quiet_gate.h"
 #include "usbtrace.h"
 
 #define BB_MAGIC      0x58425250u          /* "PRBX" */
@@ -21,6 +23,7 @@ typedef struct {
 } bb_hdr_t;
 
 uint32_t g_bb_session, g_bb_writes;
+quiet_gate_t g_quiet;
 static unsigned nslots;
 static uint32_t slot_size;
 static unsigned my_slot;
@@ -166,24 +169,32 @@ void blackbox_task(void) {
                now - last_snap_ms >= (g_bb_writes < BB_FAST_WRITES ? BB_CHANGED_FAST_MS : BB_CHANGED_SLOW_MS)) {
         blackbox_trigger(0);
     }
-    /* never block the USB IRQ (~250 ms flash write) while the host is
-       talking to us: wait for 700 ms without SETUP packets */
-    /* and never while the app does time-critical work (usbnic_set_busy) */
     /* not between the sectors of a firmware upload: it stalls the upload,
        and the update writes its own snapshot before the reboot */
     if (fwupd_active()) return;
+    bool due = next_at_ms && (int32_t)(now - next_at_ms) >= 0;
+    if (!wr.on && due && (g_bb_writes >= BB_MAX_WRITES || !nslots)) {
+        next_at_ms = 0;                                  /* nothing to write it to */
+        due = false;
+    }
+    /* Hard blocks: never stop the USB IRQ (~250 ms flash write) while the
+       host is talking to us (700 ms without SETUP packets), and never while
+       the app does time-critical work (usbnic_set_busy). The soft one, capped:
+       the app wants quiet (usbnic_set_quiet_wanted, quiet_gate.h). */
+    bool blocked = now - g_last_setup_ms <= 700 || usbnic_app_busy();
+    uint32_t forced = g_quiet.forced_n;
+    if (!quiet_gate_step(&g_quiet, usbnic_quiet_wanted(), wr.on || due, blocked,
+                         usbnic_app.quiet_break_ok, now))
+        return;
+    if (g_quiet.forced_n != forced)                      /* before wr_begin: in this snapshot */
+        LOG("bb: quiet hold over %u s: this write goes ahead", (unsigned)(QUIET_CAP_MS / 1000));
     if (wr.on) {                                         /* a snapshot in progress */
-        if (now - g_last_setup_ms > 700 && !usbnic_app_busy()) wr_step(false);
+        wr_step(false);
         return;
     }
-    if (next_at_ms && (int32_t)(now - next_at_ms) >= 0 && now - g_last_setup_ms > 700 &&
-        !usbnic_app_busy()) {
-        next_at_ms = 0;
-        if (g_bb_writes < BB_MAX_WRITES && nslots) {
-            wr_begin();
-            wr_step(false);
-        }
-    }
+    next_at_ms = 0;
+    wr_begin();
+    wr_step(false);
 }
 
 bool blackbox_get(unsigned n, uint32_t *len, uint32_t *session, uint32_t *uptime_ms) {

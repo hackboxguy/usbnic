@@ -20,4 +20,6 @@ bool blackbox_get(unsigned n, uint32_t *len, uint32_t *session, uint32_t *uptime
  * longer holds boot session `session` or the range is outside the text. */
 bool blackbox_read(unsigned n, uint32_t session, uint32_t off, void *buf, size_t len);
 extern uint32_t g_bb_session, g_bb_writes;
+#include "quiet_gate.h"
+extern quiet_gate_t g_quiet;           /* the soft hold-off (usbnic_set_quiet_wanted) */
 #endif

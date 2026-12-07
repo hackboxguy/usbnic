@@ -11,6 +11,7 @@ extern bool ncm_data_alt_active(void);
 
 static usbnic_net_state_t net_state = USBNIC_NET_DOWN;
 static bool busy;
+static bool quiet_wanted;
 static const char *const names[] = {"DOWN", "USB_MOUNTED", "LINK_UP", "LEASED"};
 
 usbnic_net_state_t usbnic_net_state(void) { return net_state; }
@@ -21,6 +22,11 @@ void usbnic_set_busy(bool b) {
 }
 
 bool usbnic_app_busy(void) { return busy; }
+
+/* not logged: it may change every few seconds, and a growing log schedules
+ * recorder writes */
+void usbnic_set_quiet_wanted(bool q) { quiet_wanted = q; }
+bool usbnic_quiet_wanted(void) { return quiet_wanted; }
 
 /* The one place for the job/link policy (usbnic/app.h): until phase 7,
  * leaving LINK_UP or above cancels the running job. */

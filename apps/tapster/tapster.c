@@ -16,6 +16,9 @@
  *    armed tips are switched off first.
  *  - While the tip is driven, usbnic_set_busy(): no flash writes (interrupts
  *    off for 100-250 ms would lengthen a pulse).
+ *  - While a HID client is talking (OUT report in the last 2 s, keep-alive
+ *    set), usbnic_set_quiet_wanted(): recorder writes wait, at most 5 min,
+ *    and then land only where tapster_core_quiet_break_ok() allows.
  */
 #include <stdio.h>
 #include <string.h>
@@ -105,10 +108,15 @@ bool tapster_hal_bootloader_allowed(void) {
  * switches only edges that are due. */
 static void TP_RAMFUNC(alarm_fire)(void) { tapster_core_timer_fire(); }
 
-/* ---- busy rule ----
- * Busy while the tip is driven, and for a second after any HID command: a
- * clock sync is a burst of TIME commands, and a flash write (interrupts off
- * for tens of ms) in the middle of it would spoil the samples. */
+/* ---- busy and quiet rules ----
+ * Busy (absolute: no flash writes, no update start, no buy) while the tip is
+ * driven, and for a second after any HID command: a clock sync is a burst of
+ * TIME commands, and a flash write (interrupts off for tens of ms) in the
+ * middle of it would spoil the samples.
+ * Quiet wanted (soft, capped: recorder writes only) while a HID client is
+ * talking more slowly: an OUT report in the last 2 s, or the keep-alive set.
+ * A capped write lands only in a 20 ms gap with the tip idle
+ * (tapster_core_quiet_break_ok). */
 #define HID_QUIET_MS 1000
 static uint32_t last_hid_ms;
 
@@ -118,6 +126,7 @@ static void update_busy(void) {
         st.busy = b;
         usbnic_set_busy(b);
     }
+    usbnic_set_quiet_wanted(tapster_core_quiet_wanted());
 }
 
 /* ---- HID function (usbnic/usb.h) ---- */
@@ -492,6 +501,7 @@ static void tapster_info(json_t *j) {
     json_u32(j, "armed", tapster_core_armed_mask());
     json_u32(j, "alive", tapster_core_alive_mask());
     json_bool(j, "active", tapster_core_active());
+    json_bool(j, "quiet", tapster_core_quiet_wanted());  /* recorder held off (soft) */
     json_bool(j, "alarm_ok", st.alarm_ok);
     json_u32(j, "hid_out", st.hid_out);
     json_u32(j, "hid_in", st.hid_in);
@@ -522,4 +532,5 @@ const usbnic_app_t usbnic_app = {
     .usb_functions = usb_functions,
     .on_usb = tapster_on_usb,
     .watchdog_ms = 500,                 /* as the original: a hung loop must not hold a touch */
+    .quiet_break_ok = tapster_core_quiet_break_ok,
 };

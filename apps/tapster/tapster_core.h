@@ -83,6 +83,16 @@ bool tapster_core_reboot_pending(void);
 // USBNIC: host keep-alive (SET_HOST_TIMEOUT): the timeout in force (0 = off)
 // and how often it has expired since boot.
 uint16_t tapster_core_host_timeout_ms(void);
+// USBNIC: flash writes (interrupts off) are unwelcome but harmless: a HID
+// client sent an OUT report in the last 2 s, or the keep-alive is set. The
+// host app passes it to usbnic_set_quiet_wanted() (soft, capped), unlike
+// tapster_core_active() (usbnic_set_busy(), absolute).
+bool tapster_core_quiet_wanted(void);
+// USBNIC: may a capped write land now? Only if nothing is driven or held, no
+// job (edge due, or a pulse accepted but not yet started) and no TIP_INIT,
+// disarm or reboot is running, and the last OUT report is 20 ms old (not
+// inside a burst such as a clock sync).
+bool tapster_core_quiet_break_ok(void);
 uint32_t tapster_core_host_timeouts(void);
 
 // USBNIC: web actions (usbnic tapster.c), on the same pulse scheduler. One

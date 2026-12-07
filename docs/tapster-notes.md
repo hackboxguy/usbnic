@@ -144,3 +144,21 @@ tip: it works, no change requests.
 Phase 2b is closed. Link loss with the tip powered, the managed work PC and a clean bench hosttest
 run are recorded above. Possible follow-up (the owner's call): a held-lines mask in GET_STATUS, so
 a host tool can see that the device released a held line even if the SAFETY event was lost.
+
+## Recorder writes and HID clients (soft hold-off)
+
+A flight-recorder write is a 4 KB sector erase with interrupts off, about 37 ms on the RP2040. On
+the rig, 3 of 12.8k USB events of a HID client that drives the tip directly were delayed up to
+35 ms by one. The edge stamps were right (they are taken on the device); this is about report
+latency, not results.
+
+The app was already busy (no flash writes at all) while the tip is driven and for 1 s after any HID
+report. On top of that it now sets `usbnic_set_quiet_wanted()` while an OUT report came in the last
+2 s or the keep-alive is set. Recorder writes then wait. After 5 minutes of waiting, one write goes
+ahead, but only when `tapster_core_quiet_break_ok()` agrees: no line driven or held, no job (an edge
+due, or a pulse accepted but not yet started), no TIP_INIT, disarm or reboot, and 20 ms since the
+last OUT report. Then the hold resumes. The busy rule is unchanged and has no cap: a running job,
+an endless train included, and a held level keep the recorder off for as long as they last.
+Being armed is not a reason: an armed tip idles for hours.
+
+`/api/info`: `app.quiet`, and `rec_quiet` (`wanted`, `held`, `deferred`, `forced`).

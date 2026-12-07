@@ -64,6 +64,10 @@ typedef struct {
      * shorter; the longest main-loop pass (a flight-recorder write, /api/info
      * loop_max_us) is ~160 ms, so not below ~500. */
     uint16_t watchdog_ms;
+    /* Asked just before the cap of usbnic_set_quiet_wanted() lets a held
+     * flight-recorder write through: true if interrupts may go off for one
+     * flash erase now (nothing driven, no edge due). NULL = any moment. */
+    bool (*quiet_break_ok)(void);
 } usbnic_app_t;                             /* any callback/pointer may be NULL */
 
 extern const usbnic_app_t usbnic_app;      /* defined by the app */
@@ -74,6 +78,16 @@ usbnic_net_state_t usbnic_net_state(void);
  * (flight recorder; interrupts would be off for 100-250 ms). Pending snapshots
  * are written once the app is idle again. */
 void usbnic_set_busy(bool busy);
+
+/* Softer than busy: the app would like flash writes kept away for now (a
+ * host client is talking to it, a keep-alive is set), but nothing breaks if
+ * one lands. Only the flight recorder looks at it: its writes wait, and after
+ * holding one write for 5 minutes (QUIET_CAP_MS, core/diag/quiet_gate.h)
+ * that write goes ahead at a moment the app's quiet_break_ok() agrees to,
+ * then the hold resumes. Unlike busy it does not refuse firmware updates,
+ * delay the trial's buy, or block bootsel. Main loop only; may be set every
+ * pass. /api/info "rec_quiet" shows the state. */
+void usbnic_set_quiet_wanted(bool want);
 
 /* Reboot into the bootloader, as POST /api/bootsel does: from the next
  * main-loop pass, the app's shutdown() runs and then the reboot. */

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "quiet_gate.h"
 #include "tapster_core.h"
 #include "tapster_hal.h"
 
@@ -689,6 +690,93 @@ static void test_usbnic_button_max_press(void)
     reset(C_OFF);
 }
 
+// USBNIC: the recorder's soft hold-off. quiet_wanted while a client talks
+// (OUT in the last 2 s, keep-alive set); a write forced by the cap
+// (core/diag/quiet_gate.c, ok_now = tapster_core_quiet_break_ok) never lands
+// while a pulse is accepted or running, a line is held, a train runs or
+// TIP_INIT runs, nor within 20 ms of an OUT report.
+static void test_usbnic_quiet(void)
+{
+    printf("test_usbnic_quiet\n");
+    reset(C_PLAYING);
+    run_us(2100000);
+    CHECK(!tapster_core_quiet_wanted(), "quiet wanted with no client");
+    CHECK(tapster_core_quiet_break_ok(), "break refused while idle");
+
+    uint8_t a0[1] = {0};
+    send(TP_CMD_GET_STATUS, 1, a0, 1);
+    CHECK(tapster_core_quiet_wanted(), "no quiet after an OUT report");
+    CHECK(!tapster_core_quiet_break_ok(), "break allowed right after an OUT report");
+    run_us(25000);
+    CHECK(tapster_core_quiet_break_ok(), "break refused 25 ms after an OUT report");
+    run_us(1900000);
+    CHECK(tapster_core_quiet_wanted(), "quiet over before 2 s");
+    run_us(100000);
+    CHECK(!tapster_core_quiet_wanted(), "quiet still wanted after 2 s");
+
+    uint16_t inforce = 0;
+    CHECK(host_timeout(500, &inforce) == TP_OK && inforce == 500, "SET_HOST_TIMEOUT");
+    run_us(5000000);                        // the client has gone quiet: no train to stop
+    CHECK(tapster_core_quiet_wanted(), "keep-alive set but no quiet");
+    CHECK(tapster_core_quiet_break_ok(), "break refused while idle with keep-alive");
+    CHECK(host_timeout(0, &inforce) == TP_OK && inforce == 0, "keep-alive off");
+    run_us(2100000);
+    CHECK(!tapster_core_quiet_wanted(), "quiet after keep-alive off");
+
+    // a held recorder write at its cap: the gate asks the core for the moment
+    quiet_gate_t g = {0};
+    uint32_t t = 1000;
+    CHECK(!quiet_gate_step(&g, true, true, false, tapster_core_quiet_break_ok, t), "not held");
+    t += QUIET_CAP_MS;
+#define GATE() quiet_gate_step(&g, true, true, false, tapster_core_quiet_break_ok, t)
+
+    uint8_t p[6] = {0x01, 0xF4, 0x01, 0, 0, 1};    // one 50 ms pulse
+    send(TP_CMD_PULSE, 2, p, 6);                   // accepted, first edge not yet
+    CHECK(!tapster_core_quiet_break_ok() && !GATE(), "released before the first edge");
+    run_us(30000);                                 // 30 ms into the pulse: gap ok, pulse high
+    CHECK((out_pins & 1) == 1, "pulse not high");
+    CHECK(!tapster_core_quiet_break_ok() && !GATE(), "released during a pulse");
+    run_us(30000);                                 // the pulse is over
+    CHECK((out_pins & 1) == 0, "pulse still high");
+    CHECK(GATE(), "not released after the pulse");
+    CHECK(g.forced_n == 1, "forced %u", (unsigned)g.forced_n);
+
+    // later steps of the same forced write: vetoed by a held level
+    level(TP_SIG_PULSE, 1);
+    run_us(30000);
+    CHECK(!GATE(), "step during a held PULSE line");
+    level(TP_SIG_PULSE, 0);
+    run_us(30000);
+    CHECK(GATE(), "step refused after the release");
+    level(TP_SIG_ON, 1);
+    run_us(30000);
+    CHECK(!GATE(), "step during a held ON button");
+    level(TP_SIG_ON, 0);
+    run_us(30000);
+    CHECK(GATE(), "step refused after the ON release");
+
+    endless(++seqn);
+    run_us(500000);
+    CHECK(!GATE(), "step during an endless train");
+    uint8_t ab[1] = {0x01};
+    send(TP_CMD_ABORT, ++seqn, ab, 1);
+    run_us(30000);
+    CHECK(GATE(), "step refused after ABORT");
+
+    clicker = C_OFF;                               // not alive: TIP_INIT presses buttons
+    run_us(1500000);
+    uint8_t ti[1] = {0x01};
+    send(TP_CMD_TIP_INIT, ++seqn, ti, 1);
+    run_us(30000);
+    CHECK(tapster_core_active(), "TIP_INIT not running");
+    CHECK(!GATE(), "step during TIP_INIT");
+    run_us(15000000);                              // PLAY, ON, PLAY with settles and checks
+    CHECK(!tapster_core_active(), "TIP_INIT still running");
+    CHECK(GATE(), "step refused after TIP_INIT");
+    CHECK(g.forced_n == 1, "forced %u", (unsigned)g.forced_n);
+#undef GATE
+}
+
 int main(int argc, char **argv)
 {
     tapster_core_init(&board);
@@ -711,6 +799,7 @@ int main(int argc, char **argv)
     test_usbnic_web();
     test_usbnic_host_timeout();
     test_usbnic_button_max_press();
+    test_usbnic_quiet();
     test_bootloader();      // last: it leaves the core in its reboot state, as
                             // the real device has rebooted by then
     printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);

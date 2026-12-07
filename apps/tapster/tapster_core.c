@@ -25,6 +25,8 @@
 #define CHECK_TIME_MS        1200    // TIP_INIT: how long to look for MCU_PULSE edges
 #define DEFAULT_MAX_PRESS_MS 10000
 #define REBOOT_WAIT_MS       200
+#define QUIET_OUT_MS         2000    // USBNIC: quiet wanted this long after an OUT report
+#define QUIET_GAP_MS         20      // USBNIC: a capped write only in a gap this long
 
 // ---- State -----------------------------------------------------------------
 
@@ -769,6 +771,21 @@ void tapster_core_disarm_for_reboot(void)
 
 bool tapster_core_reboot_pending(void) { return reboot_state != 0; }
 uint16_t tapster_core_host_timeout_ms(void) { return host_timeout_ms; }
+
+bool tapster_core_quiet_wanted(void)
+{
+    return host_timeout_ms != 0 || tapster_hal_now_us() - last_out_us < ms(QUIET_OUT_MS);
+}
+
+bool tapster_core_quiet_break_ok(void)
+{
+    if (tapster_core_active())
+        return false;
+    for (int j = 0; j < TP_MAX_TIPS; j++) // the alarm is armed only for jobs; checked anyway
+        if (jobs[j].active)
+            return false;
+    return tapster_hal_now_us() - last_out_us >= ms(QUIET_GAP_MS);
+}
 uint32_t tapster_core_host_timeouts(void) { return host_timeouts; }
 
 // ---- USBNIC: web actions ----------------------------------------------------

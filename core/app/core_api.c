@@ -96,6 +96,12 @@ static void info_core(json_t *j) {
     json_u32(j, "bb_session", g_bb_session);
     json_u32(j, "bb_writes", g_bb_writes);
     json_u32(j, "bb_slots", blackbox_slots());           /* /api/bb0.txt .. bb<n-1>.txt */
+    json_obj(j, "rec_quiet");                            /* usbnic_set_quiet_wanted */
+    json_bool(j, "wanted", usbnic_quiet_wanted());
+    json_bool(j, "held", g_quiet.held);                  /* a recorder write is waiting for it */
+    json_u32(j, "deferred", g_quiet.deferred);           /* writes it held off */
+    json_u32(j, "forced", g_quiet.forced_n);             /* writes the cap let through */
+    json_obj_end(j);
     json_u32(j, "usb_stalls", g_usb_stalls);
     json_u32(j, "ncm_req_ok", g_stats.ncm_req_ok);
     json_u32(j, "ncm_req_stall", g_stats.ncm_req_stall);

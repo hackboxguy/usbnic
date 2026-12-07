@@ -25,6 +25,7 @@ void app_glue_init(void);        /* core routes, app init(), listen */
 void app_glue_task(void);        /* app task(), net state, actions */
 void app_glue_shutdown(void);    /* before any reboot */
 bool usbnic_app_busy(void);
+bool usbnic_quiet_wanted(void);  /* usbnic_set_quiet_wanted() */
 
 extern uint32_t g_bootsel_at_ms; /* main loop reboots to BOOTSEL then */
 

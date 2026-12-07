@@ -24,5 +24,9 @@ size_t logring_used(void);
 /* Copy from absolute position pos; stops at the end of the log or at bytes
  * already overwritten (returns fewer than len then). */
 size_t logring_read(uint32_t pos, char *dst, size_t len);
+/* The bytes from absolute position pos as they lie in the ring: a pointer
+ * and how many follow without a wrap (*len), or NULL if pos is not in the
+ * ring (overwritten, or not written yet). Valid until the next LOG(). */
+const char *logring_span(uint32_t pos, size_t *len);
 
 #endif

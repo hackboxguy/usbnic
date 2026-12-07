@@ -16,6 +16,7 @@
 #include "stats.h"
 #include "tcp_service.h"
 #include "usbtrace.h"
+#include "ws_server.h"
 #include "usbnic_version.h"
 #include "usbnic/app.h"
 
@@ -52,7 +53,7 @@ void usb_evt_latency(void) {
     usb_evt_pending_since = 0;
     port_irq_restore(s);
     if (!since) return;
-    uint32_t lat = port_time_us() - since;
+    uint32_t lat = port_time_us() - (since & ~1u);   /* the stamp's |1 could make it 1 us late: -1 */
     if (lat > g_stats.usb_evt_lat_max_us) g_stats.usb_evt_lat_max_us = lat;
     g_stats.usb_evt_lat_hist[lat < 100 ? 0 : lat < 1000 ? 1 : lat < 10000 ? 2 : 3]++;
 }
@@ -131,6 +132,8 @@ int main(void) {
         PROF(7, blackbox_task());
         PROF(8, app_glue_task());           /* the app's task(), net state, actions */
         PROF(9, tcp_services_flush());      /* raw TCP: this pass's sends as one segment */
+        PROF(11, ws_task());                /* WebSocket: input, app callbacks, output (index 11
+                                               at this position: indices 0-10 keep their meaning) */
 #ifdef USBNIC_EXP_POWERLOG
         { void port_exp_task(void); port_exp_task(); }
 #endif

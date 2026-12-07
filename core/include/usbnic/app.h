@@ -20,6 +20,7 @@
 #include "usbnic/http.h"
 #include "usbnic/json.h"
 #include "usbnic/usb.h"
+#include "usbnic/ws.h"
 
 /* Version of the HTTP API in this header (/api/session, /api/info, /api/actions,
  * /api/action/<id>, /api/job). Bumped on incompatible changes; clients (the

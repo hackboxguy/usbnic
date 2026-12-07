@@ -211,3 +211,15 @@ void ws_handshake_check(const http_guard_t *g, const char *hdrs, size_t len, ws_
     o->why = "ok";
     ws_accept_key(key, o->accept);
 }
+
+size_t ws_101(char *out, size_t max, const char *accept) {
+    static const char a[] = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                            "Connection: Upgrade\r\nSec-WebSocket-Accept: ";
+    static const char b[] = "\r\nSec-WebSocket-Protocol: " WS_PROTOCOL "\r\n\r\n";
+    size_t al = strlen(accept), n = sizeof a - 1 + al + sizeof b - 1;
+    if (n > max) return 0;
+    memcpy(out, a, sizeof a - 1);
+    memcpy(out + sizeof a - 1, accept, al);
+    memcpy(out + sizeof a - 1 + al, b, sizeof b - 1);
+    return n;
+}

@@ -13,6 +13,7 @@ const char *http_reason(int s) {
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 414: return "URI Too Long";
+    case 426: return "Upgrade Required";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
@@ -62,6 +63,7 @@ size_t http_resp_head(char *out, size_t max, int status, const char *ctype, uint
     put_u32(&o, len);
     puts_(&o, "\r\n" HTTP_SEC_HEADERS);
     if (status == 405) puts_(&o, "Allow: GET, POST\r\n");
+    if (status == 426) puts_(&o, "Sec-WebSocket-Version: 13\r\n");   /* RFC 6455 4.4 */
     if (strncmp(ctype, "text/html", 9) == 0)
         puts_(&o, strcmp(path, "/system") == 0 || strcmp(path, "/system.html") == 0 ? HTTP_SYSTEM_CSP
                                                                                       : HTTP_APP_CSP);

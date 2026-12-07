@@ -9,6 +9,10 @@
  *   POST /api/bootsel       app shutdown(), then reboot into the UF2 bootloader
  *   POST /api/diag/reset-max  restart the high-water marks in /api/info (tests
  *                           measure the peak of one section at a time)
+ *   POST /api/diag/usb-reconnect  leave the bus for 0.5 s and come back: the
+ *                           host sees an unplug and a new device (tests of
+ *                           what an unplug does, without cutting power)
+ *   GET  /api/ws            the WebSocket stream (core/ws, usbnic/ws.h)
  *   actions and jobs: action.c; firmware update (/api/fw): fwupdate.c
  *
  * The server checks Host on every request and token + Origin on every POST.
@@ -35,6 +39,8 @@
 #include "usbnic_config.h"
 #include "usbnic_version.h"
 #include "usbtrace.h"
+#include "lwip/timeouts.h"
+#include "ws_server.h"
 
 uint32_t g_bootsel_at_ms;
 const char *usbnic_usb_layout(void);
@@ -165,6 +171,7 @@ static void info_core(json_t *j) {
     json_u32(j, "log_irq_drops", g_log_irq_drops);
     json_bool(j, "app_busy", usbnic_app_busy());
     json_u32(j, "busy_toggles", usbnic_busy_toggles());     /* busy periods since boot; the log has a few */
+    ws_info(j);                                 /* the WebSocket stream */
     json_arr(j, "tcp");                         /* raw TCP services (usbnic/tcp.h) */
     for (int i = 0; i < tcp_services_count(); i++) {
         tcp_svc_info_t t;
@@ -333,10 +340,37 @@ static void reset_max_end(usbnic_req_t *r, bool complete) {
     memset(g_stats.usb_evt_lat_hist, 0, sizeof g_stats.usb_evt_lat_hist);
     memset(g_stats.loop_part_max, 0, sizeof g_stats.loop_part_max);
     g_http_stats.conns_max = g_http_stats.conns;
+    ws_reset_max();
     usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true}");
 }
 
+/* usb-reconnect: answered first, then off the bus 0.2 s later (the answer
+ * is out by then), back 0.5 s after that. The host sees an unplug: the
+ * device is unmounted (net state DOWN, which ends jobs, raw TCP connections
+ * and the stream), then enumerated again. */
+static void usb_back(void *arg) {
+    (void)arg;
+    LOG("usb: reconnecting (diag)");
+    tud_connect();
+}
+
+static void usb_off(void *arg) {
+    (void)arg;
+    tud_disconnect();
+    sys_timeout(500, usb_back, NULL);
+}
+
+static void usb_reconnect_end(usbnic_req_t *r, bool complete) {
+    if (!complete) return;
+    const char *why = usbnic_bootloader_blocked();       /* not during an update or a trial */
+    if (why) { json_error(r, 409, why); return; }
+    LOG("http: usb-reconnect: leaving the bus for 0.5 s");
+    sys_timeout(200, usb_off, NULL);
+    usbnic_resp_printf(r, 200, "application/json", "{\"ok\":true,\"off_ms\":500}");
+}
+
 static const usbnic_post_ops_t reset_max_ops = {NULL, NULL, reset_max_end};
+static const usbnic_post_ops_t usb_reconnect_ops = {NULL, NULL, usb_reconnect_end};
 static const usbnic_post_ops_t csrf_ops = {NULL, NULL, csrf_end};
 static const usbnic_post_ops_t bootsel_ops = {NULL, NULL, bootsel_end};
 
@@ -359,6 +393,8 @@ void core_api_init(void) {
     usbnic_http_post("/api/csrf-check", &csrf_ops, 1024);
     usbnic_http_post("/api/bootsel", &bootsel_ops, 1024);
     usbnic_http_post("/api/diag/reset-max", &reset_max_ops, 1024);
+    usbnic_http_post("/api/diag/usb-reconnect", &usb_reconnect_ops, 1024);
+    ws_init();                                       /* the stream's control and log channels */
     action_api_init();
     fwupd_api_init();
 }

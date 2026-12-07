@@ -17,6 +17,8 @@
 #include "logring.h"
 #include "rx_hold.h"
 #include "stats.h"
+#include "ws_handshake.h"
+#include "ws_server.h"
 
 #define HTTP_MAX_CONN     5
 #define HTTP_HEAD_MAX     1024     /* request line + headers */
@@ -279,6 +281,42 @@ static const usbnic_file_t *find_file(const char *path) {
     return NULL;
 }
 
+/* GET /api/ws: the WebSocket handshake (ws_handshake.h). Every check
+ * passes, or the request is answered like any refused one and the open
+ * stream is not touched. On success the connection leaves the HTTP server:
+ * the 101 is queued, the pcb and any bytes after the request go to the
+ * stream (ws_adopt), and this slot is free for the page's next request. */
+static void upgrade(usbnic_req_t *c) {
+    ws_hs_t hs;
+    const char *nl = memchr(c->head, '\n', c->head_fill);
+    if (!c->h.http11 || !nl) {
+        hs.status = 400;
+        hs.why = "not HTTP/1.1";
+    } else {
+        ws_handshake_check(guard, nl + 1, c->head_fill - (size_t)(nl + 1 - c->head), &hs);
+    }
+    if (hs.status) {
+        char origin[64];
+        ws_refused();
+        usbnic_req_header(c, "Origin", origin, sizeof origin);
+        LOG("ws: refused, %d %s (origin %s)", hs.status, hs.why, origin[0] ? origin : "-");
+        error_resp(c, hs.status, hs.why);
+        return;
+    }
+    char r101[WS_101_MAX];
+    size_t n = ws_101(r101, sizeof r101, hs.accept);
+    if (!n || tcp_write(c->pcb, r101, (u16_t)n, TCP_WRITE_FLAG_COPY) != ERR_OK) {
+        error_resp(c, 503, "busy");
+        return;
+    }
+    struct tcp_pcb *pcb = c->pcb;
+    struct pbuf *rx = c->rx;
+    c->rx = NULL;
+    c->pcb = NULL;
+    conn_free(c);                         /* st is S_FREE now: process() stops */
+    ws_adopt(pcb, rx);
+}
+
 static void handle_head(usbnic_req_t *c) {
     g_http_stats.reqs++;
     g_stats.http_reqs++;
@@ -307,6 +345,7 @@ static void handle_head(usbnic_req_t *c) {
     if (c->h.method == HTTP_M_GET) {
         XS_MARK(XS_PARSED);
         if (c->h.has_len && c->h.content_len) { error_resp(c, 400, "body on GET"); return; }
+        if (strcmp(c->h.path, WS_PATH) == 0) { upgrade(c); return; }
         const route_t *r = find_route(c->h.path, false);
         if (r) {
             c->st = S_HANDLER;
@@ -540,7 +579,7 @@ int usbnic_http_abort_all(const char *why) {
         conn_free(c);
         n++;
     }
-    return n;
+    return n + ws_abort_all(why);         /* the stream too */
 }
 
 void usbnic_http_init(const http_guard_t *g, uint16_t port) {

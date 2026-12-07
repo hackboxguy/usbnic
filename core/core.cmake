@@ -38,6 +38,9 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/http/http_resp.c
         ${USBNIC_CORE_DIR}/http/http_server.c
         ${USBNIC_CORE_DIR}/http/json.c
+        ${USBNIC_CORE_DIR}/ws/ws_frame.c
+        ${USBNIC_CORE_DIR}/ws/ws_handshake.c
+        ${USBNIC_CORE_DIR}/ws/ws_server.c
         ${USBNIC_CORE_DIR}/app/core_api.c
         ${USBNIC_CORE_DIR}/app/action.c
         ${USBNIC_CORE_DIR}/app/app_glue.c
@@ -64,7 +67,11 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/net
         ${USBNIC_CORE_DIR}/http
         ${USBNIC_CORE_DIR}/diag
+        ${USBNIC_CORE_DIR}/ws
         ${USBNIC_TINYUSB_NET})
+    # the handshake (SHA-1) runs once per connection: small beats fast
+    # (sha1_block is 1.3 KB at -O3, 0.3 KB at -Os)
+    set_source_files_properties(${USBNIC_CORE_DIR}/ws/ws_handshake.c PROPERTIES COMPILE_OPTIONS -Os)
     # USB trace: wrap the TinyUSB DCD entry points (no SDK changes)
     target_link_options(${target} PRIVATE
         -Wl,--wrap=dcd_event_handler -Wl,--wrap=dcd_edpt_stall)

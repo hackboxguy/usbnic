@@ -56,3 +56,14 @@ size_t logring_read(uint32_t pos, char *dst, size_t len) {
     }
     return n;
 }
+
+const char *logring_span(uint32_t pos, size_t *len) {
+    uint32_t oldest = total - (uint32_t)used;
+    *len = 0;
+    if (pos - oldest >= used) return NULL;       /* not in [oldest, total) */
+    size_t at = (head + LOGRING_SIZE - (size_t)(total - pos)) % LOGRING_SIZE;
+    size_t n = (size_t)(total - pos);
+    if (n > LOGRING_SIZE - at) n = LOGRING_SIZE - at;   /* up to the end of the buffer */
+    *len = n;
+    return ring + at;
+}

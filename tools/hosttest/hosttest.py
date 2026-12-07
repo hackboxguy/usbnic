@@ -36,8 +36,13 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
+
+sys.dont_write_bytecode = True                  # no __pycache__ in the tree
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wsclient  # noqa: E402  (tools/hosttest/wsclient.py, stdlib only)
 
 # from GET /api/session (main() fills them in; these are older firmware's)
 TOKEN_HEADER = "X-Probe-Token"
@@ -330,8 +335,8 @@ def test_page(rep, ip, info):
     rep.check("/api/info has the expected keys", not missing, f"missing {missing}" if missing else
               f"{info['fw_variant']} {info['fw_build']} {info['board']} {info['chip']} {info['ncm_profile']}")
     rep.check("hostname matches uid", info["hostname"].endswith(info["uid"][-4:].lower()), info["hostname"])
-    parts = info.get("loop_part_max", [])     # 11 steps: core/diag/stats.h; older firmware has 8
-    rep.check("/api/info loop_part_max: one peak per main-loop step (11)", len(parts) == 11,
+    parts = info.get("loop_part_max", [])     # 12 steps: core/diag/stats.h (11: the WebSocket step)
+    rep.check("/api/info loop_part_max: one peak per main-loop step (12)", len(parts) == 12,
               f"{len(parts)}: {parts}")
     if "api" in info:                          # phase 2 identity (plan 7.1, 7.2)
         app = info["app"]["name"]
@@ -1535,6 +1540,361 @@ def test_throughput(rep, ip, kb, runs, min_down, min_up, token):
             "upload_work2000_median_Bps": round(up[2000])}
 
 
+# ---------------------------------------------------------------- WebSocket stream
+
+def ws_ch(hello, name):
+    """channel number of name from the hello message, or None"""
+    ch = hello.get("channels", [])
+    return ch.index(name) + 1 if name in ch else None
+
+
+def ws_alive(ws, payload=b"alive?"):
+    """the stream answers a ping with the same payload"""
+    try:
+        ws.send_frame(wsclient.OP_PING, payload)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            _, op, p, _ = ws.recv_frame(deadline - time.monotonic())
+            if op == wsclient.OP_PONG:
+                return p == payload
+            if op == wsclient.OP_CLOSE:
+                return False
+    except (OSError, wsclient.WsClosed):
+        return False
+    return False
+
+
+def ws_close_code(ws, timeout=3.0):
+    """read until the device closes: its close code (None: no close frame),
+    and whether the TCP connection then ended too"""
+    code = "none"
+    try:
+        while True:
+            ws.recv(timeout)
+    except wsclient.WsClosed as e:
+        code = e.code
+    except (socket.timeout, OSError):
+        return "timeout", False
+    ended = False
+    try:
+        while True:
+            ws.recv_frame(timeout)
+    except wsclient.WsClosed:
+        ended = True
+    except ConnectionResetError:
+        ended = True
+    except (socket.timeout, OSError):
+        ended = False
+    ws.sock.close()
+    return code, ended
+
+
+def ws_quiet_for(ws, ch, secs):
+    """messages on channel ch within secs"""
+    n = 0
+    deadline = time.monotonic() + secs
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return n
+        try:
+            c, _, _ = ws.recv(left)
+            n += c == ch
+        except socket.timeout:
+            return n
+
+
+def test_ws(rep, ip, info, token, app, min_ws, kb, runs):
+    """The WebSocket stream (usbnic/ws.h): the handshake checks, takeover,
+    the protocol rules, the log channel, and on probe the throughput
+    channel, HTTP alongside, and an unplug (usb-reconnect). Returns the
+    tx_drops the re-enumeration caused (expected, not a failure)."""
+    rep.section("WebSocket stream (/api/ws)")
+    if "ws" not in info:
+        print("  SKIP  no WebSocket stream in /api/info (older firmware)")
+        return 0
+    ws_info = lambda: get_info(ip)["ws"]                     # noqa: E731
+    s0 = ws_info()
+
+    # ---- the handshake
+    try:
+        a = wsclient.WsClient(ip, token)
+        hello = a.recv_control()
+        rep.check("valid handshake: 101, accept key, protocol usbnic.1 (not the token)",
+                  a.protocol == "usbnic.1" and token not in json.dumps(a.headers), f"protocol {a.protocol}")
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("valid handshake: 101", False, repr(e))
+        return 0
+    rep.check("hello on the control channel: api, channels incl. log",
+              hello.get("hello") == 1 and hello.get("api") == info.get("api") and "log" in hello.get("channels", []),
+              json.dumps(hello))
+    host = info["hostname"]
+    bad_tok = "0" * len(token) if token != "0" * len(token) else "1" * len(token)
+    cases = [
+        ("no Origin", dict(origin=False), 403, "no origin"),
+        ("Origin http://evil.example", dict(origin="http://evil.example"), 403, "bad origin"),
+        ("Origin null", dict(origin="null"), 403, "bad origin"),
+        ("Origin with a port", dict(origin=f"http://{ip}:80"), 403, "bad origin"),
+        ("Origin https://", dict(origin=f"https://{ip}"), 403, "bad origin"),
+        ("Origin of another device-like name", dict(origin=f"http://{host}.local.evil.example"), 403, "bad origin"),
+        ("Host evil.example (DNS rebinding)", dict(host="evil.example", origin="http://evil.example"), 403, "bad host"),
+        ("no subprotocol header", dict(protocols=False), 403, "no protocol"),
+        ("the token without usbnic.1", dict(protocols=f"t.{token}"), 403, "no protocol"),
+        ("usbnic.1 without the token", dict(protocols="usbnic.1"), 403, "no token"),
+        ("a wrong token", dict(protocols=f"usbnic.1, t.{bad_tok}"), 403, "bad token"),
+        ("the token one character short", dict(protocols=f"usbnic.1, t.{token[:-1]}"), 403, "bad token"),
+        ("version 8", dict(version="8"), 426, "version"),
+        ("no version", dict(version=False), 426, "version"),
+        ("a bad key", dict(key="c2hvcnQ="), 400, "bad key"),
+        ("not an upgrade (no Upgrade header)",
+         dict(request=f"GET /api/ws HTTP/1.1\r\nHost: {ip}\r\nOrigin: http://{ip}\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                      f"Sec-WebSocket-Protocol: usbnic.1, t.{token}\r\n\r\n".encode()), 400, "not an upgrade"),
+        ("HTTP/1.0",
+         dict(request=f"GET /api/ws HTTP/1.0\r\nHost: {ip}\r\nOrigin: http://{ip}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                      f"Sec-WebSocket-Protocol: usbnic.1, t.{token}\r\n\r\n".encode()), 400, "not HTTP/1.1"),
+    ]
+    refused_ok, leaks, detail = 0, [], []
+    for name, kw, want, why in cases:
+        try:
+            wsclient.WsClient(ip, token, **kw).drop()
+            got, gwhy, hdrs, body = 101, "", {}, b""
+        except wsclient.WsRefused as e:
+            got, hdrs, body = e.status, e.headers, e.body
+            try:
+                gwhy = json.loads(body).get("why", "")
+            except ValueError:
+                gwhy = ""
+        except OSError as e:
+            got, gwhy, hdrs, body = repr(e), "", {}, b""
+        ok = got == want and gwhy == why
+        if want == 426:
+            ok &= hdrs.get("sec-websocket-version") == "13"
+        if token.encode() in body or any(token in v for v in hdrs.values()):
+            leaks.append(name)
+        refused_ok += ok
+        if not ok:
+            detail.append(f"{name}: {got} {gwhy!r}")
+    n_host = sum(1 for c in cases if c[3] == "bad host")       # the server's Host check: before the stream's own
+    rep.check(f"{len(cases)} bad handshakes each refused with its status and reason (426 with "
+              "Sec-WebSocket-Version: 13)", refused_ok == len(cases), "; ".join(detail) or "all as expected")
+    rep.check("no refusal echoes the token", not leaks, ", ".join(leaks))
+    s1 = ws_info()
+    rep.check("a failing handshake never disturbs the open stream: it still answers, no takeover, no close",
+              ws_alive(a) and s1["takeovers"] == s0["takeovers"] and s1["closes"] == s0["closes"]
+              and s1["refused"] - s0["refused"] == len(cases) - n_host,
+              f"refused +{s1['refused'] - s0['refused']}, takeovers +{s1['takeovers'] - s0['takeovers']}, "
+              f"closes +{s1['closes'] - s0['closes']}")
+    try:
+        v = wsclient.WsClient(ip, token, host=f"{host}.local", origin=f"http://{host}.local")
+        v.recv_control()
+        took = ws_close_code(a)[0]
+        rep.check("a valid handshake from <host>.local takes over: the older stream gets close 4000",
+                  took == 4000 and ws_info()["takeovers"] == s1["takeovers"] + 1, f"older stream: {took}")
+        a = v
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("valid handshake from <host>.local takes over", False, repr(e))
+
+    # ---- control channel
+    a.control({"sub": "no.such.channel"})
+    r = a.recv_control()
+    rep.check("subscribing to an unknown channel: ok false, the stream stays",
+              r == {"sub": "no.such.channel", "ok": False, "why": "unknown channel"} and ws_alive(a), json.dumps(r))
+    a.send_frame(wsclient.OP_PING, b"x" * 125)
+    _, op, p, masked = a.recv_frame(3)
+    rep.check("ping with 125 bytes -> pong with the same bytes, unmasked", op == wsclient.OP_PONG and p == b"x" * 125
+              and not masked, f"op {op}, {len(p)} B")
+
+    # ---- the log channel: the ring first, then only new lines; idle = quiet
+    lch = ws_ch(hello, "log")
+    a.control({"sub": "log"})
+    r = a.recv_control()
+    first, t_end = b"", time.monotonic() + 3
+    while time.monotonic() < t_end:
+        try:
+            c, text, p = a.recv(0.5)
+        except socket.timeout:
+            break
+        if c == lch:
+            first += p
+    rep.check("log channel: the ring arrives first (binary)", r.get("ok") is True and b"ws: stream open" in first,
+              f"{len(first)} B")
+    n = ws_quiet_for(a, lch, 5.0)
+    rep.check("log channel on an idle device: quiet for 5 s (the stream does not feed itself)", n == 0,
+              f"{n} message(s)")
+    req(ip, "GET", "/no-such-page-ws-log-check")
+    got, t_end = b"", time.monotonic() + 3
+    while b"no-such-page-ws-log-check" not in got and time.monotonic() < t_end:
+        try:
+            c, _, p = a.recv(0.5)
+            if c == lch:
+                got += p
+        except socket.timeout:
+            pass
+    rep.check("a new log line arrives on the stream", b"no-such-page-ws-log-check" in got, f"{len(got)} B")
+    code = a.close(1000)
+    rep.check("close handshake: the device answers close 1000", code == 1000, str(code))
+
+    # ---- protocol violations: each closed with its code, then the TCP connection
+    viol = [
+        ("an unmasked frame", lambda w: w.send_frame(wsclient.OP_TEXT, b"0{}", mask=False), 1002),
+        ("RSV1 set", lambda w: w.send_frame(wsclient.OP_TEXT, b"0{}", rsv=4), 1002),
+        ("opcode 3", lambda w: w.send_frame(3, b"0"), 1002),
+        ("a ping of 126 bytes", lambda w: w.send_frame(wsclient.OP_PING, b"p" * 126), 1002),
+        ("a 16-bit length for 5 bytes", lambda w: w.send_frame(wsclient.OP_BIN, b"0abcd", len_form=16), 1002),
+        ("close code 1005 in a frame", lambda w: w.send_frame(wsclient.OP_CLOSE, struct.pack("!H", 1005)), 1002),
+        ("text with byte 0x80", lambda w: w.send_frame(wsclient.OP_TEXT, b'0{"sub":"\x80"}'), 1007),
+        ("text with a newline", lambda w: w.send_frame(wsclient.OP_TEXT, b'0{"sub":"log"}\n'), 1007),
+        ("a 300-byte message", lambda w: w.send_frame(wsclient.OP_BIN, b"1" * 300), 1009),
+        ("a fragmented message", lambda w: w.send_frame(wsclient.OP_TEXT, b"0{", fin=False), 1009),
+        ("a message on channel 9", lambda w: w.send_text(9, "{}"), 1003),
+        ("binary on the control channel", lambda w: w.send_bin(0, b"{}"), 1003),
+        ("an unknown command", lambda w: w.control({"x": 1}), 1003),
+    ]
+    bad = []
+    for name, act, want in viol:
+        try:
+            w = wsclient.WsClient(ip, token)
+            w.recv_control()
+            act(w)
+            code, ended = ws_close_code(w)
+        except Exception as e:                                  # noqa: BLE001
+            code, ended = repr(e), False
+        if code != want or not ended:
+            bad.append(f"{name}: {code}{'' if ended else ', TCP still open'}")
+    rep.check(f"{len(viol)} protocol violations: each closed with its code (1002/1003/1007/1009), "
+              "then the connection ends", not bad, "; ".join(bad) or "all as expected")
+
+    # ---- a page that vanished: the next one opens normally
+    try:
+        w = wsclient.WsClient(ip, token)
+        w.recv_control()
+        before = ws_info()
+        w.drop()
+        time.sleep(0.5)
+        w2 = wsclient.WsClient(ip, token)
+        w2.recv_control()
+        after = ws_info()
+        rep.check("a connection reset by the page (no close frame): the next one opens, no takeover needed",
+                  ws_alive(w2) and after["takeovers"] == before["takeovers"], f"last_close {after['last_close']!r}")
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("reconnect after a reset", False, repr(e))
+        w2 = wsclient.WsClient(ip, token)
+        w2.recv_control()
+
+    # ---- HTTP alongside: the stream holds none of the 5 HTTP slots
+    held, ev0 = [], get_info(ip)
+    try:
+        for _ in range(5):
+            k = http.client.HTTPConnection(ip, 80, timeout=5)
+            k.request("GET", "/favicon.svg", headers={"Host": ip})
+            k.getresponse().read()
+            held.append(k)
+        held[0].request("GET", "/api/info", headers={"Host": ip})     # asked on a held one: no 6th connection
+        ev1 = json.loads(held[0].getresponse().read())
+        rep.check("with the stream open, 5 keep-alive HTTP connections are held and served at once "
+                  "(the stream holds none of the 5 slots)",
+                  ws_alive(w2) and ev1["http_conns"] == 5 and ev1["http_refused"] == ev0["http_refused"]
+                  and ev1["http_evicted"] == ev0["http_evicted"],
+                  f"http_conns {ev1['http_conns']}, refused +{ev1['http_refused'] - ev0['http_refused']}, "
+                  f"evicted +{ev1['http_evicted'] - ev0['http_evicted']}")
+    except OSError as e:
+        rep.check("5 keep-alive HTTP connections with the stream open", False, repr(e))
+    finally:
+        for k in held:
+            k.close()
+
+    drops = 0
+    sch = ws_ch(hello, "probe.stream")
+    if app == "probe" and sch:
+        w2.control({"sub": "probe.stream"})
+        w2.recv_control()
+        rates, errs = [], []
+        req(ip, "POST", "/api/diag/reset-max", headers={TOKEN_HEADER: token})
+        for i in range(runs):
+            r = wsclient.stream_run(w2, sch, kb, check_every=8)
+            rates.append(r["rate"])
+            errs.append(r["seq_errors"] + r["pattern_errors"] + (r["messages"] != kb) + ((r["done"] or {}).get("done") != kb))
+            print(f"        stream {i + 1}: {r['rate']:9.0f} B/s  {r['messages']} messages, device {r['done']}")
+        i1 = get_info(ip)
+        rep.check(f"probe.stream {runs} x {kb} KB: every message, in order, pattern intact", not any(errs), str(errs))
+        med = statistics.median(rates)
+        rep.check(f"probe.stream median >= {min_ws} B/s", med >= min_ws,
+                  f"median {med:.0f} B/s, min {min(rates):.0f}, max {max(rates):.0f}")
+        print(f"        during the stream: loop_part_max {i1['loop_part_max']} (11: WebSocket step), "
+              f"queued per pass max {i1['ws']['queued_max']} B, lwip_mem_max {i1['lwip_mem_max']}, "
+              f"txq_spills {i1['txq_spills']}")
+        # HTTP while streaming
+        res = {}
+        th = threading.Thread(target=lambda: res.update(wsclient.stream_run(w2, sch, kb, check_every=8)))
+        th.start()
+        ok_http, n_http = 0, 0
+        while th.is_alive() and n_http < 200:
+            try:
+                s, _, _ = req(ip, "GET", "/api/info" if n_http % 2 else "/")
+                ok_http += s == 200
+            except OSError:
+                pass
+            n_http += 1
+        th.join(60)
+        rep.check("page and /api/info answered while streaming; the stream complete and intact",
+                  ok_http == n_http and n_http > 0 and res.get("seq_errors") == 0 and res.get("pattern_errors") == 0
+                  and res.get("messages") == kb, f"HTTP {ok_http}/{n_http}, stream {res.get('rate', 0):.0f} B/s")
+
+        # an unplug without cutting power: the device leaves the bus and comes back
+        w2.control({"sub": "log"})
+        w2.recv_control()
+        d0 = get_info(ip)
+        s, _, b = req(ip, "POST", "/api/diag/usb-reconnect", headers={TOKEN_HEADER: token})
+        time.sleep(3)
+        back = wait_info(ip, 40)
+        if s != 200 or back is None:
+            rep.check("usb-reconnect: the device comes back", False, f"{s} {b[:60]!r}")
+        else:
+            drops = back["tx_drops"] - d0["tx_drops"]
+            try:
+                n = wsclient.WsClient(ip, token)
+                n.recv_control()
+                reopened = ws_alive(n)
+                n.close()
+            except Exception as e:                              # noqa: BLE001
+                reopened = repr(e)
+            rep.check("USB unplug (usb-reconnect): the stream is ended (last_close 'USB link down'), "
+                      "a new one opens after", back["usb_mounts"] > d0["usb_mounts"] and reopened is True
+                      and back["ws"]["closes"] > d0["ws"]["closes"] and back["ws"]["last_close"] == "USB link down",
+                      f"usb_mounts +{back['usb_mounts'] - d0['usb_mounts']}, last_close {back['ws']['last_close']!r}, "
+                      f"reopened {reopened}")
+        w2.sock.close()
+    else:
+        w2.close()
+
+    # ---- liveness: a page that answers nothing is pinged at 15 s, closed at 30 s
+    try:
+        q = wsclient.WsClient(ip, token)
+        q.recv_control()
+        t0 = time.monotonic()
+        ping_at, code = None, None
+        while time.monotonic() - t0 < 40:
+            try:
+                _, op, _, _ = q.recv_frame(40 - (time.monotonic() - t0))
+            except (wsclient.WsClosed, OSError):
+                break
+            if op == wsclient.OP_PING and ping_at is None:
+                ping_at = time.monotonic() - t0
+            if op == wsclient.OP_CLOSE:
+                code = "close"
+                break
+        closed_at = time.monotonic() - t0
+        q.sock.close()
+        rep.check("a silent page: pinged after ~15 s, closed after ~30 s (unanswered ping)",
+                  ping_at is not None and 14 <= ping_at <= 17 and code == "close" and 29 <= closed_at <= 33,
+                  f"ping at {ping_at and round(ping_at, 1)} s, close at {round(closed_at, 1)} s")
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("liveness ping and close", False, repr(e))
+    return drops
+
+
 # ---------------------------------------------------------------- reflash
 
 def wait_info(ip, timeout):
@@ -1829,6 +2189,7 @@ def checks():
     ap.add_argument("--min-down", type=int, default=400000, help="download floor, B/s")
     ap.add_argument("--min-up", type=int, default=300000, help="upload floor, B/s")
     ap.add_argument("--skip-throughput", action="store_true")
+    ap.add_argument("--min-ws", type=int, default=400000, help="WebSocket stream floor, B/s (plan: 400 KB/s)")
     ap.add_argument("--skip-stall", action="store_true", help="skip the 25 s stalled-connection test")
     ap.add_argument("--reflash", metavar="UF2", help="finish with a software-BOOTSEL reflash of UF2")
     ap.add_argument("--fw", nargs=2, metavar=("A.fw", "B.fw"),
@@ -1877,6 +2238,7 @@ def checks():
         test_csrf(rep, a.ip, info, token)
     mp.mark("link, page, dns, mdns, csrf")
     stall_ran = False
+    ws_drops = 0
     app = info.get("app", {}).get("name", "probe")   # phase 1 firmware: probe
     if own_server(a.ip):
         test_http_server(rep, a.ip, info)
@@ -1896,6 +2258,8 @@ def checks():
             else:
                 print(f"  SKIP  app tests (no tests for app '{app}')")
             mp.mark("actions")
+            ws_drops = test_ws(rep, a.ip, info, token, app, a.min_ws, min(a.kb, 4096), a.runs)
+            mp.mark("websocket")
             test_page_shell(rep, a.ip, info)
             mp.mark("page shell (browser)")
     tp = None
@@ -1916,8 +2280,9 @@ def checks():
     # TX never drops on a timeout. The counter also counts frames lwIP sends
     # while USB is not ready yet (at boot: DHCP/mDNS/ARP before the host
     # selects the data interface), so check only the change during this run.
-    d = end.get("tx_drops", 0) - start.get("tx_drops", 0)
-    rep.check("no TX drops during the run", d == 0, f"+{d}")
+    d = end.get("tx_drops", 0) - start.get("tx_drops", 0) - ws_drops
+    rep.check("no TX drops during the run", d == 0, f"+{d}" + (f" (and {ws_drops} while the device was "
+              "off the bus for usb-reconnect: expected)" if ws_drops else ""))
     print(f"        tx_drops={end.get('tx_drops')} in total: frames sent before USB was ready "
           f"(boot, re-enumeration), not drops under load; txq_max={end.get('txq_max')}")
     print(f"        lwip_mem_max={end.get('lwip_mem_max')} usb_stalls={end.get('usb_stalls')}")

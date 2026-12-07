@@ -2,7 +2,7 @@
 #
 # probe: USB-NIC diagnostics app (reference + regression test).
 # Identity (USB IDs, strings, hostname): app_config.h.
-set(USBNIC_APP_REQUIRES   WS2812)
+set(USBNIC_APP_REQUIRES   )               # any board: the core drives either LED kind
 set(USBNIC_APP_MIN_RAM_KB 128)
 
 function(usbnic_app_configure target)

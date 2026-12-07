@@ -249,6 +249,23 @@ int main(void) {
         q = BASE; q.origin = lo; EXPECT(q, 403, "bad origin");
         q = BASE; q.key = "dGhlIHNhbXBsZSBub25jZQ==        x"; EXPECT(q, 400, "bad key");
     }
+    /* an empty guard token (not set yet) matches nothing: "t." must not pass */
+    {
+        http_guard_t e = G;
+        e.token = "";
+        const char *protos[] = {"usbnic.1, t.", "usbnic.1, t.,t.", "usbnic.1,t. ", "usbnic.1, t." TOK, "usbnic.1"};
+        for (size_t i = 0; i < sizeof protos / sizeof protos[0]; i++) {
+            char buf[512];
+            int n = snprintf(buf, sizeof buf, "Host: 10.202.28.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                             "Origin: http://10.202.28.1\r\nSec-WebSocket-Protocol: %s\r\n\r\n", protos[i]);
+            ws_hs_t r;
+            ws_handshake_check(&e, buf, (size_t)n, &r);
+            CHECK_EQ_INT(r.status, 403);
+            CHECK_EQ_STR(r.why, "no token");
+        }
+    }
+
     /* checks run in the documented order: the first failing one is reported */
     q = BASE; q.host = "evil.example"; q.origin = NULL; q.protocol = NULL; EXPECT(q, 403, "bad host");
     q = BASE; q.version = "8"; q.key = NULL; EXPECT(q, 426, "version");
@@ -277,6 +294,23 @@ int main(void) {
         }
         CHECK_EQ_INT(wrong, 0);
         CHECK(ok > 0 && bad > 0);
+    }
+
+    /* the 101 answer */
+    {
+        static const char want[] = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+            "Sec-WebSocket-Protocol: usbnic.1\r\n\r\n";
+        char out[WS_101_MAX + 8];
+        memset(out, 0x55, sizeof out);
+        size_t n = ws_101(out, WS_101_MAX, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        CHECK_EQ_INT(n, sizeof want - 1);
+        CHECK(memcmp(out, want, n) == 0);
+        CHECK_EQ_INT((unsigned char)out[n], 0x55);              /* nothing past it */
+        CHECK(n <= WS_101_MAX);
+        CHECK_EQ_INT(ws_101(out, n, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), n);     /* exact fit */
+        CHECK_EQ_INT(ws_101(out, n - 1, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), 0);
+        CHECK(strstr(want, TOK) == NULL);
     }
 
     UTEST_MAIN_END();

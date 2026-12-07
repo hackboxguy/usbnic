@@ -62,4 +62,10 @@ typedef struct {
  * long"), never compared truncated. Only the first line of a header counts. */
 void ws_handshake_check(const http_guard_t *g, const char *hdrs, size_t len, ws_hs_t *out);
 
+/* The 101 answer for an accepted handshake: the accept key and the
+ * subprotocol "usbnic.1" (never the token). Returns its length, or 0 if
+ * out (max bytes) is too small. */
+#define WS_101_MAX 192
+size_t ws_101(char *out, size_t max, const char *accept);
+
 #endif

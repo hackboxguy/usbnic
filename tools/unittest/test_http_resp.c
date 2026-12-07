@@ -24,7 +24,7 @@ static int old_head(char *out, size_t max, int status, const char *ctype, uint32
                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n" SEC_HEADERS
                     "%s%sConnection: %s\r\n\r\n",
                     status, http_reason(status), ctype, (unsigned long)len,
-                    status == 405 ? "Allow: GET, POST\r\n" : "",
+                    status == 405 ? "Allow: GET, POST\r\n" : status == 426 ? "Sec-WebSocket-Version: 13\r\n" : "",
                     strncmp(ctype, "text/html", 9) != 0 ? ""
                     : strcmp(path, "/system") == 0 || strcmp(path, "/system.html") == 0 ? SYSTEM_CSP
                     : APP_CSP,
@@ -63,6 +63,11 @@ int main(void) {
         "Content-Length: 0\r\n" SEC_HEADERS "Allow: GET, POST\r\nConnection: keep-alive\r\n\r\n";
     CHECK(n == sizeof e405 - 1 && memcmp(h, e405, n) == 0);
 
+    n = http_resp_head(h, sizeof h, 426, "application/json", 0, "/api/ws", false);
+    static const char e426[] = "HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/json\r\n"
+        "Content-Length: 0\r\n" SEC_HEADERS "Sec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n";
+    CHECK(n == sizeof e426 - 1 && memcmp(h, e426, n) == 0);
+
     n = http_resp_head(h, sizeof h, 200, "text/html; charset=utf-8", 4294967295u, "/system", true);
     static const char sys[] = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
         "Content-Length: 4294967295\r\n" SEC_HEADERS
@@ -81,7 +86,7 @@ int main(void) {
     CHECK_EQ_INT(http_resp_head(h, 0, 200, "a", 0, "/", false), 0);
 
     /* differential against the snprintf format */
-    static const int st[] = {200, 400, 403, 404, 405, 411, 413, 414, 431, 500, 501, 503, 505,
+    static const int st[] = {200, 400, 403, 404, 405, 411, 413, 414, 426, 431, 500, 501, 503, 505,
                              0, 1, 99, 204, 999, 1000, 12345, -1, -404, 2147483647, -2147483647 - 1};
     static const char *ct[] = {"application/json", "text/plain", "text/html", "text/html; charset=utf-8",
                                "text/htm", "TEXT/HTML", "text/html5", "", "application/octet-stream",

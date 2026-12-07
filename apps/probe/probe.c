@@ -11,6 +11,11 @@
  *   action probe.consume    read an upload through the data source: CRC32,
  *                           optional simulated work (work=US per KB)
  *   action probe.wait       run for ms=N milliseconds with progress (job API test)
+ *   WS channel probe.stream throughput over the WebSocket stream: the page
+ *                           sends {"kb":N} (1..65536), the device sends N
+ *                           binary messages of 1024 bytes (u32 sequence
+ *                           number, then 255 words mix32(seq << 8 | i), little
+ *                           endian), then {"done":N,"ms":T,"waits":W} as text
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -309,6 +314,74 @@ static const usbnic_action_t act_echo = {
     .start = echo_start,
 };
 
+/* ---- probe.stream (WebSocket): as fast as the stream takes it ---- */
+
+#define STREAM_MAX_KB 65536
+
+static int st_ch = -1;
+static struct {
+    uint32_t left, seq, built, n, waits;      /* built: seq + 1 of the message in st_buf */
+    uint32_t t0_ms;
+    bool done_due;                            /* the "done" text still has to go */
+    uint32_t runs, kb;
+} ST;
+static uint8_t st_buf[1024];
+
+static void st_build(uint32_t seq) {
+    uint32_t w = seq;
+    for (int i = 0; i < 256; i++) {
+        if (i) w = mix32(seq << 8 | (uint32_t)i);
+        st_buf[4 * i] = (uint8_t)w; st_buf[4 * i + 1] = (uint8_t)(w >> 8);
+        st_buf[4 * i + 2] = (uint8_t)(w >> 16); st_buf[4 * i + 3] = (uint8_t)(w >> 24);
+    }
+    ST.built = seq + 1;
+}
+
+/* {"kb":N} */
+static void st_message(int ch, bool text, const void *p, size_t len) {
+    (void)ch;
+    const char *s = p;
+    if (!text || len < 8 || len > 13 || memcmp(s, "{\"kb\":", 6) != 0 || s[len - 1] != '}') return;
+    uint32_t kb = 0;
+    for (size_t i = 6; i < len - 1; i++) {
+        if (s[i] < '0' || s[i] > '9') return;
+        kb = kb * 10 + (uint32_t)(s[i] - '0');
+    }
+    if (!kb || kb > STREAM_MAX_KB) return;
+    uint32_t runs = ST.runs, total = ST.kb;
+    memset(&ST, 0, sizeof ST);
+    ST.runs = runs;
+    ST.kb = total;
+    ST.left = ST.n = kb;
+    ST.t0_ms = port_time_ms();
+    ST.runs++;
+    LOG("probe: stream %lu KB over the WebSocket", (unsigned long)kb);
+}
+
+static void st_unsubscribed(int ch, const char *why) {
+    (void)ch; (void)why;
+    ST.left = 0;
+    ST.done_due = false;
+}
+
+static const usbnic_ws_ops_t st_ops = {.message = st_message, .unsubscribed = st_unsubscribed};
+
+static void stream_task(void) {
+    while (ST.left) {
+        if (ST.built != ST.seq + 1) st_build(ST.seq);
+        if (usbnic_ws_send(st_ch, st_buf, sizeof st_buf) != sizeof st_buf) { ST.waits++; return; }
+        ST.seq++;
+        ST.kb++;
+        if (!--ST.left) ST.done_due = true;
+    }
+    if (ST.done_due) {
+        char m[80];
+        int n = snprintf(m, sizeof m, "{\"done\":%lu,\"ms\":%lu,\"waits\":%lu}", (unsigned long)ST.n,
+                         (unsigned long)(port_time_ms() - ST.t0_ms), (unsigned long)ST.waits);
+        if (usbnic_ws_send_text(st_ch, m, (size_t)n)) ST.done_due = false;
+    }
+}
+
 /* ---- the app ---- */
 
 extern const usbnic_file_t probe_files[];
@@ -322,11 +395,13 @@ static void probe_init(void) {
     usbnic_action_register(&act_wait);
     usbnic_action_register(&act_echo);
     echo_svc = usbnic_tcp_service("echo", ECHO_PORT, &echo_ops);
+    st_ch = usbnic_ws_channel("probe.stream", &st_ops);
 }
 
 static void probe_task(void) {
     consume_task();
     wait_task();
+    stream_task();
 }
 
 static void probe_info(json_t *j) {
@@ -338,6 +413,8 @@ static void probe_info(json_t *j) {
     json_bool(j, "echo_on", usbnic_tcp_enabled(echo_svc));
     json_u32(j, "echo_conns", E.conns);
     json_u32(j, "echo_bytes", E.bytes);
+    json_u32(j, "stream_runs", ST.runs);
+    json_u32(j, "stream_kb", ST.kb);
 }
 
 const usbnic_app_t usbnic_app = {

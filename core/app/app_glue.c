@@ -5,6 +5,7 @@
 #include "logring.h"
 #include "stats.h"
 #include "tcp_service.h"
+#include "ws_server.h"
 #include "tusb.h"
 #include "usbnic/app.h"
 #include "usbnic/port.h"
@@ -50,6 +51,7 @@ static void jobs_on_net(usbnic_net_state_t from, usbnic_net_state_t to) {
     if (from >= USBNIC_NET_LINK_UP && to < USBNIC_NET_LINK_UP) {
         action_abort_job("USB link down");
         tcp_services_net_down();                    /* raw TCP connections too (services stay on) */
+        ws_net_down();                              /* and the WebSocket stream (unmount, suspend, link) */
     }
 }
 

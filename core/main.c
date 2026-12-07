@@ -34,7 +34,11 @@ const char usbnic_id[] =
     ";version=" USBNIC_VERSION ";date=" USBNIC_SOURCE_DATE ";api=" USBNIC_STR(USBNIC_API_VERSION);
 
 /* USB event latency (stats.h): the interrupt time of the oldest event not
- * yet handled; tud_task() handles every queued event before it returns. */
+ * yet handled; tud_task() handles every queued event before it returns.
+ * Every tud_task() call must be followed by usb_evt_latency(): the main
+ * loop's part 0 and the NTB wait in linkoutput (net_glue.c). A tud_task()
+ * without it would handle the event but leave its stamp, and the next
+ * part 0 would count the event as waiting until then. */
 static volatile uint32_t usb_evt_pending_since;   /* 0: none (time | 1) */
 
 void USBNIC_RAMFUNC(tud_event_hook_cb)(uint8_t rhport, uint32_t eventid, bool in_isr) {
@@ -43,7 +47,7 @@ void USBNIC_RAMFUNC(tud_event_hook_cb)(uint8_t rhport, uint32_t eventid, bool in
     if (in_isr && !usb_evt_pending_since) usb_evt_pending_since = port_time_us() | 1;
 }
 
-static void usb_evt_latency(void) {
+void usb_evt_latency(void) {
     uint32_t s = port_irq_save(), since = usb_evt_pending_since;
     usb_evt_pending_since = 0;
     port_irq_restore(s);
@@ -125,13 +129,13 @@ int main(void) {
         PROF(5, net_services_task());
         PROF(6, led_task());
         PROF(7, blackbox_task());
-        app_glue_task();                    /* the app's task(), net state, actions */
-        tcp_services_flush();               /* raw TCP: this pass's sends as one segment */
+        PROF(8, app_glue_task());           /* the app's task(), net state, actions */
+        PROF(9, tcp_services_flush());      /* raw TCP: this pass's sends as one segment */
 #ifdef USBNIC_EXP_POWERLOG
         { void port_exp_task(void); port_exp_task(); }
 #endif
-        fwupd_task();                       /* firmware update: trial window, reboots */
-        port_watchdog_feed();
+        PROF(10, (fwupd_task(),             /* firmware update: trial window, reboots */
+                  port_watchdog_feed()));
         loops++;
         if (t0 - t_sec >= 1000000) { g_stats.loops_per_s = loops; loops = 0; t_sec = t0; }
         if (t0 - t_prev > g_stats.loop_max_us) g_stats.loop_max_us = t0 - t_prev;

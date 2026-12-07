@@ -219,8 +219,10 @@ Bare metal, `NO_SYS=1`, single core (core 1 is reserved for apps, plan §5.5). E
 | `led_task()` | status LED |
 | `blackbox_task()` | flight-recorder snapshots, spread over passes: one 4 KB sector erase (15–90 ms, interrupts off) or up to 10 ms of page writes per pass, header page last (a slot is valid only when whole); paused while the app is busy; `blackbox_snapshot_now()` before a reboot writes in one go |
 | `app_glue_task()` | network state → the app's `on_net()`, the app's `task()`, resume paused uploads |
+| `tcp_services_flush()` | raw TCP services: this pass's staged sends to lwIP |
+| `fwupd_task()`, watchdog feed | firmware update: trial window, reboots |
 
-The watchdog (2 s) is fed once per pass. `/api/info` reports `loops_per_s`, the longest pass (`loop_max_us`) and the longest time per step (`loop_part_max`). `usb_evt_lat_max_us` and `usb_evt_lat_hist` (< 100 µs, < 1 ms, < 10 ms, more) measure how long a USB event waits from its interrupt to the end of the `tud_task()` that handled it (TinyUSB's `tud_event_hook_cb`): the bound on how late a timestamp taken in a class callback is.
+The watchdog (2 s) is fed once per pass. `/api/info` reports `loops_per_s`, the longest pass (`loop_max_us`) and the longest time per step (`loop_part_max`, one entry per row above, in that order: 11; the last three were added so that no part of a pass goes unprofiled). `usb_evt_lat_max_us` and `usb_evt_lat_hist` (< 100 µs, < 1 ms, < 10 ms, more) measure how long a USB event waits from its interrupt to the end of the `tud_task()` that handled it (TinyUSB's `tud_event_hook_cb`); that includes the `tud_task()` calls in linkoutput's NTB wait, which therefore also take the reading, so an event they handled is not counted as waiting for the next pass: the bound on how late a timestamp taken in a class callback is.
 
 ## USB
 

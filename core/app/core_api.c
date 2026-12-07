@@ -149,7 +149,7 @@ static void info_core(json_t *j) {
     for (int i = 0; i < 4; i++) json_u32(j, NULL, g_stats.usb_evt_lat_hist[i]);
     json_arr_end(j);
     json_arr(j, "loop_part_max");
-    for (int i = 0; i < 8; i++) json_u32(j, NULL, g_stats.loop_part_max[i]);
+    for (int i = 0; i < LOOP_PARTS; i++) json_u32(j, NULL, g_stats.loop_part_max[i]);
     json_arr_end(j);
     json_u32(j, "in_busy_ms", g_ncm_in_busy_us / 1000);
     json_u32(j, "in_xfers", g_ncm_in_xfers);

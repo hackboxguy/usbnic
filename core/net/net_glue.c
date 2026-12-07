@@ -95,6 +95,7 @@ static err_t linkoutput_fn(struct netif *netif, struct pbuf *p) {
         if (port_time_us() - t0 >= 5000) break;
         XS_ADD(link_spins, 1);
         tud_task();
+        usb_evt_latency();      /* the events it handled no longer wait for part 0 */
     }
     XS_ADD(link_us, port_time_us() - t0);
     XS_MAX(link_max_us, port_time_us() - t0);

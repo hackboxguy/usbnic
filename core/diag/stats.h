@@ -12,7 +12,12 @@ typedef struct {
     uint32_t mdns_rx;            /* UDP frames to port 5353 */
     uint32_t http_reqs;
     uint32_t txq_max, txq_spills;   /* queue peak; frames queued after a 5 ms spin */
-    uint32_t loops_per_s, loop_max_us, loop_part_max[8];
+    /* loop_part_max: longest time per main-loop step (core/main.c PROF):
+     * 0 tud_task, 1 usbtrace, 2 net_glue_poll, 3 ncm_profile, 4 lwIP timers,
+     * 5 net_services, 6 led, 7 blackbox, 8 app_glue_task (the app's task),
+     * 9 tcp_services_flush, 10 fwupd_task + watchdog feed */
+#define LOOP_PARTS 11
+    uint32_t loops_per_s, loop_max_us, loop_part_max[LOOP_PARTS];
     /* USB event latency: from the interrupt that queued the oldest pending
      * TinyUSB event to the end of the tud_task() that handled it. Bounds how
      * late a timestamp taken in a class callback is (tapster TIME_TX).
@@ -29,5 +34,7 @@ typedef struct {
 
 extern probe_stats_t g_stats;
 void stats_dns_other(const char *name);
+/* after every tud_task() call: the USB event latency above (core/main.c) */
+void usb_evt_latency(void);
 
 #endif

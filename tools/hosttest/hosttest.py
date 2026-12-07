@@ -330,7 +330,10 @@ def test_page(rep, ip, info):
     rep.check("/api/info has the expected keys", not missing, f"missing {missing}" if missing else
               f"{info['fw_variant']} {info['fw_build']} {info['board']} {info['chip']} {info['ncm_profile']}")
     rep.check("hostname matches uid", info["hostname"].endswith(info["uid"][-4:].lower()), info["hostname"])
-    if "api" in info:                           # phase 2 identity (plan 7.1, 7.2)
+    parts = info.get("loop_part_max", [])     # 11 steps: core/diag/stats.h; older firmware has 8
+    rep.check("/api/info loop_part_max: one peak per main-loop step (11)", len(parts) == 11,
+              f"{len(parts)}: {parts}")
+    if "api" in info:                          # phase 2 identity (plan 7.1, 7.2)
         app = info["app"]["name"]
         uid = bytes.fromhex(info["uid"])
         derived = f"10.{200 + uid[6] % 50}.{uid[7]}.1"

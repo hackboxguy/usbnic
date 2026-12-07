@@ -23,6 +23,7 @@
 #include "net_glue.h"
 #include "usbnic_config.h"
 #include "stats.h"
+#include "exp_split.h"
 
 struct netif g_netif;
 
@@ -81,16 +82,23 @@ static err_t linkoutput_fn(struct netif *netif, struct pbuf *p) {
      * TCP kept it from ever emptying (phase 2: one /api/info poll per second
      * during a download was enough). */
     uint32_t t0 = port_time_us();
+    XS_ADD(link_n, 1);
     for (;;) {
         txq_drain();
         if (txq_count == 0 && tud_network_can_xmit(p->tot_len)) {
             tud_network_xmit(p, 0);
             g_stats.tx_pkts++;
+            XS_ADD(link_us, port_time_us() - t0);
+            XS_MAX(link_max_us, port_time_us() - t0);
             return ERR_OK;
         }
         if (port_time_us() - t0 >= 5000) break;
+        XS_ADD(link_spins, 1);
         tud_task();
     }
+    XS_ADD(link_us, port_time_us() - t0);
+    XS_MAX(link_max_us, port_time_us() - t0);
+    XS_ADD(link_queued, 1);
     g_stats.txq_spills++;
     if (txq_count == TXQ_LEN) {
         g_stats.tx_drops++;
@@ -181,6 +189,7 @@ void tud_network_init_cb(void) {
 }
 
 void net_glue_poll(void) {
+    XS_PASS_BEGIN();
     txq_drain();
     /* renew pulls the next datagram out of the NTB synchronously, so this
        drains up to 8 frames per main-loop pass */
@@ -188,12 +197,14 @@ void net_glue_poll(void) {
         if (rx_frame) {
             struct pbuf *p = rx_frame;
             rx_frame = NULL;
+            XS_ADD(frames, 1);
             if (g_netif.input(p, &g_netif) != ERR_OK) pbuf_free(p);
         }
         rx_need_renew = false;
         tud_network_recv_renew();
         if (!rx_frame) break;
     }
+    XS_PASS_END();
 }
 
 int probe_ncm_profile_count(void);

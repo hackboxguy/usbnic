@@ -12,6 +12,7 @@
 
 #include "core_api.h"
 #include "http_parse.h"
+#include "exp_split.h"
 #include "logring.h"
 #include "rx_hold.h"
 #include "stats.h"
@@ -253,13 +254,16 @@ static bool send_more(usbnic_req_t *c) {
             c->body_off += n;
         }
     }
+    XS_MARK(XS_WRITTEN);
     tcp_output(pcb);
+    XS_MARK(XS_OUTPUT);
     return c->hdr_off >= c->hdr_len && c->body_off >= c->body_len;
 }
 
 /* response fully queued: next request or close */
 static err_t response_queued(usbnic_req_t *c) {
     if (c->owned && c->body) free((void *)c->body);
+    XS_MARK(XS_FREED);
     c->body = NULL;
     c->owned = false;
     c->fill = NULL;
@@ -339,6 +343,7 @@ static void handle_head(usbnic_req_t *c) {
     if (c->h.chunked) { error_resp(c, 501, "chunked body"); return; }
 
     if (c->h.method == HTTP_M_GET) {
+        XS_MARK(XS_PARSED);
         if (c->h.has_len && c->h.content_len) { error_resp(c, 400, "body on GET"); return; }
         const route_t *r = find_route(c->h.path, false);
         if (r) {
@@ -417,6 +422,7 @@ static err_t process(usbnic_req_t *c) {
             }
             rx_consume(c, end - c->head_fill);
             c->head_fill = end;
+            XS_MARK(XS_HEAD);
             handle_head(c);
             if (c->st == S_SEND) return kick(c);
             continue;
@@ -461,6 +467,7 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err) 
         return conn_close(c);                       /* peer closed */
     }
     c->idle = 0;
+    XS_MARK(XS_RECV);
     if (!rx_hold_add(&c->rx, p)) {                 /* input held is bounded: rx_hold.h */
         g_http_stats.held_refused++;
         return ERR_MEM;                            /* lwIP keeps p and offers it again */

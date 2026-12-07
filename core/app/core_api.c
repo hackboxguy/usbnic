@@ -24,6 +24,7 @@
 #include "tusb.h"
 
 #include "blackbox.h"
+#include "exp_split.h"
 #include "core_api.h"
 #include "logring.h"
 #include "net_glue.h"
@@ -96,6 +97,24 @@ static void info_core(json_t *j) {
     json_u32(j, "bb_session", g_bb_session);
     json_u32(j, "bb_writes", g_bb_writes);
     json_u32(j, "bb_slots", blackbox_slots());           /* /api/bb0.txt .. bb<n-1>.txt */
+#ifdef USBNIC_EXP_INFOSPLIT
+    {   /* experiment: the previous /api/info pass, us since part 2 began (0 = not reached in it) */
+        static const char *const names[XS_N] = {"recv", "head", "parsed", "alloc", "core", "app",
+                                                "queued", "written", "output", "freed"};
+        json_obj(j, "exp_info_split");
+        for (int i = 0; i < XS_N; i++) json_u32(j, names[i], g_xs_last.mark[i]);
+        json_u32(j, "pass_us", g_xs_last.pass_us);
+        json_u32(j, "frames", g_xs_last.frames);
+        json_u32(j, "link_n", g_xs_last.link_n);
+        json_u32(j, "link_us", g_xs_last.link_us);
+        json_u32(j, "link_max_us", g_xs_last.link_max_us);
+        json_u32(j, "link_spins", g_xs_last.link_spins);
+        json_u32(j, "link_queued", g_xs_last.link_queued);
+        json_u32(j, "n", g_xs.n);
+        json_u32(j, "other_max_us", g_xs.other_max_us);   /* longest part-2 pass without /api/info */
+        json_obj_end(j);
+    }
+#endif
     json_obj(j, "rec_quiet");                            /* usbnic_set_quiet_wanted */
     json_bool(j, "wanted", usbnic_quiet_wanted());
     json_bool(j, "held", g_quiet.held);                  /* a recorder write is waiting for it */
@@ -171,16 +190,20 @@ static void info_core(json_t *j) {
 }
 
 static void get_info(usbnic_req_t *r) {
+    XS_INFO();
     char *b = malloc(INFO_MAX);
     if (!b) { json_error(r, 503, "memory"); return; }
+    XS_MARK(XS_ALLOC);
     json_t j;
     json_init(&j, b, INFO_MAX);
     json_obj(&j, NULL);
     info_core(&j);
+    XS_MARK(XS_CORE);
     json_obj(&j, "app");
     json_str(&j, "name", usbnic_app.name);
     if (usbnic_app.info_json) usbnic_app.info_json(&j);
     json_obj_end(&j);
+    XS_MARK(XS_APP);
     json_obj_end(&j);
     if (!json_ok(&j)) {
         free(b);
@@ -189,6 +212,7 @@ static void get_info(usbnic_req_t *r) {
         return;
     }
     usbnic_resp_owned(r, 200, "application/json", b, (uint32_t)j.len);
+    XS_MARK(XS_QUEUED);
 }
 
 /* ---- GET /api/log, /api/bbN.txt ---- */

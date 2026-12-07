@@ -48,6 +48,7 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/diag/usbtrace.c
         ${USBNIC_CORE_DIR}/diag/blackbox.c
         ${USBNIC_CORE_DIR}/diag/quiet_gate.c
+        ${USBNIC_CORE_DIR}/diag/exp_split.c
         ${USBNIC_TINYUSB_NET}/dhserver.c)
     # the core's web files: page shell, shared styles, /system (served before the app's)
     usbnic_embed_files(${target} usbnic_core_files

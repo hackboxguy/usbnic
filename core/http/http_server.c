@@ -12,6 +12,7 @@
 
 #include "core_api.h"
 #include "http_parse.h"
+#include "http_resp.h"
 #include "exp_split.h"
 #include "logring.h"
 #include "rx_hold.h"
@@ -84,25 +85,6 @@ static err_t process(usbnic_req_t *c);
 
 /* ---------------------------------------------------------------- helpers */
 
-static const char *reason(int s) {
-    switch (s) {
-    case 200: return "OK";
-    case 400: return "Bad Request";
-    case 403: return "Forbidden";
-    case 404: return "Not Found";
-    case 405: return "Method Not Allowed";
-    case 411: return "Length Required";
-    case 413: return "Payload Too Large";
-    case 414: return "URI Too Long";
-    case 431: return "Request Header Fields Too Large";
-    case 500: return "Internal Server Error";
-    case 501: return "Not Implemented";
-    case 503: return "Service Unavailable";
-    case 505: return "HTTP Version Not Supported";
-    default:  return "Status";
-    }
-}
-
 static void rx_consume(usbnic_req_t *c, size_t n) {
     if (!n) return;
     c->rx = pbuf_free_header(c->rx, (u16_t)n);
@@ -151,27 +133,13 @@ static err_t conn_close(usbnic_req_t *c) {
 
 /* ---------------------------------------------------------------- send */
 
-/* Every response: no caching, no MIME sniffing, never framed by another
- * page (clickjacking: X-Frame-Options for old browsers, CSP for new ones). */
-#define SEC_HEADERS "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" \
-                    "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
-/* Pages also get a script/style policy: everything from the device itself, no
- * inline script or style. App pages may only talk to the device; /system
- * keeps connect-src open, because its CSRF self-test must send a real
- * cross-origin request to the device's other name. */
-#define PAGE_CSP(conn) "Content-Security-Policy: default-src 'self'; connect-src " conn "; img-src 'self' data:; " \
-                       "base-uri 'none'; form-action 'none'\r\n"
-#define APP_CSP     PAGE_CSP("'self'")
-#define SYSTEM_CSP  PAGE_CSP("*")
-#define HEAD_500    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n" SEC_HEADERS \
-                    "Connection: close\r\n\r\n"
 /* fixed text + longest reason/Allow + 10-digit length leaves >= 120 bytes for
  * the content type; the core's own types are < 40 */
 _Static_assert(sizeof "HTTP/1.1 999 Request Header Fields Too Large\r\nContent-Type: \r\n"
-               "Content-Length: 4294967295\r\n" SEC_HEADERS "Allow: GET, POST\r\n"
+               "Content-Length: 4294967295\r\n" HTTP_SEC_HEADERS "Allow: GET, POST\r\n"
                "Connection: keep-alive\r\n\r\n" + 120 <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small");
 _Static_assert(sizeof "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-               "Content-Length: 4294967295\r\n" SEC_HEADERS APP_CSP
+               "Content-Length: 4294967295\r\n" HTTP_SEC_HEADERS HTTP_APP_CSP
                "Connection: keep-alive\r\n\r\n" <= HTTP_HDR_MAX, "HTTP_HDR_MAX too small for a page");
 
 /* false: the head did not fit (an app passed an absurd content type). Then
@@ -183,22 +151,14 @@ static bool start_response(usbnic_req_t *c, int status, const char *ctype, uint3
     c->body_off = 0;
     c->hdr_off = 0;
     c->st = S_SEND;
-    int n = snprintf(c->hdr, sizeof c->hdr,
-                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n" SEC_HEADERS
-                     "%s%sConnection: %s\r\n\r\n",
-                     status, reason(status), ctype, (unsigned long)len,
-                     status == 405 ? "Allow: GET, POST\r\n" : "",
-                     strncmp(ctype, "text/html", 9) != 0 ? ""
-                     : strcmp(c->h.path, "/system") == 0 || strcmp(c->h.path, "/system.html") == 0 ? SYSTEM_CSP
-                     : APP_CSP,
-                     c->keep_alive ? "keep-alive" : "close");
-    if (n > 0 && n < (int)sizeof c->hdr) {
+    size_t n = http_resp_head(c->hdr, sizeof c->hdr, status, ctype, len, c->h.path, c->keep_alive);
+    if (n) {
         c->hdr_len = (uint16_t)n;
         return true;
     }
     LOG("http: response head too long for %s, sending 500", c->h.path);
-    memcpy(c->hdr, HEAD_500, sizeof HEAD_500 - 1);
-    c->hdr_len = sizeof HEAD_500 - 1;
+    memcpy(c->hdr, HTTP_HEAD_500, sizeof HTTP_HEAD_500 - 1);
+    c->hdr_len = sizeof HTTP_HEAD_500 - 1;
     c->body_len = 0;
     c->keep_alive = false;
     return false;
@@ -323,6 +283,7 @@ static void handle_head(usbnic_req_t *c) {
     g_http_stats.reqs++;
     g_stats.http_reqs++;
     int rc = http_parse_head(c->head, c->head_fill, &c->h);
+    XS_MARK(XS_HPARSE);
     c->keep_alive = rc == 0 && c->h.keep_alive;
     c->body_left = rc == 0 && c->h.has_len ? c->h.content_len : 0;   /* unread body */
     if (rc) {
@@ -339,6 +300,7 @@ static void handle_head(usbnic_req_t *c) {
         error_resp(c, 403, "bad host");
         return;
     }
+    XS_MARK(XS_HOST);
     fwupd_http_request(c->peer);           /* a trial image's "good start" */
     if (c->h.chunked) { error_resp(c, 501, "chunked body"); return; }
 

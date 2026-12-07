@@ -21,6 +21,9 @@ typedef struct {
  * Scanning stops at a NUL. Returns false if the header is absent. */
 bool http_get_header(const char *hdrs, size_t len, const char *name, char *out, size_t outmax);
 
+/* a[0..n) equals b[0..n), ASCII letters compared case-insensitively */
+bool http_ci_eq(const char *a, const char *b, size_t n);
+
 /* h is a Host value (optional :port, any case) naming this device. */
 bool http_host_allowed(const http_guard_t *g, const char *h);
 

@@ -14,6 +14,8 @@
 enum {
     XS_RECV,      /* on_recv of the request's last segment */
     XS_HEAD,      /* head complete, before parse */
+    XS_HPARSE,    /* http_parse_head() done */
+    XS_HOST,      /* Host header read and checked */
     XS_PARSED,    /* parsed, Host checked, before the route */
     XS_ALLOC,     /* get_info: buffer allocated */
     XS_CORE,      /* info_core() done */

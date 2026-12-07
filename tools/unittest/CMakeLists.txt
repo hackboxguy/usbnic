@@ -54,6 +54,8 @@ usbnic_unittest(test_http_parse test_http_parse.c ${CORE}/http/http_parse.c ${CO
 target_include_directories(test_http_parse PRIVATE ${CORE}/http)
 
 usbnic_unittest(test_json test_json.c ${CORE}/http/json.c)
+usbnic_unittest(test_http_resp test_http_resp.c ${CORE}/http/http_resp.c)
+target_include_directories(test_http_resp PRIVATE ${CORE}/http)
 target_include_directories(test_json PRIVATE ${CORE}/include)
 
 usbnic_unittest(test_usb_layout test_usb_layout.c ${CORE}/usb/usb_layout.c ${CORE}/usb/ncm_function.c)

@@ -99,7 +99,7 @@ static void info_core(json_t *j) {
     json_u32(j, "bb_slots", blackbox_slots());           /* /api/bb0.txt .. bb<n-1>.txt */
 #ifdef USBNIC_EXP_INFOSPLIT
     {   /* experiment: the previous /api/info pass, us since part 2 began (0 = not reached in it) */
-        static const char *const names[XS_N] = {"recv", "head", "parsed", "alloc", "core", "app",
+        static const char *const names[XS_N] = {"recv", "head", "hparse", "host", "parsed", "alloc", "core", "app",
                                                 "queued", "written", "output", "freed"};
         json_obj(j, "exp_info_split");
         for (int i = 0; i < XS_N; i++) json_u32(j, names[i], g_xs_last.mark[i]);
@@ -149,7 +149,7 @@ static void info_core(json_t *j) {
     for (int i = 0; i < 4; i++) json_u32(j, NULL, g_stats.usb_evt_lat_hist[i]);
     json_arr_end(j);
     json_arr(j, "loop_part_max");
-    for (int i = 0; i < 8; i++) json_u32(j, NULL, g_stats.loop_part_max[i]);
+    for (int i = 0; i < LOOP_PARTS; i++) json_u32(j, NULL, g_stats.loop_part_max[i]);
     json_arr_end(j);
     json_u32(j, "in_busy_ms", g_ncm_in_busy_us / 1000);
     json_u32(j, "in_xfers", g_ncm_in_xfers);

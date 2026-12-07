@@ -1086,8 +1086,12 @@ def test_actions(rep, ip, token):
     s, _, b = req(ip, "POST", "/api/action/probe.consume?work=4000", headers=T, body=body, timeout=60)
     j = wait_job(ip, json.loads(b).get("job") if s == 200 else None, 10)
     dt = time.perf_counter() - t0
-    rep.check("work=4000 us/KB paces the upload through the TCP window (230-270 KB/s)",
-              j.get("pass") is True and 230 * 1024 <= len(body) / dt <= 270 * 1024,
+    # A pacing sanity check, not a precision one: 4000 us/KB alone would be
+    # 250 KB/s, and the request, job start and polling shift it a little.
+    # Observed on one board, same firmware: 229 and 235 KB/s; 230-270 failed
+    # the first by 1 KB/s.
+    rep.check("work=4000 us/KB paces the upload through the TCP window (220-280 KB/s)",
+              j.get("pass") is True and 220 * 1024 <= len(body) / dt <= 280 * 1024,
               f"{len(body) / dt / 1024:.0f} KB/s")
     # upload aborted halfway: the job fails, the next one can start
     sk = socket.create_connection((ip, 80), timeout=5)

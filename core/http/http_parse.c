@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #include "http_guard.h"
 
@@ -30,7 +29,7 @@ static bool has_token(const char *v, const char *tok) {
         while (*e && *e != ',') e++;
         const char *t = e;
         while (t > p && (t[-1] == ' ' || t[-1] == '\t')) t--;
-        if ((size_t)(t - p) == tl && strncasecmp(p, tok, tl) == 0) return true;
+        if ((size_t)(t - p) == tl && http_ci_eq(p, tok, tl)) return true;
         p = e;
     }
     return false;
@@ -104,7 +103,7 @@ int http_parse_head(const char *buf, size_t head_len, http_head_t *h) {
         if (ee > l) {
             const char *colon = memchr(l, ':', (size_t)(ee - l));
             if (!colon || colon == l || *l == ' ' || *l == '\t') return 400;
-            if (colon - l == 14 && strncasecmp(l, "Content-Length", 14) == 0 && ++n_len > 1) return 400;
+            if (colon - l == 14 && http_ci_eq(l, "Content-Length", 14) && ++n_len > 1) return 400;
         }
         l = e + 1;
     }

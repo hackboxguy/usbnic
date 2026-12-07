@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* core/http/http_guard.c: header lookup and the token/Host/Origin verdict. */
+#include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 
 #include "http_guard.h"
 #include "utest.h"
@@ -19,6 +22,58 @@ static int verdict(const char *req, char *why) {
     int r = http_csrf_verdict(&G, h, n, why, 32);
     free(h);
     return r;
+}
+
+/* The implementations before the printf/strncasecmp-free ones, kept as the
+ * reference: the new ones must give the same answer for every input. */
+static bool old_get_header(const char *hdrs, size_t len, const char *name, char *out, size_t outmax) {
+    size_t nl = strlen(name);
+    const char *p = hdrs, *end = hdrs + len;
+    while (p < end) {
+        const char *eol = p;
+        while (eol < end && *eol != '\r' && *eol != '\n' && *eol) eol++;
+        if ((size_t)(eol - p) > nl && p[nl] == ':' && strncasecmp(p, name, nl) == 0) {
+            const char *v = p + nl + 1;
+            while (v < eol && *v == ' ') v++;
+            size_t n = (size_t)(eol - v);
+            if (n >= outmax) n = outmax - 1;
+            memcpy(out, v, n);
+            out[n] = 0;
+            return true;
+        }
+        p = eol;
+        while (p < end && (*p == '\r' || *p == '\n')) p++;
+        if (p < end && *p == 0) break;
+    }
+    return false;
+}
+
+static bool old_host_allowed(const http_guard_t *g, const char *h) {
+    char host[64], name[48];
+    snprintf(host, sizeof host, "%s", h);
+    char *colon = strchr(host, ':');
+    if (colon) *colon = 0;
+    for (char *c = host; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (strcmp(host, g->ip) == 0 || strcmp(host, g->alias) == 0) return true;
+    snprintf(name, sizeof name, "%s.local", g->hostname);
+    if (strcmp(host, name) == 0) return true;
+    snprintf(name, sizeof name, "%s.usb", g->hostname);
+    return strcmp(host, name) == 0;
+}
+
+/* a random variation of s: case flips, a byte changed, inserted, cut, :port */
+static void mutate(char *out, size_t max, const char *s) {
+    size_t n = 0;
+    for (const char *c = s; *c && n < max - 1; c++) {
+        int r = rand() % 40;
+        if (r == 0) continue;                                    /* drop */
+        out[n++] = r == 1 ? (char)(rand() % 256) : r < 8 ? (char)toupper((unsigned char)*c) : *c;
+        if (r == 2 && n < max - 1) out[n++] = (char)(32 + rand() % 95);   /* insert */
+    }
+    if (rand() % 4 == 0) n = n ? (size_t)rand() % n : 0;         /* cut */
+    if (rand() % 4 == 0) n += (size_t)snprintf(out + n, max - n, ":%d", rand() % 70000);
+    if (n >= max) n = max - 1;
+    out[n] = 0;
 }
 
 #define REQ(hdrs) "POST /api/csrf-check HTTP/1.1\r\n" hdrs "Content-Length: 1\r\n\r\n"
@@ -87,5 +142,49 @@ int main(void) {
         http_csrf_verdict(&G, h, l, why, sizeof why);
         free(h);
     }
+
+    /* http_ci_eq: ASCII letters only fold */
+    CHECK(http_ci_eq("Content-Length", "content-LENGTH", 14));
+    CHECK(!http_ci_eq("Content-Lengtx", "content-length", 14));
+    CHECK(!http_ci_eq("\xc4", "\xe4", 1));                         /* not Latin-1 */
+    CHECK(!http_ci_eq("@", "`", 1) && !http_ci_eq("[", "{", 1));     /* around the letters */
+    CHECK(http_ci_eq("abc", "xyz", 0));
+
+    /* differential: new Host check and header lookup == the old ones */
+    static const http_guard_t LONG = {   /* hostname so long that "<h>.local" is cut at 47 */
+        .ip = "10.202.28.1", .hostname = "a-very-long-device-host-name-for-the-cut-test-x",
+        .alias = "tapster.usb", .token_header = "X-Usbnic-Token", .token = TOK,
+    };
+    const http_guard_t *gs[] = {&G, &LONG};
+    const char *seeds[] = {"192.168.7.1", "probe.usb", "fpga-probe-44ea.local", "fpga-probe-44ea.usb",
+                           "10.202.28.1", "tapster.usb", "a-very-long-device-host-name-for-the-cut-test-x.local",
+                           "a-very-long-device-host-name-for-the-cut-test-x.usb",
+                           "a-very-long-device-host-name-for-the-cut-test-x.l",
+                           "a-very-long-device-host-name-for-the-cut-test-x", "", ":"};
+    int diff = 0, allowed = 0;
+    srand(11);
+    for (int it = 0; it < 400000; it++) {
+        char h[120];
+        const char *seed = seeds[rand() % (int)(sizeof seeds / sizeof seeds[0])];
+        if (it < (int)(sizeof seeds / sizeof seeds[0])) snprintf(h, sizeof h, "%s", seeds[it]);
+        else mutate(h, (size_t)(rand() % 2 ? 70 : sizeof h), seed);
+        for (int k = 0; k < 2; k++) {
+            bool a = http_host_allowed(gs[k], h), b = old_host_allowed(gs[k], h);
+            allowed += a;
+            if (a != b && diff++ < 5) fprintf(stderr, "host '%s' guard %d: new %d old %d\n", h, k, a, b);
+        }
+        char req[200], v1[96], v2[96];
+        int rn = snprintf(req, sizeof req, "%s: %s\r\n%s:%s\r\n\r\n", rand() % 2 ? "Host" : "hOsT", h,
+                          rand() % 2 ? "Connection" : "x-c", seed);
+        size_t rl = (size_t)(rand() % 3 ? rn : rand() % (rn + 1));
+        const char *names[] = {"Host", "HOST", "connection", "Content-Length", "x-C", "h"};
+        const char *nm = names[rand() % 6];
+        size_t om = (size_t)(1 + rand() % 96);
+        bool a = http_get_header(req, rl, nm, v1, om), b = old_get_header(req, rl, nm, v2, om);
+        if ((a != b || (a && strcmp(v1, v2) != 0)) && diff++ < 5)
+            fprintf(stderr, "header %s in '%.*s': new %d '%s' old %d '%s'\n", nm, (int)rl, req, a, v1, b, v2);
+    }
+    CHECK_EQ_INT(diff, 0);
+    CHECK(allowed > 1000);                                          /* the matches were exercised too */
     UTEST_MAIN_END();
 }

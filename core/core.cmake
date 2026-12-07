@@ -35,6 +35,7 @@ function(usbnic_core_configure target)
         ${USBNIC_CORE_DIR}/net/tcp_service.c
         ${USBNIC_CORE_DIR}/http/http_guard.c
         ${USBNIC_CORE_DIR}/http/http_parse.c
+        ${USBNIC_CORE_DIR}/http/http_resp.c
         ${USBNIC_CORE_DIR}/http/http_server.c
         ${USBNIC_CORE_DIR}/http/json.c
         ${USBNIC_CORE_DIR}/app/core_api.c

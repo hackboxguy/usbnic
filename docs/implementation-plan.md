@@ -610,3 +610,12 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - Known limits, accepted: internal loopback at 1 Mbit/s and full rate may lose a frame; a client that sends thousands of frames at 1 Mbit/s before reading loses some; a HID client sending one report or more per second keeps the flight recorder from writing.
 - Open for acceptance: the Windows runs (firmware update on the home and the managed PC; python-can against the CAN board); the live bus view in the page waits for the streaming channel.
 - Next by the plan: phase 3, the streaming channel.
+
+**Revision 13 (2026-12-08)**, streaming channel in the core; Windows runs done.
+
+- The owner tested the `probe` dongle and the CAN board on the home PC and the managed PC: working. The open acceptance items of revisions 11 and 12 on Windows are closed.
+- Phase 3, the streaming channel, is in the core: one WebSocket (`/api/ws`) with channels inside it, the handshake guarded like the HTTP API (Host, exact Origin, token as a subprotocol, never in the URL), the newest connection takes over. Own SHA-1, base64 and frame parser, unit-tested. Details are in `architecture.md`.
+- First users: the device log live on the `probe` page, and a stream test (`probe.stream`). A shared page script (`/usbnic-ws.js`) reconnects and detects a dead stream.
+- Measured on RP2350: 825 KB/s device to PC (2 MB, median), 790–802 KB/s into a Chromium page; hosttest passes with a stdlib WebSocket client and a headless-browser check of the page.
+- Open: the same run on RP2040 (acceptance ≥ 400 KB/s, and the RAM budget, which is tight there); Firefox and Safari are untested; the stream on Windows (add to the checklist for the next owner run).
+- In work: the live CAN bus view (device side: transmit confirmation, bus ownership between page and slcan, a binary frame channel; then the page).

@@ -777,8 +777,32 @@ static void test_usbnic_quiet(void)
 #undef GATE
 }
 
+// USBNIC: a fresh core with no HID client yet: no quiet wish from the start
+// of uptime (the clock may be near 0), and a capped write is not vetoed for
+// a report that never came. Own process: the core must be fresh.
+static void test_usbnic_quiet_fresh(void)
+{
+    printf("test_usbnic_quiet_fresh\n");
+    now_us = 0;
+    tapster_core_init(&board);
+    CHECK(!tapster_core_quiet_wanted(), "quiet wanted at 0 with no report");
+    CHECK(tapster_core_quiet_break_ok(), "break refused at 0 with no report");
+    run_us(1000000);
+    CHECK(!tapster_core_quiet_wanted(), "quiet wanted at 1 s with no report");
+    CHECK(tapster_core_quiet_break_ok(), "break refused at 1 s with no report");
+    uint8_t a0[1] = {0};
+    send(TP_CMD_GET_STATUS, 1, a0, 1);
+    CHECK(tapster_core_quiet_wanted(), "no quiet after the first report");
+    CHECK(!tapster_core_quiet_break_ok(), "break allowed right after the first report");
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "fresh") == 0) {
+        test_usbnic_quiet_fresh();
+        printf(failures ? "\n%d FAILURE(S)\n" : "\nall tests passed\n", failures);
+        return failures ? 1 : 0;
+    }
     tapster_core_init(&board);
     if (argc > 1 && strcmp(argv[1], "disarm") == 0) { // USBNIC: own process, as test_bootloader
         test_usbnic_disarm();

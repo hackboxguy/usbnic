@@ -69,6 +69,7 @@ set(TAPSTER ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/tapster)
 usbnic_unittest(test_tapster_core test_tapster_core.c ${TAPSTER}/tapster_core.c ${CORE}/diag/quiet_gate.c)
 target_include_directories(test_tapster_core PRIVATE ${TAPSTER} ${CORE}/diag)
 add_test(NAME test_tapster_core_disarm COMMAND test_tapster_core disarm)
+add_test(NAME test_tapster_core_quiet_fresh COMMAND test_tapster_core fresh)
 
 # host test tools: static checks (shadowed helpers, pyflakes if installed)
 find_program(PYTHON3 python3)

@@ -111,6 +111,7 @@ static volatile uint32_t last_width_us;   // measured, any job
 // USBNIC: host keep-alive (SET_HOST_TIMEOUT)
 static uint16_t host_timeout_ms;          // 0 = off
 static uint64_t last_out_us;              // last HID OUT report
+static bool     out_seen;                 // an OUT report has arrived since init
 static uint32_t host_timeouts;            // expiries since boot
 
 // USBNIC: web disarm (press ON on a playing tip, then check it stopped)
@@ -774,7 +775,9 @@ uint16_t tapster_core_host_timeout_ms(void) { return host_timeout_ms; }
 
 bool tapster_core_quiet_wanted(void)
 {
-    return host_timeout_ms != 0 || tapster_hal_now_us() - last_out_us < ms(QUIET_OUT_MS);
+    if (host_timeout_ms != 0)
+        return true;
+    return out_seen && tapster_hal_now_us() - last_out_us < ms(QUIET_OUT_MS);
 }
 
 bool tapster_core_quiet_break_ok(void)
@@ -784,7 +787,7 @@ bool tapster_core_quiet_break_ok(void)
     for (int j = 0; j < TP_MAX_TIPS; j++) // the alarm is armed only for jobs; checked anyway
         if (jobs[j].active)
             return false;
-    return tapster_hal_now_us() - last_out_us >= ms(QUIET_GAP_MS);
+    return !out_seen || tapster_hal_now_us() - last_out_us >= ms(QUIET_GAP_MS);
 }
 uint32_t tapster_core_host_timeouts(void) { return host_timeouts; }
 
@@ -911,11 +914,13 @@ void tapster_core_init(const tp_board_t *board)
     q_head = q_tail = q_lost = 0;
     host_timeout_ms = 0;    // USBNIC: keep-alive off after power-on
     last_out_us = now;
+    out_seen = false;       // USBNIC: no client yet (the quiet rule)
 }
 
 void tapster_core_handle_report(const uint8_t *buf, size_t len)
 {
     last_out_us = tapster_hal_now_us(); // USBNIC: any OUT report is a keep-alive
+    out_seen = true;
     for (size_t off = 0; off + TP_MSG_SIZE <= len; off += TP_MSG_SIZE) {
         if (buf[off] == 0)
             break;

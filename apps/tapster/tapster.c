@@ -119,9 +119,10 @@ static void TP_RAMFUNC(alarm_fire)(void) { tapster_core_timer_fire(); }
  * (tapster_core_quiet_break_ok). */
 #define HID_QUIET_MS 1000
 static uint32_t last_hid_ms;
+static bool hid_seen;                   /* a HID report has arrived (0 is not "just now") */
 
 static void update_busy(void) {
-    bool b = tapster_core_active() || port_time_ms() - last_hid_ms < HID_QUIET_MS;
+    bool b = tapster_core_active() || (hid_seen && port_time_ms() - last_hid_ms < HID_QUIET_MS);
     if (b != st.busy) {
         st.busy = b;
         usbnic_set_busy(b);
@@ -196,6 +197,7 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_
     if (type != HID_REPORT_TYPE_OUTPUT && type != HID_REPORT_TYPE_INVALID) return;
     st.hid_out++;
     last_hid_ms = port_time_ms();
+    hid_seen = true;
     tapster_core_handle_report(buf, len);
     update_busy();                      /* before the core's flash work in this loop pass */
     hid_send();

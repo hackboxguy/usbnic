@@ -1215,6 +1215,272 @@ def test_wsled(rep, ip, token):
     rep.check("the result stays in /api/job", json.loads(b).get("message") == "off", b[:80].decode(errors="replace"))
 
 
+# ---------------------------------------------------------------- can: the view
+
+def can_view_decode(p):
+    """one can.frames batch (apps/can/can_view.h, after the channel tag):
+    (flags, [(t_us, id, ext, rtr, tx, dlc, data)])"""
+    typ, flags, count, t_hi = struct.unpack_from("<BBHI", p, 0)
+    if typ != 1:
+        raise ValueError(f"batch type {typ}")
+    out, o, lo0 = [], 8, None
+    for _ in range(count):
+        lo, idf, dlc = struct.unpack_from("<IIB", p, o)
+        lo0 = lo if lo0 is None else lo0
+        rtr = bool(idf >> 29 & 1)
+        n = 0 if rtr else dlc
+        if dlc > 8 or o + 9 + n > len(p):
+            raise ValueError("frame past the end")
+        out.append(((t_hi + (lo < lo0)) << 32 | lo, idf & 0x1FFFFFFF, bool(idf >> 30 & 1), rtr, bool(idf >> 31),
+                    dlc, bytes(p[o + 9:o + 9 + n])))
+        o += 9 + n
+    if o != len(p):
+        raise ValueError(f"{len(p) - o} bytes after the frames")
+    return flags, out
+
+
+class CanView:
+    """a WebSocket client subscribed to can.frames: frames and status lines"""
+
+    def __init__(self, ip, token, rcvbuf=None):
+        self.ws = wsclient.WsClient(ip, token, rcvbuf=rcvbuf)
+        hello = self.ws.recv_control()
+        self.ch = ws_ch(hello, "can.frames")
+        self.ws.control({"sub": "can.frames"})
+        self.sub = self.ws.recv_control()
+        self.frames, self.status, self.flags, self.bad = [], [], 0, 0
+
+    def pump(self, secs, until=None):
+        """read for secs (or until until() is true)"""
+        t_end = time.monotonic() + secs
+        while time.monotonic() < t_end and not (until and until()):
+            try:
+                c, text, p = self.ws.recv(min(0.2, max(0.001, t_end - time.monotonic())))
+            except socket.timeout:
+                continue
+            if c != self.ch:
+                continue
+            if text:
+                self.status.append(json.loads(p))
+                continue
+            try:
+                fl, fr = can_view_decode(p)
+                self.flags |= fl
+                self.frames += fr
+            except (ValueError, struct.error):
+                self.bad += 1
+
+
+def slcan_line(fr):
+    """(id, ext, rtr, dlc, data) as an slcan command / line"""
+    i, ext, rtr, dlc, data = fr
+    c = ("R" if rtr else "T") if ext else ("r" if rtr else "t")
+    return c + (f"{i:08X}" if ext else f"{i:03X}") + str(dlc) + ("" if rtr else data.hex().upper())
+
+
+def test_can(rep, ip, info, token):
+    """can: the view channel (can.frames) with TX confirmation, and who owns
+    the bus (slcan wins). Loopback and an idle bus only: no second node
+    needed, nothing is sent on the wire."""
+    rep.section("can: view (can.frames), TX confirmation, bus ownership")
+    T = {TOKEN_HEADER: token, "Content-Type": "application/x-www-form-urlencoded"}
+
+    def act(aid, params):
+        s, _, b = req(ip, "POST", f"/api/action/{aid}", headers=T, body=params.encode())
+        j = json.loads(b) if b.startswith(b"{") else {}
+        if s == 200:
+            j = wait_job(ip, j.get("job"), 5)
+        return s, j
+
+    app = lambda: get_info(ip)["app"]                       # noqa: E731
+    if "view_frames" not in app():
+        print("  SKIP  can view checks (older firmware)")
+        return
+    sl = None
+
+    def slcan(cmds, want=None, secs=1.0):
+        """send slcan commands; the answer bytes (until want of them, or secs)"""
+        sl.sendall(cmds.encode())
+        got, t_end = b"", time.monotonic() + secs
+        while time.monotonic() < t_end and (want is None or len(got) < want):
+            try:
+                b = sl.recv(65536)
+                if not b:
+                    break
+                got += b
+            except socket.timeout:
+                pass
+        return got
+
+    try:
+        act("can.bus", "mode=closed")
+        s, j = act("can.slcan", "on=1")
+        sl = socket.create_connection((ip, 3333), timeout=0.3)
+        v = CanView(ip, token)
+        v.pump(1.5, lambda: v.status)
+        st = v.status[0] if v.status else {}
+        rep.check("subscribe to can.frames: ok, and a status line (text JSON) within the second",
+                  v.sub.get("ok") is True and st.get("type") == "status" and st.get("bus") == "closed"
+                  and app()["view_subscribed"] is True, f"{v.sub} {json.dumps(st)[:120]}")
+
+        # loopback by the page; slcan sends: the view gets every frame twice
+        s, j = act("can.bus", "mode=loopback&bitrate=500000")
+        a0 = app()
+        rnd = random.Random(7)
+        sent = []
+        for i in range(300):
+            ext, rtr = i % 3 == 1, i % 7 == 3
+            ident = rnd.getrandbits(29) if ext else rnd.getrandbits(11)
+            dlc = i % 9
+            sent.append((ident, ext, rtr, dlc, b"" if rtr else bytes(rnd.getrandbits(8) for _ in range(dlc))))
+        answers = slcan("".join(slcan_line(f) + "\r" for f in sent), secs=3.0)
+        v.pump(2.0, lambda: len(v.frames) >= 600)
+        a1 = app()
+        lines = [x for x in answers.split(b"\r") if x and x[:1] in b"tTrR"]
+        acks = answers.count(b"z\r") + answers.count(b"Z\r")
+        rx_slcan = [x.decode() for x in lines]
+        rep.check("loopback, 300 frames from slcan (std, ext, RTR, DLC 0-8): slcan gets each back once, "
+                  "never a TX echo", acks == 300 and rx_slcan == [slcan_line(f) for f in sent],
+                  f"{acks} acks, {len(rx_slcan)} frames back")
+        tx = [f for f in v.frames if f[4]]
+        rx = [f for f in v.frames if not f[4]]
+        key = lambda f: (f[1], f[2], f[3], f[5], f[6])         # noqa: E731
+        want = [(i, e, r, d, b"" if r else x) for i, e, r, d, x in sent]
+        rep.check("the view gets each frame twice: the TX echo (bit 31) and the looped RX, each in order",
+                  [key(f) for f in tx] == want and [key(f) for f in rx] == want and v.bad == 0,
+                  f"{len(tx)} TX, {len(rx)} RX, {v.bad} bad batches")
+        mono = all(b[0] >= a[0] for a, b in zip(v.frames, v.frames[1:]))
+        rep.check("view times never go back; no batch flagged with losses", mono and v.flags == 0, f"flags {v.flags}")
+        rep.check("tx = confirmed sent, tx_loaded = loaded: both +300; view_frames +600, view_drops and echo_drops +0",
+                  a1["tx"] - a0["tx"] == 300 and a1["tx_loaded"] - a0["tx_loaded"] == 300
+                  and a1["view_frames"] - a0["view_frames"] == 600 and a1["view_drops"] == a0["view_drops"]
+                  and a1["echo_drops"] == a0["echo_drops"],
+                  f"tx +{a1['tx'] - a0['tx']}, tx_loaded +{a1['tx_loaded'] - a0['tx_loaded']}, "
+                  f"view_frames +{a1['view_frames'] - a0['view_frames']}, "
+                  f"drops +{a1['view_drops'] - a0['view_drops']}/+{a1['echo_drops'] - a0['echo_drops']}")
+
+        # ownership: slcan wins
+        slcan("C\r")
+        rep.check("slcan C closes a bus the page opened", app()["bus"] == "closed", app()["bus"])
+        act("can.bus", "mode=listen&bitrate=500000")
+        o0 = app()["opens"]
+        r = slcan("S6\rO\r", want=2)
+        a2 = app()
+        rep.check("page has the bus (listen-only); slcan S6 + O: answered, the bus reopened in normal mode by slcan",
+                  r == b"\r\r" and a2["bus"] == "normal" and a2["opened_by"] == "slcan" and a2["opens"] == o0 + 1
+                  and a2["last_close"] == "taken over by slcan", f"{r!r} {a2['bus']} by {a2['opened_by']}, "
+                  f"last_close {a2['last_close']!r}")
+        s, j = act("can.bus", "mode=closed")
+        rep.check("the page cannot close a bus slcan opened: 409, and the answer names the way out (turn slcan off)",
+                  s == 409 and "turn slcan off" in j.get("why", "") and app()["bus"] == "normal", f"{s} {j.get('why')!r}")
+        r = slcan("S8\r", want=1)
+        rep.check("slcan S while slcan has the bus open: BEL", r == b"\a", repr(r))
+        slcan("C\r")
+        act("can.bus", "mode=normal&bitrate=500000")
+        o1 = app()["opens"]
+        r = slcan("S6\rO\r", want=2)
+        a3 = app()
+        rep.check("page has the bus in normal mode at 500k; slcan S6 + O: handed over without reopening",
+                  r == b"\r\r" and a3["opened_by"] == "slcan" and a3["opens"] == o1 and a3["bus"] == "normal",
+                  f"{r!r} opens +{a3['opens'] - o1}, by {a3['opened_by']}")
+        slcan("C\r")
+        act("can.bus", "mode=listen&bitrate=500000")
+        a5 = app()
+        r = slcan("t1232AABB\r", want=1)
+        v.frames = []
+        v.pump(1.0)
+        a6 = app()
+        rep.check("listen-only never transmits: slcan's frame refused (BEL), no TX in the view, tx unchanged",
+                  r == b"\a" and not [f for f in v.frames if f[4]] and a6["tx_loaded"] == a5["tx_loaded"], repr(r))
+        # a slow bus: the TX queue fills and stays full for long, yet frames
+        # keep leaving: input waits, nothing is refused (BEL would be lost)
+        slcan("C\r")
+        act("can.bus", "mode=loopback&bitrate=20000")
+        slow = [(0x123, False, False, 8, struct.pack(">Q", i)) for i in range(400)]
+        sl.sendall("".join(slcan_line(f) + "\r" for f in slow).encode())
+        got, t_end = b"", time.monotonic() + 15
+        while time.monotonic() < t_end and got.count(b"\r") < 800 and b"\a" not in got:
+            try:
+                got += sl.recv(65536)
+            except socket.timeout:
+                pass
+        back = [x.decode() for x in got.replace(b"\a", b"").split(b"\r") if x[:1] == b"t"]
+        rep.check("loopback at 20 kbit/s, 400 frames from slcan at once (the queue full for seconds): "
+                  "400 acks, no BEL, all back in order", got.count(b"z\r") == 400 and b"\a" not in got
+                  and back == [slcan_line(f) for f in slow],
+                  f"{got.count(b'z' + bytes([13]))} acks, {got.count(bytes([7]))} BEL, {len(back)} back")
+        v.pump(3.0, lambda: len(v.frames) >= 800)
+
+        # a page that stops reading: its view loses frames, slcan waits for nothing
+        slcan("C\r")
+        act("can.bus", "mode=loopback&bitrate=500000")
+        vs = CanView(ip, token, rcvbuf=2048)              # takes the stream over; never read
+        ws0, d0 = get_info(ip)["ws"], app()["view_drops"]
+        ended = lambda w: w["stalls"] + w["dead"] > ws0["stalls"] + ws0["dead"]   # noqa: E731
+        t_stall = time.monotonic()
+        burst = [(0x321, False, False, 8, struct.pack(">Q", i)) for i in range(300)]
+        for _ in range(10):
+            slcan("".join(slcan_line(f) + "\r" for f in burst), secs=1.0)
+            if app()["view_drops"] > d0:
+                break
+        d1 = app()["view_drops"]
+        lat, buf = [], b""
+        for i in range(100):                                # 20 frames/s
+            line = slcan_line((0x456, False, False, 8, struct.pack(">Q", i)))
+            t0 = time.monotonic()
+            sl.sendall((line + "\r").encode())
+            while (line.encode() + b"\r") not in buf and time.monotonic() - t0 < 2:
+                try:
+                    buf += sl.recv(65536)
+                except socket.timeout:
+                    pass
+            lat.append(time.monotonic() - t0)
+            buf = buf[buf.find(line.encode() + b"\r") + len(line) + 1:] if (line.encode() + b"\r") in buf else b""
+            time.sleep(max(0.0, 0.05 - (time.monotonic() - t0)))
+        d2 = app()["view_drops"]
+        rep.check("a view client that stops reading: the view counts its losses, slcan's frames come back "
+                  "within 30 ms each (100 at 20 frames/s)", d1 > d0 and d2 >= d1 + 100 and max(lat) < 0.03,
+                  f"view_drops +{d1 - d0} in the burst, +{d2 - d1} slow; slcan latency max {max(lat) * 1000:.1f} ms")
+        # a reader that stopped closes its window: lwIP keeps the data unsent
+        # (not unacknowledged), so the silence rule (30 s, ws.dead) ends it
+        # rather than the stall rule (ws.stalls, unacknowledged data)
+        while time.monotonic() - t_stall < 40 and not ended(get_info(ip)["ws"]):
+            time.sleep(0.5)
+        w1 = get_info(ip)["ws"]
+        rep.check("the stream of the page that stopped reading is ended (silence or stall rule); the view is off",
+                  ended(w1) and app()["view_subscribed"] is False,
+                  f"after {time.monotonic() - t_stall:.0f} s: dead +{w1['dead'] - ws0['dead']}, "
+                  f"stalls +{w1['stalls'] - ws0['stalls']}, last_close {w1.get('last_close')!r}")
+        vs.ws.close()
+        v.ws.close()
+        v = CanView(ip, token)
+        slcan("C\r", want=1)
+
+        slcan("S6\rO\r", want=2)                     # slcan's bus again, for the off switch
+        act("can.slcan", "on=0")
+        time.sleep(0.3)
+        a4 = app()
+        rep.check("turning slcan off from the page ends the client and closes the bus slcan opened",
+                  a4["bus"] == "closed" and not a4["slcan_connected"], f"{a4['bus']} {a4['last_close']!r}")
+        sl.close()
+        sl = None
+        v.ws.control({"unsub": "can.frames"})
+        time.sleep(0.3)
+        rep.check("unsubscribed: the view and the TX echo stop", app()["view_subscribed"] is False)
+        v.ws.close()
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("can view and ownership checks ran", False, repr(e))
+    finally:
+        if sl:
+            try:
+                sl.sendall(b"C\r")
+            except OSError:
+                pass
+            sl.close()
+        act("can.bus", "mode=closed")
+        act("can.slcan", "on=0")
+
+
 def wait_job(ip, job, timeout=30.0):
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -2470,6 +2736,8 @@ def checks():
                 test_wsled(rep, a.ip, token)
             elif app == "tapster":
                 test_tapster(rep, a.ip, info, token, a.live_tip)
+            elif app == "can":
+                test_can(rep, a.ip, info, token)
             else:
                 print(f"  SKIP  app tests (no tests for app '{app}')")
             mp.mark("actions")

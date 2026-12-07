@@ -38,6 +38,19 @@ static inline bool can_ring_push(can_ring_t *r, const can_frame_t *f) {
     return true;
 }
 
+/* producer: push only while fewer than limit frames are in the ring (the
+ * view's TX echoes: they may never take the room a received frame needs).
+ * false when at or above limit; neither full nor max_used counts it then. */
+static inline bool can_ring_push_below(can_ring_t *r, const can_frame_t *f, uint32_t limit) {
+    uint32_t h = r->head;
+    uint32_t used = h - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    if (used >= limit || used >= CAN_RING_SIZE) return false;
+    r->f[h & (CAN_RING_SIZE - 1)] = *f;
+    __atomic_store_n(&r->head, h + 1, __ATOMIC_RELEASE);
+    if (used + 1 > r->max_used) r->max_used = used + 1;
+    return true;
+}
+
 /* consumer: the oldest frame without removing it, or NULL */
 static inline const can_frame_t *can_ring_peek(can_ring_t *r) {
     uint32_t t = r->tail;

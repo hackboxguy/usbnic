@@ -21,7 +21,18 @@
  * has gone, even if other buffers are free: frames are never reordered.
  * In the worst case (a frame that is never acknowledged keeps its buffer)
  * at most three frames are in the controller and the queue in front of it
- * stalls; the app reports it (tx_stalled) and closing the bus aborts them. */
+ * stalls; the app reports it (tx_stalled) and closing the bus aborts them.
+ *
+ * Transmit confirmation. The controller clears a buffer's TXREQ once its
+ * frame has been sent and acknowledged; while it retries after errors, or
+ * in bus-off, TXREQ stays set. (ABAT clears it too: mcp_abort_tx() forgets
+ * the loaded frames, so an abort is never reported as sent.) The driver
+ * keeps a copy of each loaded frame; mcp_tx_done() returns those whose
+ * TXREQ is clear in a READ STATUS byte, in the order they were loaded, which
+ * is the order on the bus (above). One READ STATUS serves both the
+ * confirmations and the next load (mcp_tx_st()), so tracking costs no SPI
+ * transaction during a burst. No TX interrupt: INT keeps meaning "a frame
+ * waits". */
 #ifndef MCP2515_H
 #define MCP2515_H
 
@@ -51,6 +62,9 @@ typedef struct {
 typedef struct {
     mcp_bus_t bus;
     uint8_t prio[3];            /* TXP of each loaded buffer */
+    can_frame_t loaded[3];      /* the frame in each loaded buffer, until confirmed sent */
+    uint8_t loaded_mask;        /* buffers loaded and not yet confirmed (mcp_tx_done) */
+    uint8_t load_seq[3], next_seq;   /* load order, for confirmations seen together */
     can_frame_t held;           /* RXB1's frame, read right after RXB0's */
     bool has_held;
     uint32_t rx_overflow;
@@ -78,6 +92,14 @@ bool mcp_rx(mcp_t *m, can_frame_t *f);
 /* load f into a buffer under the transmit-order rule above: true, or
  * false if it has to wait */
 bool mcp_tx(mcp_t *m, const can_frame_t *f);
+/* the same with a READ STATUS byte the caller has (mcp_read_status()); call
+ * mcp_tx_done() with that byte first if confirmations are wanted */
+bool mcp_tx_st(mcp_t *m, uint8_t status, const can_frame_t *f);
+/* READ STATUS: RX0IF, RX1IF, TXREQ0, TX0IF, TXREQ1, TX1IF, TXREQ2, TX2IF */
+uint8_t mcp_read_status(mcp_t *m);
+/* frames confirmed sent according to status (TXREQ clear on a loaded
+ * buffer), oldest first, into out[0..2]: their count */
+int mcp_tx_done(mcp_t *m, uint8_t status, can_frame_t out[3]);
 /* buffers loaded and not yet sent (0..3) */
 unsigned mcp_tx_pending(mcp_t *m);
 /* a received frame waits in RXB0 or RXB1 (what drives INT low) */

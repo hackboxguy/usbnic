@@ -20,6 +20,26 @@
  * snapshot every reboot writes; the port's flash writes refuse while core 1
  * runs, as a last guard.
  *
+ * The view (WebSocket channel can.frames, can_view.h): every frame core 0
+ * pops from the receive ring also goes, packed in batches, to a subscribed
+ * page, whoever opened the bus and whether or not an slcan client is
+ * connected. Sent frames appear too: core 1 confirms each from the
+ * controller (mcp_tx_done) and, while a page watches, pushes a copy marked
+ * CAN_TXD into the receive ring, only while the ring is below 3/4 full so
+ * that an echo never takes the room a received frame needs (else it is
+ * dropped and counted: echo_drops). slcan never gets the echoes, and never
+ * waits for the view: one full batch may wait for the stream while the
+ * next fills; with both taken a frame is lost for the view only
+ * (view_drops). Listen-only never transmits, so the view shows no
+ * TX there. Once a second the channel also gets a status line (text JSON).
+ *
+ * Who owns the bus: slcan wins. slcan's O/L takes a bus the page opened (same
+ * mode and rate: handed over without reopening, no frame lost; else closed
+ * and reopened with slcan's settings); its S while the page has the bus is
+ * kept for its O; C closes the bus whoever opened it. The page cannot change
+ * or close a bus slcan opened (409); turning slcan off ends the client and
+ * with it the bus.
+ *
  * Overflow counters: "controller" (the MCP2515's two receive buffers were
  * full: core 1 too slow, should not happen), "ring" (the receive ring
  * between the cores was full: the PC or the network did not keep up),
@@ -33,6 +53,7 @@
 #include "board.h"
 #include "can_ring.h"
 #include "can_timing.h"
+#include "can_view.h"
 #include "logring.h"
 #include "mcp2515.h"
 #include "slcan.h"
@@ -47,6 +68,9 @@
 #define STATUS_US      10000u              /* core 1 reads the error state */
 #define TX_STALL_MS    1000u               /* frames queued, none sent: "tx stalled" */
 #define CORE1_STALL_MS 100u                /* core 1 made no loop: the bus is closed */
+#define ECHO_LIMIT     (CAN_RING_SIZE * 3 / 4)   /* TX echoes only below this ring fill */
+#define VIEW_BATCH_MS  20u                 /* a batch goes at the latest this long after its first frame */
+#define VIEW_STATUS_MS 1000u
 
 typedef enum { BUS_CLOSED, BUS_NORMAL, BUS_LISTEN, BUS_LOOPBACK } bus_mode_t;
 static const char *const mode_name[] = {"closed", "normal", "listen-only", "loopback"};
@@ -57,7 +81,11 @@ static mcp_t M;
 static struct {
     volatile bool stop, stopped;
     volatile bool may_send;              /* normal or loopback */
-    volatile uint32_t loops, rx, tx, seq;
+    volatile bool tap_tx;                /* a page watches: echo confirmed TX frames into rxq */
+    volatile uint32_t loops, rx, seq;
+    volatile uint32_t tx;                /* confirmed sent (TXREQ cleared by the controller) */
+    volatile uint32_t tx_loaded;         /* loaded into a TX buffer */
+    volatile uint32_t echo_drops;        /* TX echoes not pushed: ring at 3/4 */
     mcp_status_t st;                     /* written between two seq increments */
     volatile uint8_t pending;            /* buffers loaded and not sent */
     volatile uint32_t int_missed;        /* a frame waited, INT high (before and after): wrong pin */
@@ -83,14 +111,40 @@ static struct {
     slcan_lines_t lines;
     bool ts;
     uint8_t flags;                       /* F: sticky until read */
-    uint32_t full_since;                 /* TX queue full since (ms, 0: it is not) */
+    bool held;                           /* input waits for the TX queue (SL_RESUME_ROOM) */
+    uint32_t held_ms;                    /* the queue last moved while held (ms) */
+    uint32_t held_loaded;                /* K.tx_loaded then */
+    uint32_t bitrate;                    /* S while the page had the bus: for slcan's O (0: none) */
 } S;
 
+/* the view (core 0): the batch being filled, and at most one full batch
+ * waiting for the WebSocket, so a short stall of the stream loses nothing
+ * and nothing waits in rxq (slcan never waits for the view) */
+static can_view_t VBUF[2];
+static can_view_t *VB = &VBUF[0];
+static can_view_t *VW;                  /* full, not yet taken by the stream (NULL: none) */
+static struct {
+    int ch;
+    bool on;
+    uint8_t flags;                       /* CAN_VIEW_F_* for the next batch */
+    uint32_t echo_seen, status_ms;
+    uint32_t frames, drops, batches, status_sent;
+} V = {.ch = -1};
+
 /* While the TX queue is full, input waits (TCP slows the client down: slcand
- * and python-can ignore BEL, so a refused frame would be lost). Full this
- * long on end means the bus does not take frames (no ACK, bus-off): then
- * frames are answered BEL again, so C, F and the rest still get through. */
+ * and python-can ignore BEL, so a refused frame would be lost). No frame
+ * leaving the queue for this long means the bus does not take frames (no
+ * ACK, bus-off): then frames are answered BEL again, so C, F and the rest
+ * still get through. Timed from the last frame that left, not from the
+ * start of the wait: at 10 kbit/s SL_RESUME_ROOM frames take about 1 s. */
 #define SL_FULL_HOLD_MS 200
+/* Once full, input waits until this many frames fit again (80 lines of a
+ * standard 8-byte frame are 1760 B, more than a TCP segment). Taken frame by
+ * frame, the window opens a few bytes at a time, the client answers with
+ * many small segments, more than the receive hold keeps (core rx_hold.h);
+ * the segment refused then drops the rest until a retransmit timeout. At
+ * 1 Mbit/s that halved PC->bus (3.4-3.7k frames/s instead of 7.4k). */
+#define SL_RESUME_ROOM 80
 
 static void cs(bool high) { port_pins_write(1u << USBNIC_CAN_CS, high ? 1u << USBNIC_CAN_CS : 0); }
 
@@ -128,10 +182,24 @@ static void core1_main(void) {
             f.t_us = port_time_us64();
             if (can_ring_push(&rxq, &f)) K.rx++;
         }
+        /* one READ STATUS for the confirmations and the next load */
         const can_frame_t *t = K.may_send ? can_ring_peek(&txq) : NULL;
-        if (t && mcp_tx(&M, t)) {
-            can_ring_drop(&txq);
-            K.tx++;
+        if (t || M.loaded_mask) {
+            uint8_t st = mcp_read_status(&M);
+            can_frame_t done[3];
+            int nd = mcp_tx_done(&M, st, done);    /* copied out: their buffers may be reloaded */
+            uint64_t tnow = nd ? port_time_us64() : 0;
+            if (t && mcp_tx_st(&M, st, t)) {       /* the next frame first: the bus waits for it */
+                can_ring_drop(&txq);
+                K.tx_loaded++;
+            }
+            for (int i = 0; i < nd; i++) {
+                K.tx++;
+                if (!K.tap_tx) continue;
+                done[i].t_us = tnow;
+                done[i].flags |= CAN_TXD;
+                if (!can_ring_push_below(&rxq, &done[i], ECHO_LIMIT)) K.echo_drops++;
+            }
         }
         uint32_t now = port_time_us();
         if ((int32_t)(now - next_status) >= 0) {
@@ -204,6 +272,8 @@ static const char *bus_open(bus_mode_t mode, uint32_t bitrate, const char *by) {
     can_ring_init(&txq);
     memset((void *)&K, 0, sizeof K);
     K.may_send = mode == BUS_NORMAL || mode == BUS_LOOPBACK;
+    K.tap_tx = V.on;
+    V.echo_seen = 0;
     A.mode = mode;
     A.bitrate = bitrate;
     A.timing = t;
@@ -238,7 +308,7 @@ static void bus_close(const char *why) {
     uint8_t p;
     status_snapshot(&st, &p);
     LOG("can: bus closed (%s): %lu received, %lu sent, %u not sent, overflow controller %lu ring %lu, TEC %u REC %u",
-        why, (unsigned long)K.rx, (unsigned long)K.tx, (unsigned)(can_ring_count(&txq) + p),
+        why, (unsigned long)K.rx, (unsigned long)K.tx, (unsigned)(can_ring_count(&txq) + (K.tx_loaded - K.tx)),
         (unsigned long)st.rx_overflow, (unsigned long)rxq.full, st.tec, st.rec);
 #ifdef CAN_EXP_RXDIAG
     LOG("can: exp rxdiag: RX0OVR %lu RX1OVR %lu, core 1 pass max %lu us (over 200 us %lu); without status read max %lu us (over 200 us %lu)",
@@ -253,6 +323,8 @@ static void bus_close(const char *why) {
 }
 
 /* ---- slcan (core 0) ---- */
+
+static bool by_page(void) { return A.opened_by && !strcmp(A.opened_by, "page"); }
 
 static bool reply(usbnic_tcp_conn_t *c, const char *s) {
     size_t n = strlen(s);
@@ -277,12 +349,26 @@ static bool exec(usbnic_tcp_conn_t *c, const char *line, size_t n) {
     switch (cmd.kind) {
     case SLC_EMPTY: return reply(c, "\r"), true;
     case SLC_BITRATE:
-        if (A.mode != BUS_CLOSED) return reply(c, "\a"), true;
-        A.bitrate = cmd.bitrate;
+        if (A.mode != BUS_CLOSED && !by_page()) return reply(c, "\a"), true;
+        S.bitrate = cmd.bitrate;                   /* the page's bus: kept for slcan's O */
+        if (A.mode == BUS_CLOSED) A.bitrate = cmd.bitrate;
         return reply(c, "\r"), true;
     case SLC_OPEN:
     case SLC_LISTEN: {
-        const char *why = bus_open(cmd.kind == SLC_OPEN ? BUS_NORMAL : BUS_LISTEN, A.bitrate, "slcan");
+        bus_mode_t want = cmd.kind == SLC_OPEN ? BUS_NORMAL : BUS_LISTEN;
+        uint32_t rate = S.bitrate ? S.bitrate : A.bitrate;
+        const char *why = NULL;
+        if (A.mode != BUS_CLOSED && by_page()) {   /* slcan wins */
+            can_timing_t tm;
+            if (A.mode == want && A.bitrate == rate) {
+                A.opened_by = "slcan";
+                LOG("can: slcan took the bus from the page (same mode and rate: not reopened)");
+                return reply(c, "\r"), true;
+            }
+            if (!can_timing_mcp2515(USBNIC_CAN_OSC_HZ, rate, &tm)) why = "no exact bit timing for this rate";
+            else bus_close("taken over by slcan");
+        }
+        if (!why) why = bus_open(want, rate, "slcan");
         if (why) LOG("can: slcan %c refused: %s", line[0], why);
         return reply(c, why ? "\a" : "\r"), true;
     }
@@ -320,12 +406,19 @@ static size_t sl_recv(usbnic_tcp_conn_t *c, const void *p, size_t len) {
     size_t done = 0;
     while (done < len) {
         if (usbnic_tcp_send_space(c) < 8) break;      /* room for any reply first */
-        if (A.mode != BUS_CLOSED && can_ring_count(&txq) >= CAN_RING_SIZE) {
-            uint32_t now = port_time_ms();
-            if (!S.full_since) { S.full_since = now ? now : 1; A.tx_full_holds++; }
-            if (now - S.full_since < SL_FULL_HOLD_MS) break;   /* resumed from task() */
+        uint32_t queued = can_ring_count(&txq);
+        if (A.mode != BUS_CLOSED && (queued >= CAN_RING_SIZE
+                                     || (S.held && queued > CAN_RING_SIZE - SL_RESUME_ROOM))) {
+            uint32_t now = port_time_ms(), loaded = K.tx_loaded;
+            if (!S.held || loaded != S.held_loaded) {
+                if (!S.held) A.tx_full_holds++;
+                S.held = true;
+                S.held_ms = now;
+                S.held_loaded = loaded;
+            }
+            if (now - S.held_ms < SL_FULL_HOLD_MS) break;      /* resumed from task() */
         } else {
-            S.full_since = 0;
+            S.held = false;
         }
         size_t used, n;
         const char *line;
@@ -352,17 +445,137 @@ static void sl_closed(usbnic_tcp_conn_t *c, const char *why) {
     if (A.mode != BUS_CLOSED && A.opened_by && !strcmp(A.opened_by, "slcan")) bus_close(why);
 }
 
+/* ---- the view (core 0) ---- */
+
+static bool view_send(can_view_t *b) {
+    if (usbnic_ws_send(V.ch, b->b, b->len) != b->len) return false;   /* writable() follows */
+    V.batches++;
+    can_view_reset(b);
+    return true;
+}
+
+/* the waiting batch first, then the one being filled; that one, refused,
+ * waits in turn (the other buffer is free then) */
+static void view_flush(void) {
+    if (VW) {
+        if (!view_send(VW)) return;
+        VW = NULL;
+    }
+    if (VB->count && !view_send(VB)) {
+        VW = VB;
+        VB = VB == &VBUF[0] ? &VBUF[1] : &VBUF[0];
+    }
+}
+
+static void view_reset(void) {
+    can_view_reset(&VBUF[0]);
+    can_view_reset(&VBUF[1]);
+    VB = &VBUF[0];
+    VW = NULL;
+}
+
+/* a frame popped from rxq, for a watching page: in a batch, or (both
+ * batches taken: the stream is not keeping up) counted as lost */
+static void view_add(const can_frame_t *f) {
+    if (!V.on) return;
+    uint32_t now = port_time_ms();
+    if (!can_view_add(VB, f, now)) {
+        view_flush();
+        if (!can_view_add(VB, f, now)) {
+            V.drops++;
+            V.flags |= CAN_VIEW_F_LOST;
+            return;
+        }
+    }
+    if (V.flags) { can_view_flag(VB, V.flags); V.flags = 0; }
+    V.frames++;
+}
+
+static const char *error_state(const mcp_status_t *st);
+
+static void view_status(void) {
+    char b[400];
+    json_t j;
+    mcp_status_t st;
+    uint8_t p;
+    status_snapshot(&st, &p);
+    bool open = A.mode != BUS_CLOSED;
+    json_init(&j, b, sizeof b);
+    json_obj(&j, NULL);
+    json_str(&j, "type", "status");
+    json_str(&j, "bus", mode_name[A.mode]);
+    json_str(&j, "opened_by", open ? A.opened_by : NULL);
+    json_u32(&j, "bitrate", A.bitrate);
+    json_str(&j, "error_state", open ? error_state(&st) : NULL);
+    json_u32(&j, "tec", st.tec);
+    json_u32(&j, "rec", st.rec);
+    json_u32(&j, "rx", K.rx);
+    json_u32(&j, "tx", K.tx);
+    json_u32(&j, "tx_loaded", K.tx_loaded);
+    json_u32(&j, "view_frames", V.frames);
+    json_u32(&j, "view_drops", V.drops);
+    json_u32(&j, "echo_drops", K.echo_drops);
+    json_u32(&j, "overflow_controller", st.rx_overflow);
+    json_u32(&j, "overflow_ring", rxq.full);
+    json_bool(&j, "slcan_connected", S.c != NULL);
+    json_obj_end(&j);
+    if (json_ok(&j) && usbnic_ws_send_text(V.ch, b, j.len) == j.len) V.status_sent++;
+}
+
+static void view_task(void) {
+    if (!V.on) return;
+    uint32_t now = port_time_ms();
+    if (K.echo_drops != V.echo_seen) { V.echo_seen = K.echo_drops; V.flags |= CAN_VIEW_F_ECHO_LOST; }
+    if (VW || (VB->count && now - VB->first_ms >= VIEW_BATCH_MS)) view_flush();
+    if (now - V.status_ms >= VIEW_STATUS_MS) { V.status_ms = now; view_status(); }
+}
+
+static void view_subscribed(int ch) {
+    (void)ch;
+    view_reset();
+    V.on = true;
+    V.flags = 0;
+    V.echo_seen = K.echo_drops;
+    K.tap_tx = true;
+    V.status_ms = port_time_ms();
+    view_status();
+}
+
+static void view_unsubscribed(int ch, const char *why) {
+    (void)ch; (void)why;
+    V.on = false;
+    K.tap_tx = false;
+    view_reset();
+}
+
+static void view_writable(int ch) { (void)ch; view_flush(); }
+
+static const usbnic_ws_ops_t view_ops = {
+    .subscribed = view_subscribed, .writable = view_writable, .unsubscribed = view_unsubscribed,
+};
+
+/* Every frame popped from rxq goes to the view; received ones also to slcan
+ * (then only as slcan takes them: its backpressure is unchanged) or, with no
+ * client, count as no_client. TX echoes go to the view only, and the view
+ * never holds a frame back (two batches of its own, then view_drops). */
 static void deliver_rx(void) {
     const can_frame_t *f;
-    if (!S.c) {
-        while ((f = can_ring_peek(&rxq))) { can_ring_drop(&rxq); A.no_client++; }
-        return;
-    }
     char buf[1024];
-    size_t space = usbnic_tcp_send_space(S.c), len = 0;
-    if (space > sizeof buf) space = sizeof buf;
-    while (len + SLCAN_FRAME_MAX <= space && (f = can_ring_peek(&rxq))) {
-        len += slcan_format(f, S.ts, buf + len);
+    size_t space = 0, len = 0;
+    if (S.c) {
+        space = usbnic_tcp_send_space(S.c);
+        if (space > sizeof buf) space = sizeof buf;
+    }
+    while ((f = can_ring_peek(&rxq))) {
+        if (!(f->flags & CAN_TXD)) {
+            if (S.c) {
+                if (len + SLCAN_FRAME_MAX > space) break;
+                len += slcan_format(f, S.ts, buf + len);
+            } else {
+                A.no_client++;
+            }
+        }
+        view_add(f);
         can_ring_drop(&rxq);
     }
     if (len && usbnic_tcp_send(S.c, buf, len) != len) A.net_drops++;
@@ -399,6 +612,10 @@ static int bus_start(const usbnic_job_t *job) {
             usbnic_action_why("no exact bit timing for this rate");
             return 400;
         }
+    }
+    if (A.mode != BUS_CLOSED && !by_page()) {
+        usbnic_action_why("slcan opened the bus: close it there, or turn slcan off");   /* < 64 */
+        return 409;
     }
     bus_close("changed from the page");
     if (mode == BUS_CLOSED) { usbnic_action_done(true, "bus closed"); return 0; }
@@ -465,10 +682,13 @@ static void can_init(void) {
     usbnic_action_register(&act_bus);
     usbnic_action_register(&act_slcan);
     sl_svc = usbnic_tcp_service("slcan", SLCAN_PORT, &sl_ops);
+    V.ch = usbnic_ws_channel("can.frames", &view_ops);
+    view_reset();
 }
 
 static void can_task(void) {
     deliver_rx();
+    view_task();
     /* input held for lack of reply space: the space may come back from the
      * heap reserve (no sent() callback then), so retry every pass */
     if (S.c) usbnic_tcp_recv_resume(S.c);
@@ -527,7 +747,13 @@ static void can_info(json_t *j) {
     json_u32(j, "slcan_port", SLCAN_PORT);
     json_bool(j, "slcan_timestamps", S.c && S.ts);
     json_u32(j, "rx", K.rx);
-    json_u32(j, "tx", K.tx);
+    json_u32(j, "tx", K.tx);                      /* confirmed sent by the controller */
+    json_u32(j, "tx_loaded", K.tx_loaded);        /* loaded into a TX buffer: tx_loaded - tx sit in the controller */
+    json_u32(j, "echo_drops", K.echo_drops);      /* TX echoes for the view not pushed (ring at 3/4) */
+    json_bool(j, "view_subscribed", V.on);
+    json_u32(j, "view_frames", V.frames);
+    json_u32(j, "view_drops", V.drops);           /* frames the view lost (the stream had no room) */
+    json_u32(j, "view_batches", V.batches);
     json_u32(j, "tx_queued", can_ring_count(&txq) + (open ? pending : 0));
     json_bool(j, "tx_stalled", open && A.tx_stalled);
     json_u32(j, "overflow_controller", st.rx_overflow);

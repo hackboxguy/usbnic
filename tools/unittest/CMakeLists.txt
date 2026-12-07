@@ -38,6 +38,8 @@ find_package(Threads REQUIRED)
 target_link_libraries(test_can_ring PRIVATE Threads::Threads)
 usbnic_unittest(test_mcp2515 test_mcp2515.c fake_mcp2515.c ${CANAPP}/mcp2515.c ${CANAPP}/can_timing.c)
 target_include_directories(test_mcp2515 PRIVATE ${CANAPP})
+usbnic_unittest(test_can_view test_can_view.c ${CANAPP}/can_view.c)
+target_include_directories(test_can_view PRIVATE ${CANAPP})
 
 usbnic_unittest(test_quiet_gate test_quiet_gate.c ${CORE}/diag/quiet_gate.c)
 target_include_directories(test_quiet_gate PRIVATE ${CORE}/diag)

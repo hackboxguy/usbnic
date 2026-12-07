@@ -2,7 +2,9 @@
 /* apps/can/mcp2515.c against a register model (fake_mcp2515.c): presence,
  * configuration, modes, frame encoding both ways, receive order with
  * frames arriving between any two SPI transactions, transmit order under
- * the TXP rule while frames stay pending, overflow counting, abort. */
+ * the TXP rule while frames stay pending, transmit confirmations (once,
+ * in bus order, never before the frame went, never for an abort), overflow
+ * counting, abort. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,7 +100,11 @@ int main(void) {
         a.dlc = (uint8_t)(i % 9);
         for (unsigned k = 0; k < a.dlc && !(a.flags & CAN_RTR); k++) a.data[k] = (uint8_t)(i + k * 31);
         CHECK(mcp_tx(&M, &a));
+        can_frame_t c3[3];
+        CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), c3), 0);
         CHECK(fake_send_one(&F));
+        CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), c3), 1);   /* loopback confirms too */
+        CHECK(c3[0].id == a.id && c3[0].flags == a.flags && c3[0].dlc == a.dlc && !memcmp(c3[0].data, a.data, 8));
         CHECK(mcp_rx(&M, &b));
         CHECK(b.id == a.id && b.flags == a.flags && b.dlc == a.dlc && !memcmp(b.data, a.data, 8));
         CHECK(!mcp_rx(&M, &b));
@@ -111,8 +117,11 @@ int main(void) {
     CHECK(mcp_tx(&M, &one));
     CHECK(!fake_send_one(&F));
     CHECK_EQ_INT(mcp_tx_pending(&M), 1);
+    can_frame_t dn[3];
+    CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), dn), 0);   /* pending: not confirmed */
     mcp_abort_tx(&M);                               /* closing the bus aborts it */
     CHECK_EQ_INT(mcp_tx_pending(&M), 0);
+    CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), dn), 0);   /* aborted is not sent */
     CHECK(!(F.reg[MCP_CANCTRL] & 0x10));            /* ABAT cleared again */
 
     /* receive order: frames arrive between any two transactions; the
@@ -159,14 +168,29 @@ int main(void) {
         open_mode(MCP_MODE_NORMAL);
         F.on_xfer = tx_noise;
         tx_permille = rate;
-        uint32_t next = 0, stalls = 0;
+        uint32_t next = 0, stalls = 0, conf = 0, conf_bad = 0, early = 0;
+        can_frame_t done[3];
         while (next < 3000) {
             can_frame_t f = seqframe(next);
-            if (mcp_tx(&M, &f)) next++;
+            /* one status for the confirmations and the load, as core 1 does */
+            uint8_t st = mcp_read_status(&M);
+            int n = mcp_tx_done(&M, st, done);
+            for (int i = 0; i < n; i++) {
+                if (seq(&done[i]) != conf) conf_bad++;
+                if ((int)conf >= F.nsent) early++;       /* confirmed before the bus had it */
+                conf++;
+            }
+            if (mcp_tx_st(&M, st, &f)) next++;
             else stalls++;
         }
         F.on_xfer = NULL;
         while (fake_send_one(&F)) {}
+        int n = mcp_tx_done(&M, mcp_read_status(&M), done);
+        for (int i = 0; i < n; i++) { if (seq(&done[i]) != conf) conf_bad++; conf++; }
+        CHECK_EQ_INT(conf, 3000);                       /* every frame confirmed once, */
+        CHECK_EQ_INT(conf_bad, 0);                      /* in bus order, */
+        CHECK_EQ_INT(early, 0);                         /* never before it went */
+        CHECK_EQ_INT(M.loaded_mask, 0);
         CHECK_EQ_INT(F.nsent, 3000);
         uint32_t bad = 0;
         for (int i = 0; i < F.nsent; i++) if (seq(&F.sent[i]) != (uint32_t)i) bad++;
@@ -190,6 +214,10 @@ int main(void) {
     /* a and b go; c (priority 1) stays: d gets 0 */
     CHECK(fake_send_one(&F));
     CHECK(fake_send_one(&F));
+    can_frame_t cd[3];
+    CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), cd), 2);    /* a, b together: oldest first */
+    CHECK(seq(&cd[0]) == 0 && seq(&cd[1]) == 1);
+    CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), cd), 0);    /* reported once */
     CHECK(mcp_tx(&M, &d));
     CHECK_EQ_INT(mcp_tx_pending(&M), 2);
     can_frame_t e = seqframe(4);
@@ -197,6 +225,8 @@ int main(void) {
     CHECK(fake_send_one(&F));                       /* c */
     CHECK(!mcp_tx(&M, &e));                         /* d (0) still pending */
     CHECK(fake_send_one(&F));                       /* d */
+    CHECK_EQ_INT(mcp_tx_done(&M, mcp_read_status(&M), cd), 2);    /* c (TXB2), then d (TXB0) */
+    CHECK(seq(&cd[0]) == 2 && seq(&cd[1]) == 3);
     CHECK(mcp_tx(&M, &e));                          /* nothing pending: back to 3 */
     CHECK(fake_send_one(&F));
     CHECK_EQ_INT(F.nsent, 5);

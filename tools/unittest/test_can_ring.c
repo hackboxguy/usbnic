@@ -53,6 +53,33 @@ int main(void) {
     }
     CHECK_EQ_INT(can_ring_count(&R), 0);
 
+    /* the view's TX echoes: pushed only below a limit, never counted as
+     * full, and never in the room a received frame still has */
+    const uint32_t LIM = CAN_RING_SIZE * 3 / 4;
+    can_ring_init(&R);
+    R.head = R.tail = 0xFFFFFF80u;                  /* across the wrap */
+    uint32_t echoes = 0;
+    for (uint32_t i = 0; i < CAN_RING_SIZE; i++) { f.id = i; echoes += can_ring_push_below(&R, &f, LIM); }
+    CHECK_EQ_INT(echoes, LIM);
+    CHECK_EQ_INT(can_ring_count(&R), LIM);
+    CHECK_EQ_INT(R.full, 0);
+    for (uint32_t i = 0; i < CAN_RING_SIZE - LIM; i++) { f.id = 1000 + i; CHECK(can_ring_push(&R, &f)); }
+    CHECK(!can_ring_push(&R, &f));                  /* now full: a received frame counts */
+    CHECK_EQ_INT(R.full, 1);
+    CHECK(!can_ring_push_below(&R, &f, CAN_RING_SIZE + 5));   /* a limit above the size: still bounded */
+    CHECK_EQ_INT(R.full, 1);
+    CHECK_EQ_INT(R.max_used, CAN_RING_SIZE);
+    for (uint32_t i = 0; i < CAN_RING_SIZE; i++) {
+        const can_frame_t *p = can_ring_peek(&R);
+        CHECK(p && p->id == (i < LIM ? i : 1000 + i - LIM));
+        can_ring_drop(&R);
+    }
+    can_ring_init(&R);
+    for (uint32_t i = 0; i < LIM - 1; i++) CHECK(can_ring_push(&R, &f));
+    CHECK(can_ring_push_below(&R, &f, LIM));        /* the last one below the limit */
+    CHECK(!can_ring_push_below(&R, &f, LIM));
+    CHECK_EQ_INT(R.max_used, LIM);
+
     /* two threads */
     can_ring_init(&R);
     pthread_t th;

@@ -21,7 +21,7 @@ static void bitmod(mcp_t *m, uint8_t a, uint8_t mask, uint8_t v) {
     xfer(m, tx, NULL, 4);
 }
 
-static uint8_t read_status(mcp_t *m) {
+uint8_t mcp_read_status(mcp_t *m) {
     uint8_t tx[2] = {MCP_READ_STATUS, 0}, rx[2];
     xfer(m, tx, rx, 2);
     return rx[1];
@@ -32,6 +32,7 @@ bool mcp_reset(mcp_t *m) {
     xfer(m, &c, NULL, 1);
     m->bus.delay_us(m->bus.ctx, 200);          /* oscillator start-up after reset (128 OSC cycles + margin) */
     memset(m->prio, 0, sizeof m->prio);
+    m->loaded_mask = 0;
     m->has_held = false;
     m->probe[0] = rd(m, MCP_CANSTAT);
     wr(m, MCP_CNF1, 0x55);
@@ -68,8 +69,9 @@ bool mcp_set_mode(mcp_t *m, mcp_mode_t mode) {
 void mcp_abort_tx(mcp_t *m) {
     uint8_t ctrl = rd(m, MCP_CANCTRL);
     wr(m, MCP_CANCTRL, ctrl | 0x10);           /* ABAT */
-    for (int i = 0; i < 100 && (read_status(m) & 0x54); i++) m->bus.delay_us(m->bus.ctx, 100);
+    for (int i = 0; i < 100 && (mcp_read_status(m) & 0x54); i++) m->bus.delay_us(m->bus.ctx, 100);
     wr(m, MCP_CANCTRL, ctrl & (uint8_t)~0x10);
+    m->loaded_mask = 0;                        /* aborted, not sent */
 }
 
 static void decode(const uint8_t *b, can_frame_t *f) {
@@ -100,12 +102,12 @@ bool mcp_rx(mcp_t *m, can_frame_t *f) {
         m->has_held = false;
         return true;
     }
-    uint8_t st = read_status(m);
+    uint8_t st = mcp_read_status(m);
     if (st & 0x01) {
         read_rxb(m, 0, f);
         /* a frame in RXB1 now arrived while RXB0 still held f: it is next,
          * before anything that lands in the emptied RXB0 */
-        if ((st & 0x02) || (read_status(m) & 0x02)) {
+        if ((st & 0x02) || (mcp_read_status(m) & 0x02)) {
             read_rxb(m, 1, &m->held);
             m->has_held = true;
         }
@@ -118,16 +120,34 @@ bool mcp_rx(mcp_t *m, can_frame_t *f) {
     return false;
 }
 
-bool mcp_rx_waiting(mcp_t *m) { return read_status(m) & 0x03; }
+bool mcp_rx_waiting(mcp_t *m) { return mcp_read_status(m) & 0x03; }
 
 unsigned mcp_tx_pending(mcp_t *m) {
-    uint8_t st = read_status(m);
+    uint8_t st = mcp_read_status(m);
     return !!(st & 0x04) + !!(st & 0x10) + !!(st & 0x40);
 }
 
-bool mcp_tx(mcp_t *m, const can_frame_t *f) {
-    static const uint8_t req[3] = {0x04, 0x10, 0x40};   /* TXREQ of TXB0..2 in READ STATUS */
-    uint8_t st = read_status(m);
+static const uint8_t req[3] = {0x04, 0x10, 0x40};   /* TXREQ of TXB0..2 in READ STATUS */
+
+int mcp_tx_done(mcp_t *m, uint8_t st, can_frame_t out[3]) {
+    int n = 0;
+    uint8_t b[3];
+    for (int i = 0; i < 3; i++)
+        if ((m->loaded_mask & (1u << i)) && !(st & req[i])) b[n++] = (uint8_t)i;
+    for (int i = 1; i < n; i++)                /* oldest load first (at most 3) */
+        for (int k = i; k > 0 && (int8_t)(m->load_seq[b[k]] - m->load_seq[b[k - 1]]) < 0; k--) {
+            uint8_t x = b[k]; b[k] = b[k - 1]; b[k - 1] = x;
+        }
+    for (int i = 0; i < n; i++) {
+        out[i] = m->loaded[b[i]];
+        m->loaded_mask &= (uint8_t)~(1u << b[i]);
+    }
+    return n;
+}
+
+bool mcp_tx(mcp_t *m, const can_frame_t *f) { return mcp_tx_st(m, mcp_read_status(m), f); }
+
+bool mcp_tx_st(mcp_t *m, uint8_t st, const can_frame_t *f) {
     int lowest = 4, freeb = -1;
     for (int i = 0; i < 3; i++) {
         if (st & req[i]) { if (m->prio[i] < lowest) lowest = m->prio[i]; }
@@ -150,6 +170,9 @@ bool mcp_tx(mcp_t *m, const can_frame_t *f) {
     if (!(f->flags & CAN_RTR)) memcpy(b + 8, f->data, dlc);
     xfer(m, b, NULL, 8 + ((f->flags & CAN_RTR) ? 0 : dlc));   /* TXBnCTRL (TXREQ 0) .. data */
     m->prio[freeb] = p;
+    m->loaded[freeb] = *f;
+    m->loaded_mask |= (uint8_t)(1u << freeb);
+    m->load_seq[freeb] = m->next_seq++;
     uint8_t rts = (uint8_t)(MCP_RTS | (1u << freeb));
     xfer(m, &rts, NULL, 1);
     return true;

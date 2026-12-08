@@ -464,6 +464,14 @@ A battery-powered field tool: the PC is only needed to prepare jobs. Target boar
 - Reception follows §5.5: controller FIFO + interrupt + ring buffer, `usbnic_set_busy(true)` while the bus is open, `shutdown()` leaves the bus. The slcan parser closes the connection on the first malformed command (§6).
 - **Accept:** frames round-trip against a reference CAN adapter at 500 kbit/s and 1 Mbit/s without loss at a defined bus load, including while the page is loaded and a download runs.
 
+### Phase 9b: `can` as a standard USB-to-CAN adapter (serial slcan), scheduled later
+Owner decision (2026-12-08): planned, not started; taken up after the open items of phases 3 and 9.
+- The `can` app adds a USB serial interface (CDC ACM) next to the network one, a composite device like `tapster`. The existing slcan command set runs on it, so tools that expect a serial slcan / LAWICEL adapter work without the TCP port: `slcand` directly on the tty, python-can's serial `slcan`, and Windows tools with slcan support. Windows 10/11 bind their in-box serial driver.
+- The ownership rule gets a third party: one slcan client at a time, serial or TCP; the page's rules against "slcan" stay as they are. Serial input uses the same backpressure (no frame dropped while the TX queue is full), and received frames are never held back by a serial port nobody reads.
+- The serial interface changes what the host sees on USB, so the Windows checklist is run again on the home and the managed PC (§9).
+- Not planned here: a `gs_usb` (candleLight-compatible) interface. It would give SocketCAN on Linux without `slcand`, but the Linux driver binds to a fixed list of USB IDs. Reconsider only if that is wanted.
+- **Accept:** the phase 9 round trips at 500 kbit/s and 1 Mbit/s through the serial port on Linux (`slcand`) and with python-can on Windows; the network side (page, slcan over TCP, live view, firmware update) unchanged in hosttest; the device enumerates on the managed PC without prompts or admin rights.
+
 ### Later / optional
 Android companion app for field debugging and flashing (uses the same HTTP API and action list as the page, bound to the Ethernet network, see §7.4; it needs the API to be stable and documented, cleartext HTTP allowed for the device address, and the token from `GET /api/session`); settings store + user-set hostnames; persisted "service enabled" state; macOS test; signed images on RP2350; logic analyzer / passive bus sniffer; Modbus TCP-to-RTU gateway; SWD probe (must not use GPL code).
 
@@ -620,3 +628,4 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - Open: the same run on RP2040 (acceptance ≥ 400 KB/s, and the RAM budget, which is tight there); Firefox and Safari are untested; the stream on Windows (add to the checklist for the next owner run).
 - The live CAN bus view is built and tested on Linux: transmit confirmation from the controller, bus ownership between page and slcan (slcan wins), a binary frame channel, and the page (one row per ID, a trace of the last 5000 frames, pause, filter, losses always shown). At 1 Mbit/s full rate (8227 frames/s) the page showed every frame for 3 minutes. Open: the owner's look at the page.
 - Later item: HTTP output fairness against slcan. A heavy HTTP download at full bus rate can overflow the receive ring (also before the live view); limit HTTP output while CAN frames back up.
+- Added to the plan (owner decision): phase 9b, a USB serial slcan interface so the CAN board also works as a standard USB-to-CAN adapter. Not started.

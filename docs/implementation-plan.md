@@ -618,4 +618,5 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - First users: the device log live on the `probe` page, and a stream test (`probe.stream`). A shared page script (`/usbnic-ws.js`) reconnects and detects a dead stream.
 - Measured on RP2350: 825 KB/s device to PC (2 MB, median), 790–802 KB/s into a Chromium page; hosttest passes with a stdlib WebSocket client and a headless-browser check of the page.
 - Open: the same run on RP2040 (acceptance ≥ 400 KB/s, and the RAM budget, which is tight there); Firefox and Safari are untested; the stream on Windows (add to the checklist for the next owner run).
-- In work: the live CAN bus view (device side: transmit confirmation, bus ownership between page and slcan, a binary frame channel; then the page).
+- The live CAN bus view is built and tested on Linux: transmit confirmation from the controller, bus ownership between page and slcan (slcan wins), a binary frame channel, and the page (one row per ID, a trace of the last 5000 frames, pause, filter, losses always shown). At 1 Mbit/s full rate (8227 frames/s) the page showed every frame for 3 minutes. Open: the owner's look at the page.
+- Later item: HTTP output fairness against slcan. A heavy HTTP download at full bus rate can overflow the receive ring (also before the live view); limit HTTP output while CAN frames back up.

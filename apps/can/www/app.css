@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* can page: the live view (the rest comes from /usbnic.css) */
+.tabs { gap:6px; }
+.scroll { max-height:50vh; overflow:auto; }
+table.frames { border-collapse:collapse; width:100%; font:12px/1.4 var(--mono); }
+table.frames th { position:sticky; top:0; background:var(--surface); text-align:left; font-weight:500;
+                  color:var(--muted); padding:4px 8px 4px 0; border-bottom:1px solid var(--line); }
+table.frames td { padding:3px 8px 3px 0; border-top:1px solid var(--line); white-space:nowrap; }
+table.frames .num { text-align:right; }
+table.frames tr.tx td { color:var(--muted); }
+pre.trace { white-space:pre; overflow:auto; }
+#c_view.stale table.frames, #c_view.stale pre.trace { opacity:.55; }

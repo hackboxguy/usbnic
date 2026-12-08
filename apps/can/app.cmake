@@ -14,6 +14,6 @@ function(usbnic_app_configure target)
                    ${USBNIC_APP_DIR}/slcan.c ${USBNIC_APP_DIR}/mcp2515.c
                    ${USBNIC_APP_DIR}/can_view.c)
     target_include_directories(${target} PRIVATE ${USBNIC_APP_DIR})
-    usbnic_app_www(${target} can_files ${USBNIC_APP_DIR}/www index.html app.js)
+    usbnic_app_www(${target} can_files ${USBNIC_APP_DIR}/www index.html app.js app.css canview.js)
     target_link_libraries(${target} PRIVATE pico_lwip_mdns)
 endfunction()

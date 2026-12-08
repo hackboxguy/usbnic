@@ -104,8 +104,11 @@ find_program(NODE node)
 if (NODE)
     add_test(NAME usbnic_ws_js COMMAND ${NODE} ${CMAKE_CURRENT_SOURCE_DIR}/test_usbnic_ws.js
              ${CMAKE_CURRENT_SOURCE_DIR}/../../core/ui/usbnic-ws.js)
+    # the can page's view logic: decode, per-ID table, trace, filter
+    add_test(NAME can_page_js COMMAND ${NODE} ${CMAKE_CURRENT_SOURCE_DIR}/test_can_page.js
+             ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/can/www/canview.js)
 else ()
-    message(STATUS "node not found: test usbnic_ws_js skipped")
+    message(STATUS "node not found: tests usbnic_ws_js and can_page_js skipped")
 endif ()
 add_test(NAME budget_selftest COMMAND ${PYTHON3} -I ${CMAKE_CURRENT_SOURCE_DIR}/../budget.py --selftest)
 add_test(NAME fwtool_lint COMMAND ${PYTHON3} -I ${HOSTTEST}/lint.py ${FWTOOL} ${CMAKE_CURRENT_SOURCE_DIR}/../fwupdate.py

@@ -1278,6 +1278,162 @@ def slcan_line(fr):
     return c + (f"{i:08X}" if ext else f"{i:03X}") + str(dlc) + ("" if rtr else data.hex().upper())
 
 
+def test_page_can(rep, ip, info, token):
+    """The can page in headless Chromium: the live view (by ID and trace),
+    losses shown, redraw rate, pause and filter, the slcan-owner state, the
+    listen-only note, a stale picture after the stream moved away. Loopback
+    only. Runs before test_can: its slcan socket is closed by this side first,
+    so that switching slcan off leaves no TIME_WAIT on the device (see the
+    raw TCP services in architecture.md)."""
+    rep.section("can page: live view in headless Chromium (can.frames)")
+    b = Browser.start()
+    if b is None:
+        print("  SKIP  can page checks (no headless Chromium on this PC)")
+        return
+    T = {TOKEN_HEADER: token, "Content-Type": "application/x-www-form-urlencoded"}
+
+    def act(aid, params):
+        s, _, body = req(ip, "POST", f"/api/action/{aid}", headers=T, body=params.encode())
+        j = json.loads(body) if body.startswith(b"{") else {}
+        return wait_job(ip, j.get("job"), 5) if s == 200 else (s, j)
+
+    app = lambda: get_info(ip)["app"]                       # noqa: E731
+    P = "canPage"
+    sl = None
+
+    def frames_reach(n, secs=15):
+        """read (and drop) slcan's answers until the page counts n frames"""
+        t_end = time.monotonic() + secs
+        while time.monotonic() < t_end:
+            try:
+                sl.recv(65536)
+            except socket.timeout:
+                pass
+            if b.js(f"{P}.view.frames") >= n:
+                return True
+        return False
+    try:
+        act("can.bus", "mode=closed")
+        if not app()["slcan_on"]:
+            act("can.slcan", "on=1")
+            time.sleep(0.3)
+        b.call("Page.navigate", url=f"http://{ip}/")
+        rep.check("the page opens the stream and subscribes to can.frames",
+                  b.wait(f"window.{P} && {P}.sub === true", 20) is True, f"errors {b.errors()[:2]}")
+        act("can.bus", "mode=loopback&bitrate=500000")
+        sl = socket.create_connection((ip, 3333), timeout=0.5)
+        f0, d0 = b.js(f"{P}.view.frames"), app()["view_frames"]
+        lines = [f"t{0x100 + k % 5:03X}8{k:016X}" for k in range(300)] + ["T18DAF1103AABBCC", "r7DF0"]
+        sl.sendall(("\r".join(lines) + "\r").encode())
+        got = b.wait(f"{P}.view.frames >= {f0 + 604} && {P}.view.frames", 10)
+        time.sleep(0.5)
+        f1, d1 = b.js(f"{P}.view.frames"), app()["view_frames"]
+        rep.check("302 frames in loopback: the page counts each twice (TX and RX), as the device's view_frames",
+                  got and f1 - f0 == 604 and d1 - d0 == 604, f"page +{f1 - f0}, device +{d1 - d0}")
+        rows = b.js("JSON.stringify(Array.from(document.querySelectorAll('#c_ids tbody tr'))"
+                    ".map((tr) => Array.from(tr.cells).map((c) => c.textContent)))")
+        rows = json.loads(rows)
+        r100 = [r for r in rows if r[0] == "100" and r[1] == "RX"]
+        rep.check("by ID: one row per ID and direction (14), with count, DLC, last data and an RTR row",
+                  len(rows) == 14 and r100 and r100[0][2] == "60" and r100[0][5] == "8"
+                  and any(r[0] == "18DAF110" and r[6] == "AA BB CC" for r in rows)
+                  and any(r[0] == "7DF" and r[6] == "RTR" for r in rows), f"{len(rows)} rows, 100 RX {r100[:1]}")
+        loss = b.js("document.getElementById('c_loss').textContent + ' | ' + "
+                    "document.getElementById('c_losshint').textContent")
+        rep.check("losses are shown, and that slcan is not affected", "lost in the view" in loss
+                  and "slcan" in loss, loss[:100])
+
+        # redraws: at most 10 a second under a burst
+        dr0, t0, n0 = b.js(f"{P}.draws"), time.monotonic(), b.js(f"{P}.view.frames")
+        sl.sendall(("".join(f"t1238{k:016X}\r" for k in range(3000))).encode())
+        burst = frames_reach(n0 + 6000)
+        time.sleep(0.5)
+        dr1, t1 = b.js(f"{P}.draws"), time.monotonic()
+        rate = (dr1 - dr0) / (t1 - t0)
+        rep.check("a burst of 3000 frames: the page redraws at most 10 times a second",
+                  burst and 0 < rate <= 10.5, f"{dr1 - dr0} redraws in {t1 - t0:.1f} s")
+
+        # trace: newest first, pause holds the picture but counts, filter
+        b.js("document.getElementById('c_tab_trace').click()")
+        top = b.wait("document.getElementById('c_trace').textContent.split('\\n')[0]", 5) or ""
+        rep.check("trace: newest first", " 123 " in top and top.endswith("0B B7"), top)
+        b.js("document.getElementById('c_pause').click()")
+        time.sleep(0.3)
+        before = b.js("document.getElementById('c_trace').textContent")
+        n1 = b.js(f"{P}.view.frames")
+        sl.sendall(("".join(f"t2228{k:016X}\r" for k in range(20))).encode())
+        frames_reach(n1 + 40)
+        time.sleep(0.3)
+        after = b.js("document.getElementById('c_trace').textContent")
+        info_t = b.js("document.getElementById('c_trinfo').textContent")
+        rep.check("pause: the trace stays as it was, the new frames are counted and the page says so",
+                  before == after and "40 more frames came" in info_t and before.count("\n") == 4999,
+                  info_t[:120])
+        b.js("document.getElementById('c_pause').click()")      # resume
+        b.js("{ const f = document.getElementById('c_filter'); f.value = '222'; "
+             "f.dispatchEvent(new Event('input')); }")
+        time.sleep(0.3)
+        flt = b.js("document.getElementById('c_trace').textContent")
+        b.js("{ const f = document.getElementById('c_filter'); f.value = '12G'; f.dispatchEvent(new Event('input')); }")
+        bad = b.js("document.getElementById('c_filter').classList.contains('invalid')")
+        b.js("{ const f = document.getElementById('c_filter'); f.value = ''; f.dispatchEvent(new Event('input')); }")
+        rep.check("filter by ID: only those frames (20 sent, 40 shown); a filter that is not hex is marked",
+                  all(" 222 " in x for x in flt.split("\n")) and flt.count("\n") == 39 and bad, flt[:80])
+        b.js("document.getElementById('c_tab_ids').click()")
+
+        # slcan owns the bus: no Open/Close, the way out instead
+        r = slcan_cmd(sl, "S6\rO\r", 2)
+        own = b.wait("!document.getElementById('c_owner').hidden && document.getElementById('c_btns').hidden", 10)
+        slcan_cmd(sl, "C\r", 1)
+        back = b.wait("document.getElementById('c_owner').hidden && !document.getElementById('c_btns').hidden", 10)
+        rep.check("slcan opens the bus: the page offers 'turn slcan off' instead of Open/Close, and back after C",
+                  r == b"\r\r" and own is True and back is True, repr(r))
+        act("can.bus", "mode=listen&bitrate=500000")
+        rep.check("listen-only: the page says sent frames are not shown",
+                  b.wait("!document.getElementById('c_lonote').hidden", 10) is True)
+        act("can.bus", "mode=closed")
+
+        # the stream moves to another client: the picture stays, marked stale
+        other = CanView(ip, token)
+        stale = b.wait("document.getElementById('c_view').classList.contains('stale') && "
+                       "!document.getElementById('c_stale').hidden && "
+                       f"{P}.stream.state === 'taken' && document.getElementById('c_ids').tBodies[0].rows.length", 10)
+        other.ws.close()
+        rep.check("the stream taken by another client: the last picture kept, marked stale",
+                  bool(stale) and stale >= 14, f"rows kept: {stale}")
+        rep.check("no script errors on the can page", not b.errors(), "; ".join(b.errors())[:200])
+    except Exception as e:                                      # noqa: BLE001
+        rep.check("can page checks ran", False, repr(e))
+    finally:
+        if sl:
+            sl.close()                                          # this side closes first (no TIME_WAIT there)
+            time.sleep(0.5)
+        act("can.bus", "mode=closed")
+        act("can.slcan", "on=0")
+        b.close()
+
+
+def slcan_cmd(sl, cmds, want, secs=2.0):
+    """send slcan commands on an open socket; skip frames and acks, return the
+    first want CR/BEL answers"""
+    sl.sendall(cmds.encode())
+    got, t_end = b"", time.monotonic() + secs
+    buf = b""
+    while time.monotonic() < t_end and len(got) < want:
+        try:
+            buf += sl.recv(65536)
+        except socket.timeout:
+            continue
+        while buf:
+            i = min([x for x in (buf.find(b"\r"), buf.find(b"\a")) if x >= 0], default=-1)
+            if i < 0:
+                break
+            line, buf = buf[:i + 1], buf[i + 1:]
+            if line in (b"\r", b"\a"):
+                got += line
+    return got
+
+
 def test_can(rep, ip, info, token):
     """can: the view channel (can.frames) with TX confirmation, and who owns
     the bus (slcan wins). Loopback and an idle bus only: no second node
@@ -2737,6 +2893,7 @@ def checks():
             elif app == "tapster":
                 test_tapster(rep, a.ip, info, token, a.live_tip)
             elif app == "can":
+                test_page_can(rep, a.ip, info, token)
                 test_can(rep, a.ip, info, token)
             else:
                 print(f"  SKIP  app tests (no tests for app '{app}')")

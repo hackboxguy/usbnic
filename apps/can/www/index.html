@@ -7,6 +7,7 @@
 <title>can</title>
 <link rel="icon" href="/favicon.svg">
 <link rel="stylesheet" href="/usbnic.css">
+<link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <header id="top"></header>
@@ -17,7 +18,13 @@
     <p class="hint" id="c_statehint"></p>
     <p class="hint bad" id="c_ctrl" hidden>The CAN controller does not answer on SPI.</p>
     <p class="hint warn" id="c_stall" hidden></p>
-    <div class="row">
+    <div class="stack" id="c_owner" hidden>
+      <p class="hint warn">A program on this PC opened the bus through slcan, so this page cannot open or
+        close it. Close it in that program, or turn slcan off here (that ends the program's connection and
+        closes the bus).</p>
+      <div class="row"><button class="btn wide" id="c_sloff">Turn slcan off</button></div>
+    </div>
+    <div class="row" id="c_setup">
       <label class="field">Bit rate <select id="c_rate">
         <option value="10000">10 kbit/s</option><option value="20000">20 kbit/s</option>
         <option value="50000">50 kbit/s</option><option value="100000">100 kbit/s</option>
@@ -30,7 +37,7 @@
         <option value="loopback">loopback (self-test)</option></select></label>
     </div>
     <p class="hint" id="c_modehint"></p>
-    <div class="row">
+    <div class="row" id="c_btns">
       <button class="btn wide" id="c_open">Open</button>
       <button class="btn ghost wide" id="c_close">Close</button>
     </div>
@@ -39,6 +46,44 @@
       working bus, so choose normal only when the rate is known.</p>
     <p class="hint">Termination: the board's DIP switch adds the 120 &Omega; resistor. The firmware cannot read
       it. Switch it on only when this board is at one end of the bus (a bus has exactly two terminations).</p>
+  </section>
+
+  <section class="card stack" id="c_view">
+    <h2>Live view</h2>
+    <p id="c_live"></p>
+    <p class="hint warn" id="c_stale" hidden></p>
+    <p class="hint" id="c_lonote" hidden>Listen-only: this board never sends here, so no sent (TX) frames
+      appear.</p>
+    <table class="kv" id="c_loss"></table>
+    <p class="hint" id="c_losshint"></p>
+    <div class="row tabs" role="tablist">
+      <button class="btn small" id="c_tab_ids" role="tab" aria-selected="true">By ID</button>
+      <button class="btn small ghost" id="c_tab_trace" role="tab" aria-selected="false">Trace</button>
+    </div>
+    <div class="stack" id="c_pane_ids">
+      <p class="hint" id="c_idsinfo"></p>
+      <div class="scroll">
+        <table class="frames" id="c_ids">
+          <thead><tr><th>ID</th><th>dir</th><th class="num">count</th><th class="num">period</th>
+            <th class="num">per s</th><th class="num">DLC</th><th>data (last)</th><th class="num">last (s)</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="row"><button class="btn small ghost" id="c_reset">Reset the table</button></div>
+    </div>
+    <div class="stack" id="c_pane_trace" hidden>
+      <div class="row">
+        <button class="btn small" id="c_pause">Pause</button>
+        <button class="btn small ghost" id="c_clear">Clear</button>
+        <label class="field">IDs <input type="text" id="c_filter" maxlength="200" spellcheck="false"
+          autocomplete="off" placeholder="all, or e.g. 123, 7E0-7EF"></label>
+        <label class="field">Direction <select id="c_dir">
+          <option value="all">RX and TX</option><option value="rx">RX only</option>
+          <option value="tx">TX only</option></select></label>
+      </div>
+      <p class="hint" id="c_trinfo"></p>
+      <pre class="live trace" id="c_trace"></pre>
+    </div>
   </section>
 
   <section class="card stack">
@@ -60,6 +105,8 @@
   </section>
 </main>
 <script src="/usbnic.js"></script>
+<script src="/usbnic-ws.js"></script>
+<script src="/canview.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

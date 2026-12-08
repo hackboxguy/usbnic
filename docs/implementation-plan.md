@@ -472,6 +472,26 @@ Owner decision (2026-12-08): planned, not started; taken up after the open items
 - Not planned here: a `gs_usb` (candleLight-compatible) interface. It would give SocketCAN on Linux without `slcand`, but the Linux driver binds to a fixed list of USB IDs. Reconsider only if that is wanted.
 - **Accept:** the phase 9 round trips at 500 kbit/s and 1 Mbit/s through the serial port on Linux (`slcand`) and with python-can on Windows; the network side (page, slcan over TCP, live view, firmware update) unchanged in hosttest; the device enumerates on the managed PC without prompts or admin rights.
 
+### Phase 9c: CAN event logger (rule-based, stand-alone), scheduled later
+Owner decision (2026-12-08): planned as a later phase, not started. Purpose: catch rare events on a bus unattended and keep the traffic around them, for weeks or months, without storing every frame. Whether it earns its place is decided after step 1.
+- **Mode.** Powered with no USB host (a power bank, or the vehicle supply through a switched 12 V adapter): the board opens the bus listen-only and logs by its rules. Attached to a PC it is the adapter of phase 9, and the page lists and downloads what was logged. It never transmits in logger mode.
+- **What is stored.** Not the traffic, only events:
+  - a rule fired: the frame or the value;
+  - a snapshot: the last seconds of all traffic are kept in RAM, and a rule can save that window plus some seconds after it;
+  - summaries: per period, minimum, maximum and mean of chosen signals, and frame counts;
+  - bus health without any rule: error-state changes, bus-off, a silent bus.
+- **Rules.** A short text list, edited in the page, stored on the device. Each rule has four parts:
+  - match: identifier and mask, standard or extended, optionally a signal in the data (start bit, length, byte order, scale, offset);
+  - condition: changed, equal, above or below a value, the message missing for N ms, a rate outside a range;
+  - action: log the frame, log the value, save a snapshot, count;
+  - limit: at most once per N seconds, so that one chattering signal cannot fill the memory.
+- **Storage.** The on-board flash, append-only records with a checksum, like the flight recorder: power may be cut at any moment and at most the last moments are lost. A size limit per kind of record; when full, the oldest summaries go first, snapshots are kept. A microSD card is not part of this phase.
+- **Time.** No clock on the board: records carry the time since power-on and a session number; the page can set the wall-clock time while attached, valid until power is lost.
+- **Hardware (step 2 only).** A switched 12 V supply for the OBD2 port: an automotive-rated converter with reverse-polarity and transient protection. The switch is the owner's answer to battery drain, so no sleep or wake-on-bus is needed. The board's termination stays off on a vehicle bus.
+- **Steps.** 1: rules, snapshots, summaries and the download page on the existing board, powered from USB, tried on a bench bus and in a vehicle with the bit rate found by listening. 2: the 12 V adapter. Step 2 only if step 1 showed something worth having.
+- **Known limits.** On a vehicle the meaning of the frames is proprietary; rules can only use what the user knows about the bus. Many newer vehicles show no traffic on the OBD2 port until a tester asks; reading the standard OBD-II values would mean transmitting, which is not planned here. Classic CAN only.
+- **Accept (step 1):** rules are unit-tested as pure logic; a rule set on the bench against the reference adapter logs exactly the expected events at full bus load with no receive overflow; a snapshot contains the frames before and after its trigger in order; power cut during logging loses no earlier record; the adapter mode of phase 9 is unchanged in hosttest.
+
 ### Later / optional
 Android companion app for field debugging and flashing (uses the same HTTP API and action list as the page, bound to the Ethernet network, see §7.4; it needs the API to be stable and documented, cleartext HTTP allowed for the device address, and the token from `GET /api/session`); settings store + user-set hostnames; persisted "service enabled" state; macOS test; signed images on RP2350; logic analyzer / passive bus sniffer; Modbus TCP-to-RTU gateway; SWD probe (must not use GPL code).
 
@@ -629,3 +649,4 @@ Still open: HTTP server option A or B (§5.4), which the spike at the start of p
 - The live CAN bus view is built and tested on Linux: transmit confirmation from the controller, bus ownership between page and slcan (slcan wins), a binary frame channel, and the page (one row per ID, a trace of the last 5000 frames, pause, filter, losses always shown). At 1 Mbit/s full rate (8227 frames/s) the page showed every frame for 3 minutes. Open: the owner's look at the page.
 - Later item: HTTP output fairness against slcan. A heavy HTTP download at full bus rate can overflow the receive ring (also before the live view); limit HTTP output while CAN frames back up.
 - Added to the plan (owner decision): phase 9b, a USB serial slcan interface so the CAN board also works as a standard USB-to-CAN adapter. Not started.
+- Added to the plan (owner decision): phase 9c, a rule-based CAN event logger for stand-alone use (events, snapshots and summaries, not all traffic). Not started.
